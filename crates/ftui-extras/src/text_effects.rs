@@ -4524,6 +4524,7 @@ impl StyledText {
         // =====================================================================
         // Phase 3: Render main text (on top of shadows and glow)
         // =====================================================================
+        let mut rendered_any = false;
         for run in &runs {
             let color = self.char_color(run.idx, total);
             let content = if let Some(ch) = run.simple_char {
@@ -4537,6 +4538,7 @@ impl StyledText {
             if color.r() == 0 && color.g() == 0 && color.b() == 0 && has_fade_effect {
                 continue;
             }
+            rendered_any = true;
 
             // Calculate final position with offset
             let (final_x, final_y) = if has_position_effects {
@@ -4601,6 +4603,36 @@ impl StyledText {
                         flags = flags.union(CellStyleFlags::BOLD);
                     }
                     cell.attrs = CellAttrs::new(flags, 0);
+                }
+            }
+        }
+
+        if rendered_any && frame.a11y_enabled() {
+            let width = total_width.min(u16::MAX as usize) as u16;
+            if width > 0 {
+                let row = Rect::new(x, y, width, 1);
+                let bounds = row.intersection(&frame.buffer.current_scissor());
+                if !bounds.is_empty() {
+                    let collapsed: String =
+                        self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let mut chars = collapsed.chars();
+                    let truncated: String = chars.by_ref().take(200).collect();
+                    let label = if chars.next().is_some() {
+                        format!("{truncated}...")
+                    } else {
+                        truncated
+                    };
+                    if !label.is_empty() {
+                        use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                        frame.push_a11y(
+                            A11yNodeInfo::new(
+                                A11yNodeInfo::stable_id_for(A11yRole::Label, row),
+                                A11yRole::Label,
+                                bounds,
+                            )
+                            .with_name(label),
+                        );
+                    }
                 }
             }
         }
@@ -10254,6 +10286,42 @@ impl StyledMultiLine {
             let refl_y = y.saturating_add(total_height as u16 + reflection.gap);
             self.render_reflection(x, refl_y, total_width, reflection, frame);
         }
+
+        if frame.a11y_enabled() {
+            let rect = Rect::new(
+                x,
+                y,
+                total_width.min(u16::MAX as usize) as u16,
+                total_height.min(u16::MAX as usize) as u16,
+            );
+            let bounds = rect.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                let collapsed: String = self
+                    .lines
+                    .iter()
+                    .flat_map(|line| line.split_whitespace())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut chars = collapsed.chars();
+                let truncated: String = chars.by_ref().take(200).collect();
+                let label = if chars.next().is_some() {
+                    format!("{truncated}...")
+                } else {
+                    truncated
+                };
+                if !label.is_empty() {
+                    use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                    frame.push_a11y(
+                        A11yNodeInfo::new(
+                            A11yNodeInfo::stable_id_for(A11yRole::Label, rect),
+                            A11yRole::Label,
+                            bounds,
+                        )
+                        .with_name(label),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -11464,5 +11532,42 @@ mod preset_tests {
                 preset
             );
         }
+    }
+
+    #[test]
+    fn styled_text_and_multiline_emit_a11y_labels() {
+        use ftui_a11y::node::A11yRole;
+        use ftui_a11y::tree::A11yTreeBuilder;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let single = StyledText::new("Status OK").base_color(PackedRgba::rgb(0, 220, 120));
+        let hidden = StyledText::new("Invisible")
+            .effect(TextEffect::FadeIn { progress: 0.0 })
+            .base_color(PackedRgba::rgb(255, 255, 255));
+        let multi = StyledMultiLine::new(vec!["Line One".to_string(), "Line Two".to_string()]);
+
+        let mut pool = GraphemePool::new();
+        let mut builder = A11yTreeBuilder::new();
+        let mut frame = Frame::new(40, 10, &mut pool);
+        frame.set_a11y(&mut builder);
+        single.render(Rect::new(0, 0, 20, 1), &mut frame);
+        hidden.render(Rect::new(0, 2, 20, 1), &mut frame);
+        multi.render(Rect::new(0, 4, 20, 2), &mut frame);
+        frame.finish_a11y();
+        let tree = builder.build();
+
+        assert!(
+            tree.nodes()
+                .any(|n| n.role == A11yRole::Label && n.name.as_deref() == Some("Status OK"))
+        );
+        assert!(
+            !tree.nodes().any(|n| n.name.as_deref() == Some("Invisible")),
+            "fully faded-out StyledText must not emit a ghost label"
+        );
+        assert!(
+            tree.nodes().any(
+                |n| n.role == A11yRole::Label && n.name.as_deref() == Some("Line One Line Two")
+            )
+        );
     }
 }

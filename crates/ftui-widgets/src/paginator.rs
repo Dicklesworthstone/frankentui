@@ -222,6 +222,9 @@ impl ftui_a11y::Accessible for Paginator<'_> {
     fn accessibility_nodes(&self, area: Rect) -> Vec<ftui_a11y::node::A11yNodeInfo> {
         use ftui_a11y::node::{A11yNodeInfo, A11yRole, A11yState};
 
+        if area.is_empty() {
+            return Vec::new();
+        }
         let (current, total) = self.normalized_pages();
         let state = A11yState {
             value_now: Some(current as f64),

@@ -6551,6 +6551,8 @@ impl AppModel {
     /// Apply opt-in Sinkhorn optimal-transport character morphing across screen switches.
     fn apply_sinkhorn_morph(&self, frame: &mut Frame, inner: Rect) {
         if self.a11y.reduced_motion || inner.is_empty() {
+            self.sinkhorn_last_screen.set(None);
+            *self.sinkhorn_last_buf.borrow_mut() = None;
             *self.sinkhorn_transition.borrow_mut() = None;
             return;
         }
@@ -11346,6 +11348,21 @@ mod tests {
         let mut settled_frame = Frame::new(100, 30, &mut pool);
         app.view(&mut settled_frame);
         assert!(app.sinkhorn_transition.borrow().is_none());
+
+        // Regression guard: enabling reduced_motion, switching screens, and later
+        // disabling reduced_motion must NOT fire a stale morph from the old screen.
+        app.a11y.reduced_motion = true;
+        app.current_screen = ScreenId::Dashboard;
+        let mut rm_frame = Frame::new(100, 30, &mut pool);
+        app.view(&mut rm_frame);
+        assert!(app.sinkhorn_transition.borrow().is_none());
+        app.a11y.reduced_motion = false;
+        let mut resumed_frame = Frame::new(100, 30, &mut pool);
+        app.view(&mut resumed_frame);
+        assert!(
+            app.sinkhorn_transition.borrow().is_none(),
+            "disabling reduced_motion without a new screen switch must not trigger a stale morph"
+        );
     }
 }
 

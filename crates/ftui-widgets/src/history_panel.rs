@@ -316,9 +316,14 @@ impl HistoryPanel {
                 if !item_bounds.is_empty() {
                     let id = A11yNodeInfo::stable_id_for(A11yRole::ListItem, item_row)
                         .wrapping_add(idx as u64);
+                    let label = if desc.trim().is_empty() {
+                        format!("Undo {}", idx + 1)
+                    } else {
+                        desc.clone()
+                    };
                     frame.push_a11y(
                         A11yNodeInfo::new(id, A11yRole::ListItem, item_bounds)
-                            .with_name(desc.as_str())
+                            .with_name(label)
                             .with_description("Undo"),
                     );
                 }
@@ -352,9 +357,14 @@ impl HistoryPanel {
                 if !item_bounds.is_empty() {
                     let id = A11yNodeInfo::stable_id_for(A11yRole::ListItem, item_row)
                         .wrapping_add((undo_to_show.len() + idx) as u64);
+                    let label = if desc.trim().is_empty() {
+                        format!("Redo {}", idx + 1)
+                    } else {
+                        desc.clone()
+                    };
                     frame.push_a11y(
                         A11yNodeInfo::new(id, A11yRole::ListItem, item_bounds)
-                            .with_name(desc.as_str())
+                            .with_name(label)
                             .with_description("Redo"),
                     );
                 }
@@ -400,10 +410,11 @@ impl Widget for HistoryPanel {
 
         let a11y_bounds = frame.buffer.current_scissor().intersection(&area);
         if frame.a11y_enabled() && !a11y_bounds.is_empty() {
-            let name = if self.title.is_empty() {
+            let trimmed_title = self.title.trim();
+            let name = if trimmed_title.is_empty() {
                 "History"
             } else {
-                self.title.as_str()
+                trimmed_title
             };
             let container = A11yNodeInfo::new(
                 A11yNodeInfo::stable_id_for(A11yRole::List, area),

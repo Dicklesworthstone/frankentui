@@ -1,3 +1,4 @@
+Label "FRANKENTUI DASHBOARD" [] @0,0 20x1
 Group "Plasma" [] @0,1 20x13
 Group "Charts · Pulse" [] @20,1 32x13
 Label "g:cycle · sparklines + mini bars · CPU  46% · MEM  41% · EPS 1150" [] @21,2 30x1
@@ -49,11 +50,14 @@ Label "Status:NOMINAL FPS:0 EPS:1150  80x24 Cyberpunk Aurora" [] @53,10 26x3
 Group "Text FX · 2-Up (1/28)" [] @0,14 20x9
 Label "Sample 1 of 3 · 2-" [] @1,15 18x1
 Label "1 · None · S1" [] @1,16 18x1
+Label "# FX Lab · Determi" [] @1,17 18x1
 Label "2 · FadeIn · S2" [] @1,18 18x1
+Label "## GFM Stress · Le" [] @1,19 18x1
 Group "Activity" [] @20,14 32x9
 Label "SEV TIME  COMP  MESSAGE" [] @21,15 30x1
 Label "INFO" [] @21,16 6x1
 Label "00:02" [] @28,16 6x1
+Label "CPU spike detec" [] @36,16 15x1
 Group "Markdown · Streaming… 0%" [] @52,14 27x9
 Label "▌" [] @53,15 25x7
 Label "│ │ │ │ ⋮ │ │ │ │" [] @19,14 1x9

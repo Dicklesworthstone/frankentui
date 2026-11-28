@@ -136,10 +136,10 @@ impl GlowingText {
         apply_alpha(base, self.fade)
     }
 
-    /// Render to a frame at the specified position.
-    pub fn render_at(&self, x: u16, y: u16, frame: &mut Frame) {
+    /// Render cells without emitting accessibility metadata (used for decorative halos).
+    fn render_cells_at(&self, x: u16, y: u16, frame: &mut Frame) -> u16 {
         if self.fade < 0.01 {
-            return;
+            return 0;
         }
 
         let color = self.effective_color();
@@ -170,6 +170,37 @@ impl GlowingText {
             frame.buffer.set_fast(px, y, cell);
 
             px = px.saturating_add(w as u16);
+        }
+        px.saturating_sub(x)
+    }
+
+    /// Render to a frame at the specified position.
+    pub fn render_at(&self, x: u16, y: u16, frame: &mut Frame) {
+        let width = self.render_cells_at(x, y, frame);
+        if width > 0 && frame.a11y_enabled() {
+            let row = Rect::new(x, y, width, 1);
+            let bounds = row.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                let collapsed: String = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut chars = collapsed.chars();
+                let truncated: String = chars.by_ref().take(200).collect();
+                let label = if chars.next().is_some() {
+                    format!("{truncated}...")
+                } else {
+                    truncated
+                };
+                if !label.is_empty() {
+                    use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                    frame.push_a11y(
+                        A11yNodeInfo::new(
+                            A11yNodeInfo::stable_id_for(A11yRole::Label, row),
+                            A11yRole::Label,
+                            bounds,
+                        )
+                        .with_name(label),
+                    );
+                }
+            }
         }
     }
 }
@@ -303,7 +334,7 @@ impl Widget for TransitionOverlay {
                 let halo_above = GlowingText::new(halo_chars)
                     .color(self.primary_color)
                     .fade(opacity * 0.3);
-                halo_above.render_at(halo_x, title_y - 1, frame);
+                halo_above.render_cells_at(halo_x, title_y - 1, frame);
             }
 
             // Below subtitle
@@ -316,7 +347,7 @@ impl Widget for TransitionOverlay {
                 let halo_below = GlowingText::new(halo_chars)
                     .color(self.primary_color)
                     .fade(opacity * 0.3);
-                halo_below.render_at(halo_x, bottom_y, frame);
+                halo_below.render_cells_at(halo_x, bottom_y, frame);
             }
         }
     }
@@ -963,5 +994,41 @@ mod tests {
         // At progress 1.0, is_visible checks progress > 0.0 && progress < 1.0
         // Since progress == 1.0, the second condition fails, so not visible
         assert!(!state.is_visible());
+    }
+
+    #[test]
+    fn glowing_text_and_transition_overlay_emit_a11y_without_halo_noise() {
+        use ftui_a11y::node::A11yRole;
+        use ftui_a11y::tree::A11yTreeBuilder;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let overlay = TransitionOverlay::new("Dashboard", "System overview").progress(0.5);
+        let faded = GlowingText::new("Hidden").fade(0.0);
+
+        let mut pool = GraphemePool::new();
+        let mut builder = A11yTreeBuilder::new();
+        let mut frame = Frame::new(40, 10, &mut pool);
+        frame.set_a11y(&mut builder);
+        overlay.render(Rect::new(0, 0, 40, 10), &mut frame);
+        faded.render(Rect::new(0, 0, 20, 1), &mut frame);
+        frame.finish_a11y();
+        let tree = builder.build();
+
+        assert!(
+            tree.nodes()
+                .any(|n| n.role == A11yRole::Label && n.name.as_deref() == Some("Dashboard"))
+        );
+        assert!(
+            tree.nodes()
+                .any(|n| n.role == A11yRole::Label && n.name.as_deref() == Some("System overview"))
+        );
+        assert!(
+            !tree.nodes().any(|n| n.name.as_deref() == Some("~ ~ ~")),
+            "decorative halo must not emit accessibility labels"
+        );
+        assert!(
+            !tree.nodes().any(|n| n.name.as_deref() == Some("Hidden")),
+            "fade=0.0 GlowingText must not emit a ghost label"
+        );
     }
 }

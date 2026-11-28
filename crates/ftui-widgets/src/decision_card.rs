@@ -367,16 +367,18 @@ impl Widget for DecisionCard<'_> {
         if frame.a11y_enabled() {
             let bounds = frame.buffer.current_scissor().intersection(&area);
             if !bounds.is_empty() {
+                let action = self.disclosure.action_label.trim();
+                let name = if action.is_empty() {
+                    self.disclosure.signal.label().to_string()
+                } else {
+                    format!("{}: {action}", self.disclosure.signal.label())
+                };
                 let mut node = A11yNodeInfo::new(
                     A11yNodeInfo::stable_id_for(A11yRole::Group, area),
                     A11yRole::Group,
                     bounds,
                 )
-                .with_name(format!(
-                    "{}: {}",
-                    self.disclosure.signal.label(),
-                    self.disclosure.action_label
-                ));
+                .with_name(name);
                 if let Some(ref explanation) = self.disclosure.explanation {
                     let trimmed = explanation.trim();
                     if !trimmed.is_empty() {

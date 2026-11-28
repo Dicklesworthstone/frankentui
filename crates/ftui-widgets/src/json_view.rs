@@ -925,6 +925,9 @@ impl ftui_a11y::Accessible for JsonView {
     fn accessibility_nodes(&self, area: Rect) -> Vec<ftui_a11y::node::A11yNodeInfo> {
         use ftui_a11y::node::{A11yNodeInfo, A11yRole};
 
+        if area.is_empty() {
+            return Vec::new();
+        }
         let lines = self.formatted_lines();
         vec![
             A11yNodeInfo::new(

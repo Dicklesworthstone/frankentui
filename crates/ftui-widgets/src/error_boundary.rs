@@ -275,6 +275,12 @@ fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
             } else {
                 truncated
             };
+            let widget_name = error.widget_name.trim();
+            let title = if widget_name.is_empty() {
+                "Widget error".to_string()
+            } else {
+                format!("Widget error: {widget_name}")
+            };
             let mut node = ftui_a11y::node::A11yNodeInfo::new(
                 ftui_a11y::node::A11yNodeInfo::stable_id_for(
                     ftui_a11y::node::A11yRole::Group,
@@ -283,7 +289,7 @@ fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
                 ftui_a11y::node::A11yRole::Group,
                 bounds,
             )
-            .with_name(format!("Widget error: {}", error.widget_name))
+            .with_name(title)
             .with_live_region(ftui_a11y::node::LiveRegion::Assertive);
             if !summary.is_empty() {
                 node = node.with_description(summary);

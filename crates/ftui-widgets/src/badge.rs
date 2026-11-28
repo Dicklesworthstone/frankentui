@@ -134,7 +134,7 @@ impl ftui_a11y::Accessible for Badge<'_> {
     fn accessibility_nodes(&self, area: Rect) -> Vec<ftui_a11y::node::A11yNodeInfo> {
         use ftui_a11y::node::{A11yNodeInfo, A11yRole};
 
-        if self.label.is_empty() {
+        if area.is_empty() || self.label.is_empty() {
             return Vec::new();
         }
         vec![

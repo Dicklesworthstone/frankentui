@@ -123,6 +123,26 @@ impl<'a> Rule<'a> {
             buf.set_fast(x, y, cell);
         }
     }
+    fn push_a11y_separator(&self, area: Rect, frame: &mut Frame) {
+        if !frame.a11y_enabled() {
+            return;
+        }
+        let row = Rect::new(area.x, area.y, area.width, 1);
+        let bounds = row.intersection(&frame.buffer.current_scissor());
+        if bounds.is_empty() {
+            return;
+        }
+        use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+        let mut node = A11yNodeInfo::new(
+            A11yNodeInfo::stable_id_for(A11yRole::Separator, row),
+            A11yRole::Separator,
+            bounds,
+        );
+        if let Some(title) = self.title.map(str::trim).filter(|t| !t.is_empty()) {
+            node = node.with_name(title);
+        }
+        frame.push_a11y(node);
+    }
 }
 
 impl Widget for Rule<'_> {
@@ -192,6 +212,7 @@ impl Widget for Rule<'_> {
                         let after = area.x.saturating_add(title_width);
                         self.fill_rule_char(&mut frame.buffer, y, after, area.right());
                     }
+                    self.push_a11y_separator(area, frame);
                     return;
                 }
 
@@ -236,6 +257,8 @@ impl Widget for Rule<'_> {
                 self.fill_rule_char(&mut frame.buffer, y, right_rule_start, area.right());
             }
         }
+
+        self.push_a11y_separator(area, frame);
     }
 }
 

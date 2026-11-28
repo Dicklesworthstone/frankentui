@@ -265,10 +265,13 @@ manual assistive-technology testing and a full semantic control bridge remain.
 | `ReceiptVerifierPanel` | Group | receipt ID, overall PASS/FAIL verdict, layer statuses, and failure class |
 | `Pretty` | Label | bounded single-line summary of formatted `Debug` output |
 | `DriftVisualization` | Group (+ polite live on fallback) | active domain count, regime/fallback summary, scoped per-domain `Sparkline` children |
+| `Emoji` | Label | rendered emoji or capability-gated fallback label |
+| `Rule` | Separator | horizontal divider rule with optional section title |
 | `ftui-extras::Tooltip` | polite live Label | bounded tooltip text on rendered floating bounds |
 | `ftui-extras::Spotlight` | Dialog | onboarding coach-mark title, content, and progress description |
 | `ftui-extras::charts::{Sparkline, BarChart, LineChart}` | Label / Group | chart sample/group/series counts, labels, and bounds summary |
 | `ftui-extras::TerminalEmulator` | Group | terminal title, grid dimensions, and scrollback offset |
+| `ftui-extras::{StyledText, StyledMultiLine, GlowingText, TransitionOverlay}` | Label | bounded plain text for rendered text-effect widgets (omits invisible faded text and decorative halos) |
 | `Scrollbar` | ScrollBar | orientation (vertical/horizontal), scroll range (`value_min`/`value_max`), position (`value_now`, percentage `value_text`) |
 | `Spinner` | ProgressBar | label, busy state |
 | `Modal<C>` | Dialog container | scoped child semantics, stable hit-ID identity, optional accessible name |
@@ -433,7 +436,8 @@ Most interactive widgets respond to standard terminal key conventions:
    `Tabs::render_panel`, `StatusLine`, `LogViewer`, `JsonView`, `Paginator`,
    `Badge`, `Stopwatch`, `Timer`, `Help`, `ErrorBoundary`, `Sparkline`,
    `HistoryPanel`, `DecisionCard`, `ReceiptVerifierPanel`, `Pretty`,
-   `DriftVisualization`, `ftui-extras::{Tooltip, Spotlight, charts, TerminalEmulator, Form, ConfirmDialog, FilePicker}`,
+   `DriftVisualization`, `Emoji`, `Rule`,
+   `ftui-extras::{Tooltip, Spotlight, charts, TerminalEmulator, StyledText, StyledMultiLine, GlowingText, Form, ConfirmDialog, FilePicker}`,
    `Tree`, and `TextArea` paths contribute metadata.
 
 4. **Focus feedback is not yet delivered to a native screen reader.**

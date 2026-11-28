@@ -351,8 +351,9 @@ impl StatusLine<'_> {
                     StatusItem::Spacer | StatusItem::Spinner(_) => {}
                     _ => {
                         let rendered = item.render_to_string();
-                        if !rendered.is_empty() {
-                            parts.push(rendered);
+                        let trimmed = rendered.trim();
+                        if !trimmed.is_empty() {
+                            parts.push(trimmed.to_string());
                         }
                     }
                 }
@@ -376,6 +377,9 @@ impl ftui_a11y::Accessible for StatusLine<'_> {
     fn accessibility_nodes(&self, area: Rect) -> Vec<ftui_a11y::node::A11yNodeInfo> {
         use ftui_a11y::node::{A11yNodeInfo, A11yRole};
 
+        if area.is_empty() {
+            return Vec::new();
+        }
         let mut node = A11yNodeInfo::new(
             A11yNodeInfo::stable_id_for(A11yRole::Toolbar, area),
             A11yRole::Toolbar,

@@ -1545,3 +1545,68 @@ fn pretty_drift_and_empty_string_a11y_guards() {
         "Empty Panel subtitle must map to None"
     );
 }
+
+#[test]
+fn emoji_rule_and_empty_area_accessible_guards() {
+    use ftui_a11y::Accessible;
+    use ftui_a11y::node::A11yRole;
+    use ftui_widgets::Widget;
+    use ftui_widgets::badge::Badge;
+    use ftui_widgets::emoji::Emoji;
+    use ftui_widgets::history_panel::HistoryPanel;
+    use ftui_widgets::json_view::JsonView;
+    use ftui_widgets::paginator::Paginator;
+    use ftui_widgets::rule::Rule;
+    use ftui_widgets::status_line::{StatusItem, StatusLine};
+
+    // Empty-area Accessible::accessibility_nodes must return empty across widgets.
+    let empty = Rect::new(0, 0, 0, 0);
+    assert!(Badge::new("OK").accessibility_nodes(empty).is_empty());
+    assert!(JsonView::new("{}").accessibility_nodes(empty).is_empty());
+    assert!(Paginator::new().accessibility_nodes(empty).is_empty());
+    assert!(
+        StatusLine::new()
+            .left(StatusItem::text("READY"))
+            .accessibility_nodes(empty)
+            .is_empty()
+    );
+
+    let emoji = Emoji::new("🚀").with_fallback("[rocket]");
+    let titled_rule = Rule::new().title("Section A");
+    let plain_rule = Rule::new();
+    let history = HistoryPanel::new()
+        .with_title("   ")
+        .with_undo_items(&["   "])
+        .with_redo_items(&[""]);
+
+    let tree = build_a11y_tree(60, 16, |frame| {
+        emoji.render(Rect::new(0, 0, 10, 1), frame);
+        titled_rule.render(Rect::new(0, 2, 30, 1), frame);
+        plain_rule.render(Rect::new(0, 4, 30, 1), frame);
+        history.render(Rect::new(0, 6, 30, 6), frame);
+    });
+
+    assert!(tree.nodes().any(|n| {
+        n.role == A11yRole::Label && matches!(n.name.as_deref(), Some("🚀" | "[rocket]"))
+    }));
+    assert!(
+        tree.nodes()
+            .any(|n| n.role == A11yRole::Separator && n.name.as_deref() == Some("Section A"))
+    );
+    assert!(
+        tree.nodes()
+            .any(|n| n.role == A11yRole::Separator && n.name.is_none())
+    );
+    assert!(
+        tree.nodes()
+            .any(|n| n.role == A11yRole::List && n.name.as_deref() == Some("History"))
+    );
+    assert!(
+        tree.nodes()
+            .any(|n| n.role == A11yRole::ListItem && n.name.as_deref() == Some("Undo 1"))
+    );
+    assert!(
+        tree.nodes()
+            .any(|n| n.role == A11yRole::ListItem && n.name.as_deref() == Some("Redo 1"))
+    );
+}

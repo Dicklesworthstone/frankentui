@@ -2350,20 +2350,20 @@ fn try_run_record_cast_cli(args: &[String]) -> Option<io::Result<()>> {
         match args[i].as_str() {
             "--record-cast" => {
                 i += 1;
-                let Some(val) = args.get(i) else {
+                let Some(val) = args.get(i).filter(|s| !s.is_empty()) else {
                     return Some(Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "--record-cast requires an output path",
+                        "--record-cast requires a non-empty output path",
                     )));
                 };
                 out_path = Some(PathBuf::from(val));
             }
             "--input" => {
                 i += 1;
-                let Some(val) = args.get(i) else {
+                let Some(val) = args.get(i).filter(|s| !s.is_empty()) else {
                     return Some(Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "--input requires a file path",
+                        "--input requires a non-empty file path",
                     )));
                 };
                 input_path = Some(PathBuf::from(val));
@@ -2428,10 +2428,31 @@ fn try_run_record_cast_cli(args: &[String]) -> Option<io::Result<()>> {
     }
 
     let result = (|| -> io::Result<()> {
+        // Open input (and reject same-path clobbering) BEFORE creating/truncating output.
+        let in_file = if let Some(ref in_path) = input_path {
+            let same_path = if in_path == &out_path {
+                true
+            } else if let (Ok(cin), Ok(cout)) = (
+                std::fs::canonicalize(in_path),
+                std::fs::canonicalize(&out_path),
+            ) {
+                cin == cout
+            } else {
+                false
+            };
+            if same_path {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--input and --record-cast output path must differ",
+                ));
+            }
+            Some(std::fs::File::open(in_path)?)
+        } else {
+            None
+        };
         let out_file = std::fs::File::create(&out_path)?;
         let writer = io::BufWriter::new(out_file);
-        let events = if let Some(in_path) = input_path {
-            let in_file = std::fs::File::open(in_path)?;
+        let events = if let Some(in_file) = in_file {
             record_asciicast_from_reader(in_file, writer, config, chunk_bytes)?
         } else {
             let stdin = io::stdin();
@@ -2849,6 +2870,40 @@ mod tests {
             .expect("--record-cast mode must handle argv")
             .expect_err("unknown flag in --record-cast mode must return InvalidInput");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Identical --input and --record-cast paths must be rejected before truncating.
+        let same_path = vec![
+            "ftui-harness".to_string(),
+            "--record-cast".to_string(),
+            "same.cast".to_string(),
+            "--input".to_string(),
+            "same.cast".to_string(),
+        ];
+        let same_err = try_run_record_cast_cli(&same_path)
+            .expect("--record-cast mode must handle argv")
+            .expect_err("identical input and output path must return InvalidInput");
+        assert_eq!(same_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Missing --input must fail without creating the output file.
+        let pid = std::process::id();
+        let out = std::env::temp_dir().join(format!("ftui_harness_record_cast_out_{pid}.cast"));
+        let missing_in =
+            std::env::temp_dir().join(format!("ftui_harness_record_cast_missing_{pid}.raw"));
+        let missing_args = vec![
+            "ftui-harness".to_string(),
+            "--record-cast".to_string(),
+            out.to_string_lossy().into_owned(),
+            "--input".to_string(),
+            missing_in.to_string_lossy().into_owned(),
+        ];
+        let missing_err = try_run_record_cast_cli(&missing_args)
+            .expect("--record-cast mode must handle argv")
+            .expect_err("missing --input must return NotFound");
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !out.exists(),
+            "failed --input open must not create or truncate --record-cast output"
+        );
     }
 
     #[test]

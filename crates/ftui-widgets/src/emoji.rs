@@ -146,6 +146,25 @@ impl Widget for Emoji {
 
         clear_text_row(frame, area, style);
         draw_text_span(frame, area.x, area.y, text, style, max_x);
+
+        if frame.a11y_enabled() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let row = Rect::new(area.x, area.y, area.width, 1);
+                let bounds = row.intersection(&frame.buffer.current_scissor());
+                if !bounds.is_empty() {
+                    use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                    frame.push_a11y(
+                        A11yNodeInfo::new(
+                            A11yNodeInfo::stable_id_for(A11yRole::Label, row),
+                            A11yRole::Label,
+                            bounds,
+                        )
+                        .with_name(trimmed),
+                    );
+                }
+            }
+        }
     }
 
     fn is_essential(&self) -> bool {

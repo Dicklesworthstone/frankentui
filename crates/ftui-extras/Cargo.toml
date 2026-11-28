@@ -101,6 +101,7 @@ timer = []
 diagram = ["dep:unicode-segmentation", "dep:serde_json", "dep:ftui-core", "dep:ftui-render", "dep:ftui-style"]
 theme = ["dep:ftui-render", "dep:ftui-style"]
 text-effects = [
+  "dep:ftui-a11y",
   "dep:ftui-core",
   "dep:ftui-render",
   "dep:ftui-style",

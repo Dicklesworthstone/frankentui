@@ -2325,14 +2325,19 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                     );
                     let desc = self
                         .accessible_description
-                        .clone()
-                        .unwrap_or_else(|| "0 items".to_string());
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| "0 items".to_string(), str::to_string);
                     let root = ftui_a11y::node::A11yNodeInfo::new(
                         root_id,
                         ftui_a11y::node::A11yRole::List,
                         bounds,
                     )
-                    .with_name(self.accessible_name.unwrap_or("VirtualizedList"))
+                    .with_name(
+                        self.accessible_name
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("VirtualizedList"),
+                    )
                     .with_description(desc);
                     frame.push_a11y(root);
                 }
@@ -2416,14 +2421,19 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                 );
                 let desc = self
                     .accessible_description
-                    .clone()
-                    .unwrap_or_else(|| format!("{total_items} items"));
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| format!("{total_items} items"), str::to_string);
                 let root = ftui_a11y::node::A11yNodeInfo::new(
                     root_id,
                     ftui_a11y::node::A11yRole::List,
                     bounds,
                 )
-                .with_name(self.accessible_name.unwrap_or("VirtualizedList"))
+                .with_name(
+                    self.accessible_name
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("VirtualizedList"),
+                )
                 .with_description(desc);
                 frame.push_a11y(root);
                 Some(root_id)
@@ -2507,6 +2517,7 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                     let logical_idx = self.items[idx].accessible_index(idx);
                     let label = self.items[idx]
                         .accessible_label()
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("Item {}", logical_idx + 1));
                     let mut item_node = ftui_a11y::node::A11yNodeInfo::new(
                         parent_id.wrapping_add(1).wrapping_add(logical_idx as u64),
@@ -2696,14 +2707,19 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
                 );
                 let desc = self
                     .accessible_description
-                    .clone()
-                    .unwrap_or_else(|| format!("{total_items} items"));
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| format!("{total_items} items"), str::to_string);
                 let root = ftui_a11y::node::A11yNodeInfo::new(
                     root_id,
                     ftui_a11y::node::A11yRole::List,
                     bounds,
                 )
-                .with_name(self.accessible_name.unwrap_or("VirtualizedList"))
+                .with_name(
+                    self.accessible_name
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("VirtualizedList"),
+                )
                 .with_description(desc);
                 frame.push_a11y(root);
                 Some(root_id)
@@ -2737,6 +2753,7 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
                     let logical_idx = self.items[idx].accessible_index(idx);
                     let label = self.items[idx]
                         .accessible_label()
+                        .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("Item {}", logical_idx + 1));
                     let mut item_node = ftui_a11y::node::A11yNodeInfo::new(
                         parent_id.wrapping_add(1).wrapping_add(logical_idx as u64),
