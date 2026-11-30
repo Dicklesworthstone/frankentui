@@ -787,19 +787,20 @@ fn read_probe_reply<R: std::io::Read>(
 /// Read the awaited reply from /dev/tty with a hard timeout.
 ///
 /// Uses a nonblocking tty file descriptor and a bounded poll loop so
-/// timed-out probes do not leave behind stuck reader threads.
+/// timed-out probes do not leave behind stuck reader threads. Reads directly
+/// from the descriptor: a buffered reader may prefetch ordinary input after
+/// the reply, then drop those unread bytes when this function returns.
 #[cfg(unix)]
 fn read_tty_reply(timeout: Duration, is_reply: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let tty = OpenOptions::new()
+    let mut tty = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open("/dev/tty")
         .ok()?;
-    let mut reader = std::io::BufReader::new(tty);
-    read_probe_reply(&mut reader, timeout, is_reply)
+    read_probe_reply(&mut tty, timeout, is_reply)
 }
 
 /// Check if a byte sequence represents a complete terminal response.
