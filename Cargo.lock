@@ -4650,9 +4650,9 @@ dependencies = [
 
 [[package]]
 name = "sqlmodel-console"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6a100f3d7c399a7d7b31dc4b59294b20936dcb3a28530f6910c987675b0af1f"
+checksum = "cd01e1f05c26ae14819f8edb661fabefbba57c6cb74e5406e92ee5678b1c163e"
 dependencies = [
  "serde",
  "serde_json",
