@@ -166,25 +166,29 @@ impl Minimap {
     pub fn placement(&self, area: Rect) -> Rect {
         let (cw, ch) = self.content_cells;
         // +2 for border on each side.
-        let total_w = cw + 2;
-        let total_h = ch + 2;
+        let total_w = cw.saturating_add(2);
+        let total_h = ch.saturating_add(2);
+        let m = self.config.margin;
 
-        if total_w > area.width || total_h > area.height {
+        if total_w.saturating_add(m) > area.width || total_h.saturating_add(m) > area.height {
             return Rect::new(0, 0, 0, 0);
         }
 
-        let m = self.config.margin;
         let x = match self.config.corner {
-            MinimapCorner::TopLeft | MinimapCorner::BottomLeft => area.x + m,
-            MinimapCorner::TopRight | MinimapCorner::BottomRight => {
-                area.x + area.width - total_w - m
-            }
+            MinimapCorner::TopLeft | MinimapCorner::BottomLeft => area.x.saturating_add(m),
+            MinimapCorner::TopRight | MinimapCorner::BottomRight => area
+                .right()
+                .saturating_sub(total_w)
+                .saturating_sub(m)
+                .max(area.x),
         };
         let y = match self.config.corner {
-            MinimapCorner::TopLeft | MinimapCorner::TopRight => area.y + m,
-            MinimapCorner::BottomLeft | MinimapCorner::BottomRight => {
-                area.y + area.height - total_h - m
-            }
+            MinimapCorner::TopLeft | MinimapCorner::TopRight => area.y.saturating_add(m),
+            MinimapCorner::BottomLeft | MinimapCorner::BottomRight => area
+                .bottom()
+                .saturating_sub(total_h)
+                .saturating_sub(m)
+                .max(area.y),
         };
 
         Rect::new(x, y, total_w, total_h)
@@ -984,6 +988,35 @@ mod tests {
         let area = Rect::new(0, 0, tw - 1, th);
         let rect = minimap.placement(area);
         assert!(rect.is_empty());
+    }
+
+    #[test]
+    fn placement_margin_prevents_underflow_and_overflow_on_tight_area() {
+        let layout = simple_layout();
+        for corner in [
+            MinimapCorner::TopLeft,
+            MinimapCorner::TopRight,
+            MinimapCorner::BottomLeft,
+            MinimapCorner::BottomRight,
+        ] {
+            let config = MinimapConfig {
+                corner,
+                margin: 1,
+                ..MinimapConfig::default()
+            };
+            let minimap = Minimap::new(&layout, config);
+            let (tw, th) = minimap.total_size();
+            // Exactly tw x th cannot fit with margin=1: must return empty instead of panicking or overflowing.
+            let tight = Rect::new(0, 0, tw, th);
+            assert!(minimap.placement(tight).is_empty());
+
+            // With +1 margin on an offset area, placement stays strictly inside `area`.
+            let offset = Rect::new(10, 5, tw + 1, th + 1);
+            let rect = minimap.placement(offset);
+            assert!(!rect.is_empty());
+            assert!(rect.x >= offset.x && rect.right() <= offset.right());
+            assert!(rect.y >= offset.y && rect.bottom() <= offset.bottom());
+        }
     }
 
     // -----------------------------------------------------------------------
