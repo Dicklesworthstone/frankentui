@@ -204,7 +204,9 @@ impl CompressedFrame {
         debug_assert_eq!(buf.height(), self.height);
 
         for change in &self.changes {
-            buf.set_raw(change.x, change.y, change.cell);
+            if let Some(dst) = buf.get_mut(change.x, change.y) {
+                *dst = change.cell;
+            }
         }
     }
 
@@ -495,6 +497,13 @@ impl TimeTravel {
     /// Frames reserved up front by [`Self::new`]; more are allocated as needed.
     const MAX_PREALLOCATED_FRAMES: usize = 1024;
 
+    /// Upper bound on cells per imported frame (e.g., 2000x2000) to prevent
+    /// corrupt recordings from forcing multi-gigabyte allocations.
+    const MAX_IMPORT_FRAME_CELLS: usize = 4_000_000;
+
+    /// Upper bound on upfront change vector preallocation per imported frame.
+    const MAX_PREALLOCATED_CHANGES: usize = 4096;
+
     /// Export recording to a file.
     ///
     /// Format:
@@ -594,6 +603,10 @@ impl TimeTravel {
             if width == 0 || height == 0 {
                 return Err(invalid("frame with zero width or height"));
             }
+            let cell_count = usize::from(width) * usize::from(height);
+            if cell_count > Self::MAX_IMPORT_FRAME_CELLS {
+                return Err(invalid("frame exceeds maximum cell count"));
+            }
             let mut cursor_flag = [0u8; 1];
             r.read_exact(&mut cursor_flag)?;
             r.read_exact(&mut buf2)?;
@@ -630,12 +643,16 @@ impl TimeTravel {
             // larger count is corrupt, and checking it bounds the allocation.
             r.read_exact(&mut buf4)?;
             let change_count = u32::from_le_bytes(buf4) as usize;
-            if change_count > usize::from(width) * usize::from(height) {
+            if change_count > cell_count {
                 return Err(invalid("frame has more changes than cells"));
             }
-            let mut changes = Vec::with_capacity(change_count);
+            let mut changes = Vec::with_capacity(change_count.min(Self::MAX_PREALLOCATED_CHANGES));
             for _ in 0..change_count {
-                changes.push(CellChange::read_from(&mut r)?);
+                let change = CellChange::read_from(&mut r)?;
+                if change.x >= width || change.y >= height {
+                    return Err(invalid("cell change coordinates out of frame bounds"));
+                }
+                changes.push(change);
             }
 
             let snapshot = CompressedFrame {
@@ -2086,5 +2103,71 @@ mod tests {
         let mut result = buf1.clone();
         delta.apply_to(&mut result);
         assert_eq!(result.get(5, 5).unwrap().content.as_char(), Some('X'));
+    }
+
+    #[test]
+    fn compressed_frame_apply_to_preserves_wide_grapheme_cells() {
+        let mut prev = Buffer::new(6, 2);
+        prev.set(0, 0, Cell::from_char('界'));
+
+        let mut curr = Buffer::new(6, 2);
+        curr.set(0, 0, Cell::from_char('界'));
+        curr.set(2, 0, Cell::from_char('A'));
+
+        let delta = CompressedFrame::delta(&curr, &prev);
+        let mut reconstructed = prev.clone();
+        delta.apply_to(&mut reconstructed);
+        assert_eq!(
+            reconstructed.get(0, 0).unwrap().content.as_char(),
+            Some('界')
+        );
+        assert!(reconstructed.get(1, 0).unwrap().is_continuation());
+        assert_eq!(
+            reconstructed.get(2, 0).unwrap().content.as_char(),
+            Some('A')
+        );
+    }
+
+    #[test]
+    fn import_rejects_oversized_frame_and_oob_change_coordinates() {
+        let dir = crate::retained_test_dir("time-travel-import-bounds");
+
+        // Oversized dimensions (65535 x 65535) must fail before allocating.
+        let oversized_path = dir.join("oversized.tt2");
+        let mut oversized = Vec::new();
+        oversized.extend_from_slice(TimeTravel::MAGIC);
+        oversized.extend_from_slice(&1u32.to_le_bytes()); // frame_count
+        oversized.extend_from_slice(&u16::MAX.to_le_bytes()); // width
+        oversized.extend_from_slice(&u16::MAX.to_le_bytes()); // height
+        std::fs::write(&oversized_path, &oversized).unwrap();
+        let err = TimeTravel::import(&oversized_path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Out-of-bounds cell change coordinate must be rejected.
+        let oob_path = dir.join("oob.tt2");
+        let mut oob = Vec::new();
+        oob.extend_from_slice(TimeTravel::MAGIC);
+        oob.extend_from_slice(&1u32.to_le_bytes()); // frame_count
+        oob.extend_from_slice(&4u16.to_le_bytes()); // width
+        oob.extend_from_slice(&2u16.to_le_bytes()); // height
+        oob.push(0); // has_cursor
+        oob.extend_from_slice(&0u16.to_le_bytes());
+        oob.extend_from_slice(&0u16.to_le_bytes());
+        oob.extend_from_slice(&0u64.to_le_bytes()); // frame_number
+        oob.extend_from_slice(&0u64.to_le_bytes()); // render_ns
+        oob.extend_from_slice(&0u32.to_le_bytes()); // event_count
+        oob.push(0); // has_model_hash
+        oob.extend_from_slice(&0u64.to_le_bytes());
+        oob.extend_from_slice(&1u32.to_le_bytes()); // change_count
+        CellChange {
+            x: 99,
+            y: 0,
+            cell: Cell::from_char('X'),
+        }
+        .write_to(&mut oob)
+        .unwrap();
+        std::fs::write(&oob_path, &oob).unwrap();
+        let err = TimeTravel::import(&oob_path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

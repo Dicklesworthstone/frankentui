@@ -930,8 +930,10 @@ impl<M: Model> StepProgram<M> {
                 return first;
             }
             Cmd::Tick(duration) => {
-                self.tick_rate = Some(duration);
-                self.last_tick = self.backend.clock.now_mono();
+                if self.tick_rate != Some(duration) {
+                    self.tick_rate = Some(duration);
+                    self.last_tick = self.backend.clock.now_mono();
+                }
             }
             Cmd::Log { text, mode } => {
                 let text = ftui_render::sanitize::sanitize_with(&text, mode);
@@ -2304,5 +2306,55 @@ mod tests {
         let update_batch = prog.take_accessibility_announcements();
         assert_eq!(update_batch.announcements.len(), 1);
         assert_eq!(update_batch.announcements[0].urgency, LiveRegion::Polite);
+    }
+
+    #[test]
+    fn repeated_same_duration_cmd_tick_does_not_starve_ticks() {
+        struct ReEmitTickModel {
+            ticks: u32,
+            rate: Duration,
+        }
+
+        impl Model for ReEmitTickModel {
+            type Message = Event;
+
+            fn init(&mut self) -> Cmd<Self::Message> {
+                Cmd::tick(self.rate)
+            }
+
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                if matches!(msg, Event::Tick) {
+                    self.ticks += 1;
+                }
+                // Re-emit the same Cmd::Tick on every event (as AppModel does).
+                Cmd::tick(self.rate)
+            }
+
+            fn view(&self, _frame: &mut Frame) {}
+        }
+
+        let mut prog = StepProgram::new(
+            ReEmitTickModel {
+                ticks: 0,
+                rate: Duration::from_millis(100),
+            },
+            20,
+            5,
+        );
+        prog.init().unwrap();
+
+        // Simulate 50ms-spaced user events that each re-emit Cmd::Tick(100ms).
+        // Previously, resetting last_tick on every Cmd::Tick starved Event::Tick forever.
+        for _ in 0..4 {
+            prog.advance_time(Duration::from_millis(50));
+            prog.push_event(Event::Key(KeyEvent::new(KeyCode::Char('a'))))
+                .unwrap();
+            prog.step().unwrap();
+        }
+        assert_eq!(
+            prog.model().ticks,
+            2,
+            "200ms elapsed with 100ms tick rate must deliver 2 ticks despite intermediate Cmd::Tick(100ms)"
+        );
     }
 }

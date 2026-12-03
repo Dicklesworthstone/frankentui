@@ -7688,8 +7688,10 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 return Ok(first);
             }
             Cmd::Tick(duration) => {
-                self.tick_rate = Some(duration);
-                self.last_tick = Instant::now();
+                if self.tick_rate != Some(duration) {
+                    self.tick_rate = Some(duration);
+                    self.last_tick = Instant::now();
+                }
             }
             Cmd::Log { text, mode } => {
                 self.sync_live_size_if_scroll_region_active();
@@ -23189,5 +23191,38 @@ mod tests {
             LiveRegion::Polite,
             "reduced_motion preference must downgrade assertive live-region announcements to polite"
         );
+    }
+
+    #[test]
+    fn repeated_same_duration_cmd_tick_does_not_reset_last_tick() {
+        struct TickModel;
+
+        impl Model for TickModel {
+            type Message = TestMsg;
+
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                Cmd::none()
+            }
+
+            fn view(&self, _frame: &mut Frame) {}
+        }
+
+        let mut program = headless_program_with_config(TickModel, ProgramConfig::default());
+        let rate = Duration::from_millis(100);
+        program.execute_cmd(Cmd::Tick(rate)).expect("initial tick");
+        let original_tick_time = Instant::now() - Duration::from_millis(90);
+        program.last_tick = original_tick_time;
+
+        // Re-emitting the same tick rate on intermediate events must preserve
+        // the deadline so continuous input cannot starve Event::Tick.
+        program.execute_cmd(Cmd::Tick(rate)).expect("same tick");
+        assert_eq!(program.tick_rate, Some(rate));
+        assert_eq!(program.last_tick, original_tick_time);
+
+        // Changing to a different tick rate must update tick_rate and restart last_tick.
+        let new_rate = Duration::from_millis(250);
+        program.execute_cmd(Cmd::Tick(new_rate)).expect("new tick");
+        assert_eq!(program.tick_rate, Some(new_rate));
+        assert!(program.last_tick > original_tick_time);
     }
 }

@@ -192,11 +192,24 @@ fn git_branch() -> String {
 }
 
 fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -1419,5 +1432,11 @@ mod tests {
         let content = std::fs::read_to_string(&log_path).expect("read log");
         assert!(content.contains("\"event\":\"error\""));
         assert!(content.contains("something went wrong"));
+    }
+
+    #[test]
+    fn golden_escape_json_escapes_control_chars() {
+        let escaped = escape_json("\x00\x1b[31m\x08\x0c");
+        assert_eq!(escaped, r"\u0000\u001b[31m\b\f");
     }
 }

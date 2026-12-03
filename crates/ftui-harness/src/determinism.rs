@@ -579,11 +579,24 @@ fn json_string(value: &str) -> String {
 }
 
 fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -980,5 +993,14 @@ mod tests {
         assert_eq!(parsed["duration_ms"], 15);
         assert_eq!(parsed["success"], true);
         assert_eq!(parsed["seed"], 42);
+    }
+
+    #[test]
+    fn escape_json_escapes_all_control_chars() {
+        let escaped = escape_json("a\x00b\x1bc\x08d\x0ce");
+        assert_eq!(escaped, r"a\u0000b\u001bc\bd\fe");
+        let wrapped = format!("\"{escaped}\"");
+        let parsed: serde_json::Value = serde_json::from_str(&wrapped).expect("valid JSON string");
+        assert_eq!(parsed.as_str(), Some("a\x00b\x1bc\x08d\x0ce"));
     }
 }

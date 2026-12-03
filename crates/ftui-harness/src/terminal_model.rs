@@ -281,7 +281,10 @@ impl TerminalModel {
     fn csi(&mut self, byte: u8) {
         match byte {
             b'0'..=b'9' => {
-                self.csi_current = self.csi_current.saturating_mul(10) + (byte - b'0') as u16;
+                self.csi_current = self
+                    .csi_current
+                    .saturating_mul(10)
+                    .saturating_add(u16::from(byte - b'0'));
             }
             b';' => {
                 self.csi_params.push(self.csi_current);
@@ -299,13 +302,19 @@ impl TerminalModel {
             b'B' => {
                 self.csi_params.push(self.csi_current);
                 let n = self.param(0, 1);
-                self.cursor_y = (self.cursor_y + n).min(self.height.saturating_sub(1));
+                self.cursor_y = self
+                    .cursor_y
+                    .saturating_add(n)
+                    .min(self.height.saturating_sub(1));
                 self.state = ParserState::Ground;
             }
             b'C' => {
                 self.csi_params.push(self.csi_current);
                 let n = self.param(0, 1);
-                self.cursor_x = (self.cursor_x + n).min(self.width.saturating_sub(1));
+                self.cursor_x = self
+                    .cursor_x
+                    .saturating_add(n)
+                    .min(self.width.saturating_sub(1));
                 self.state = ParserState::Ground;
             }
             b'D' => {
@@ -1391,5 +1400,14 @@ mod tests {
         assert_eq!(m.row_text(0), "Hello");
         m.feed(b"\n"); // LF at bottom, should not move
         assert_eq!(m.cursor(), (5, 0));
+    }
+
+    #[test]
+    fn huge_csi_param_and_cursor_advance_saturate_without_overflow() {
+        let mut m = TerminalModel::new(10, 5);
+        m.feed(b"\x1b[2;3H");
+        assert_eq!(m.cursor(), (2, 1));
+        m.feed(b"\x1b[999999999B\x1b[999999999C");
+        assert_eq!(m.cursor(), (9, 4));
     }
 }

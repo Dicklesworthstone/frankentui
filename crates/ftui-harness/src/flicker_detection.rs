@@ -537,7 +537,10 @@ impl FlickerDetector {
                 self.state = ParserState::CsiPrivate;
             }
             b'0'..=b'9' => {
-                self.csi_current = self.csi_current.saturating_mul(10) + (byte - b'0') as u16;
+                self.csi_current = self
+                    .csi_current
+                    .saturating_mul(10)
+                    .saturating_add(u16::from(byte - b'0'));
                 self.state = ParserState::CsiParam;
             }
             b';' => {
@@ -2141,5 +2144,11 @@ mod tests {
         };
         let json = event.to_jsonl();
         assert!(json.contains("\"flicker_free\":true"));
+    }
+
+    #[test]
+    fn huge_csi_param_saturates_without_overflow() {
+        let analysis = analyze_stream(b"\x1b[99999999999999999999H\x1b[?2026hX\x1b[?2026l");
+        assert_eq!(analysis.stats.complete_frames, 1);
     }
 }

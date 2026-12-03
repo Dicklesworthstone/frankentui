@@ -188,7 +188,6 @@ enum HarnessView {
     TileSkip,
     SpanDiff,
     SelectorStorm,
-    #[allow(dead_code)]
     EffectQueue,
     LocaleContext,
 }
@@ -1236,6 +1235,13 @@ impl AgentHarness {
         let prev_idx = frame_idx.wrapping_sub(1);
         let prev_positions = Self::span_positions(prev_idx, width, height);
         let curr_positions = Self::span_positions(frame_idx, width, height);
+
+        // The previous frame also painted a default-colored erase trail. Its
+        // return to the theme base changes cells outside the two sets below.
+        let base = *frame.buffer.get_unchecked(0, 0);
+        for (x, y) in Self::span_positions(prev_idx.wrapping_sub(1), width, height) {
+            frame.buffer.set_raw(x, y, base);
+        }
 
         for (x, y) in prev_positions {
             frame.buffer.set_raw(x, y, Cell::default());
@@ -2642,6 +2648,7 @@ fn main() -> std::io::Result<()> {
         "tile-skip" | "tile_skip" | "tile" => HarnessView::TileSkip,
         "span-diff" | "span_diff" | "span" => HarnessView::SpanDiff,
         "selector-storm" | "selector_storm" | "selector" => HarnessView::SelectorStorm,
+        "effect-queue" | "effect_queue" => HarnessView::EffectQueue,
         "locale-context" | "locale_context" | "locale" => HarnessView::LocaleContext,
         _ => HarnessView::Default,
     };

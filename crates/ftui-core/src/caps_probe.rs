@@ -751,6 +751,11 @@ fn send_probe_expecting(
 #[cfg(unix)]
 const TTY_READ_POLL: Duration = Duration::from_millis(1);
 
+/// Upper bound on non-reply user input stashed while capability probes wait.
+/// Caps memory growth under continuous terminal noise.
+#[cfg(unix)]
+const MAX_PROBE_LEFTOVER_BYTES: usize = 64 * 1024;
+
 /// Bytes a probe read from the tty that were not its reply (user input that
 /// arrived while a probe was waiting). Process-global like the tty itself.
 static PROBE_LEFTOVER_INPUT: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
@@ -761,7 +766,10 @@ fn stash_probe_leftover(bytes: &[u8]) {
         return;
     }
     if let Ok(mut leftover) = PROBE_LEFTOVER_INPUT.lock() {
-        leftover.extend_from_slice(bytes);
+        let remaining = MAX_PROBE_LEFTOVER_BYTES.saturating_sub(leftover.len());
+        if remaining > 0 {
+            leftover.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        }
     }
 }
 
@@ -797,10 +805,6 @@ fn read_probe_reply<R: std::io::Read>(
     let mut byte = [0u8; 1];
 
     loop {
-        if Instant::now() >= deadline {
-            stash_probe_leftover(&buf);
-            return None;
-        }
         match reader.read(&mut byte) {
             Ok(1) => {
                 buf.push(byte[0]);
@@ -809,6 +813,9 @@ fn read_probe_reply<R: std::io::Read>(
                     None => {
                         stash_probe_leftover(&buf);
                         buf.clear();
+                        if Instant::now() >= deadline {
+                            return None;
+                        }
                         continue;
                     }
                     Some(first_esc) if first_esc > 0 => {
@@ -4365,7 +4372,18 @@ mod recorded_harness_tests {
             start.elapsed() < Duration::from_secs(1),
             "read_probe_reply hung under continuous non-reply input"
         );
-        let _ = take_probe_leftover_input();
+        let leftover = take_probe_leftover_input();
+        assert!(
+            leftover.len() <= MAX_PROBE_LEFTOVER_BYTES,
+            "probe leftover input exceeded cap: {} > {}",
+            leftover.len(),
+            MAX_PROBE_LEFTOVER_BYTES
+        );
+
+        // Even with Duration::ZERO, one read attempt still runs without hanging.
+        let mut one_byte = std::io::Cursor::new(b"x".to_vec());
+        assert!(read_probe_reply(&mut one_byte, Duration::ZERO, |_| true).is_none());
+        assert_eq!(take_probe_leftover_input(), b"x");
 
         struct EintrThenReply {
             eintr_left: usize,
