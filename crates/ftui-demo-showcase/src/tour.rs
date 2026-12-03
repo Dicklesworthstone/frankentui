@@ -275,10 +275,14 @@ impl TourHighlight {
         let height = ((area.height as f32) * self.h_pct).round() as u16;
         let width = width.clamp(1, area.width);
         let height = height.clamp(1, area.height);
-        let x = area.x + ((area.width as f32) * self.x_pct).round() as u16;
-        let y = area.y + ((area.height as f32) * self.y_pct).round() as u16;
-        let x = x.min(area.right().saturating_sub(width));
-        let y = y.min(area.bottom().saturating_sub(height));
+        let x = area
+            .x
+            .saturating_add(((area.width as f32) * self.x_pct).round().max(0.0) as u16);
+        let y = area
+            .y
+            .saturating_add(((area.height as f32) * self.y_pct).round().max(0.0) as u16);
+        let x = x.min(area.right().saturating_sub(width)).max(area.x);
+        let y = y.min(area.bottom().saturating_sub(height)).max(area.y);
         Rect::new(x, y, width, height)
     }
 }

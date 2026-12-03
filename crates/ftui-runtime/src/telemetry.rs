@@ -2037,7 +2037,11 @@ mod in_memory_exporter_tests {
         let layer = build_in_memory_layer(&provider);
         let subscriber = tracing_subscriber::registry().with(layer);
 
+        let _trace_guard = crate::TRACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             tracing::info_span!("ftui.test.export").in_scope(|| {
                 tracing::info!("exported");
             });
@@ -2061,7 +2065,11 @@ mod in_memory_exporter_tests {
         let (exporter, provider) = build_in_memory_provider();
         let subscriber = tracing_subscriber::registry();
 
+        let _trace_guard = crate::TRACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             tracing::info_span!("ftui.test.disabled").in_scope(|| {
                 tracing::info!("not exported");
             });

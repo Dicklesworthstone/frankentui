@@ -1993,9 +1993,15 @@ mod tests {
     where
         F: FnOnce(),
     {
+        let _trace_guard = crate::TRACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (layer, handle) = SpanCapture::new();
         let subscriber = tracing_subscriber::registry().with(layer);
-        tracing::subscriber::with_default(subscriber, f);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f();
+        });
         handle
     }
 

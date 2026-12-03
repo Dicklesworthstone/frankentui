@@ -7497,9 +7497,10 @@ mod tests {
         writer.present_ui(&Buffer::new(80, 2), None, true).unwrap();
         writer.flush().unwrap();
         assert!(writer.scroll_region_active());
-        // Two short writes drain the cursor/reset prefix; the third writes
-        // the red SGR and some text. Fail on the fourth, with styling active.
-        let fail_on_call = state.borrow().write_calls + 4;
+        // Three short writes drain the bottom-addressed cursor/reset prefix
+        // (`\x1b[9999;1H\x1b[2A` + reset); the fourth writes the red SGR and
+        // initial payload bytes. Fail on the fifth, with styling active.
+        let fail_on_call = state.borrow().write_calls + 5;
         writer.writer().inner_mut().get_mut().fail_on_call = fail_on_call;
         let error = writer
             .write_log_sgr_only(&format!("\x1b[31m{}", "x".repeat(100_000)))
@@ -7708,9 +7709,11 @@ mod tests {
                 );
                 assert!(contains_bytes(output, b"\x1b[5;1H"));
             } else {
-                // Bottom anchor: streamed from the first UI row (2), both
-                // lines kept; the scroll carries them past the one log row.
-                assert!(contains_bytes(output, b"\x1b[2;1H\x1b[J"));
+                // Bottom anchor: streamed from the first UI row (2 of 5 = 3
+                // rows above bottom, addressed from the bottom so pre-SIGWINCH
+                // height growth cannot overwrite logs), both lines kept; the
+                // scroll carries them past the one log row.
+                assert!(contains_bytes(output, b"\x1b[9999;1H\x1b[3A\x1b[J"));
                 assert!(contains_bytes(output, b"first\x1b[0m\r\n"));
                 assert!(contains_bytes(output, b"second\x1b[0m\r\n"));
             }

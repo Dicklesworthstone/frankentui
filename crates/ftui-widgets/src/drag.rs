@@ -529,16 +529,23 @@ impl DragPreviewConfig {
     /// `None` if the preview would be fully outside the viewport.
     #[must_use]
     pub fn preview_rect(&self, cursor: Position, viewport: Rect) -> Option<Rect> {
+        if viewport.is_empty() || self.width == 0 || self.height == 0 {
+            return None;
+        }
         let raw_x = cursor.x as i32 + self.offset_x as i32;
         let raw_y = cursor.y as i32 + self.offset_y as i32;
+        let vp_right = viewport.right();
+        let vp_bottom = viewport.bottom();
 
-        // Clamp to viewport
+        // Clamp upper bound before lower bound so an oversized preview in an
+        // offset viewport anchors at `(viewport.x, viewport.y)` instead of
+        // spilling outside the left/top edge.
         let x = raw_x
-            .max(viewport.x as i32)
-            .min((viewport.x + viewport.width).saturating_sub(self.width) as i32);
+            .min(vp_right.saturating_sub(self.width) as i32)
+            .max(viewport.x as i32);
         let y = raw_y
-            .max(viewport.y as i32)
-            .min((viewport.y + viewport.height).saturating_sub(self.height) as i32);
+            .min(vp_bottom.saturating_sub(self.height) as i32)
+            .max(viewport.y as i32);
 
         if x < 0 || y < 0 {
             return None;
@@ -548,12 +555,12 @@ impl DragPreviewConfig {
         let y = y as u16;
 
         // Ensure the rect is within viewport
-        if x >= viewport.x + viewport.width || y >= viewport.y + viewport.height {
+        if x >= vp_right || y >= vp_bottom {
             return None;
         }
 
-        let w = self.width.min(viewport.x + viewport.width - x);
-        let h = self.height.min(viewport.y + viewport.height - y);
+        let w = self.width.min(vp_right.saturating_sub(x));
+        let h = self.height.min(vp_bottom.saturating_sub(y));
 
         if w == 0 || h == 0 {
             return None;
@@ -1264,6 +1271,17 @@ mod tests {
         // Should clamp to viewport origin
         assert!(rect.x >= viewport.x);
         assert!(rect.y >= viewport.y);
+    }
+
+    #[test]
+    fn preview_rect_oversized_in_offset_viewport_stays_inside_viewport() {
+        let cfg = DragPreviewConfig::default()
+            .with_offset(1, 1)
+            .with_size(25, 12);
+        let viewport = Rect::new(20, 10, 12, 5);
+        let cursor = Position::new(25, 12);
+        let rect = cfg.preview_rect(cursor, viewport).unwrap();
+        assert_eq!(rect, viewport);
     }
 
     // === DragPreview widget tests ===

@@ -529,7 +529,7 @@ impl BarChart<'_> {
 
             // Group label (truncated to bar group width).
             let group_width = x_cursor.saturating_sub(group_start_x);
-            let label_width = display_width(group.label) as u16;
+            let label_width = u16::try_from(display_width(group.label)).unwrap_or(u16::MAX);
             let render_width = label_width.min(group_width);
             let start_x =
                 group_start_x.saturating_add(group_width.saturating_sub(render_width) / 2);
@@ -537,6 +537,9 @@ impl BarChart<'_> {
                 let mut x_off = 0_u16;
                 for grapheme in group.label.graphemes(true) {
                     let gw = grapheme_width(grapheme) as u16;
+                    if gw == 0 {
+                        continue;
+                    }
                     if x_off + gw > render_width {
                         break;
                     }
@@ -571,10 +574,9 @@ impl BarChart<'_> {
             .groups
             .iter()
             .map(|g| {
-                g.label
-                    .graphemes(true)
-                    .map(|g| grapheme_width(g) as u16)
-                    .sum::<u16>()
+                g.label.graphemes(true).fold(0u16, |acc, grapheme| {
+                    acc.saturating_add(u16::try_from(grapheme_width(grapheme)).unwrap_or(u16::MAX))
+                })
             })
             .max()
             .unwrap_or(0)
@@ -667,6 +669,9 @@ impl BarChart<'_> {
                     let mut x_off = 0_u16;
                     for grapheme in group.label.graphemes(true) {
                         let gw = grapheme_width(grapheme) as u16;
+                        if gw == 0 {
+                            continue;
+                        }
                         if x_off + gw >= label_width {
                             break;
                         }
@@ -794,6 +799,9 @@ impl<'a> LineChart<'a> {
 
         for series in &self.series {
             for &(x, y) in series.data {
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
                 x_min = x_min.min(x);
                 x_max = x_max.max(x);
                 y_min = y_min.min(y);
@@ -801,9 +809,20 @@ impl<'a> LineChart<'a> {
             }
         }
 
+        let default_x = if x_min.is_finite() && x_max.is_finite() {
+            (x_min, x_max)
+        } else {
+            (0.0, 1.0)
+        };
+        let default_y = if y_min.is_finite() && y_max.is_finite() {
+            (y_min, y_max)
+        } else {
+            (0.0, 1.0)
+        };
+
         (
-            self.x_bounds.unwrap_or((x_min, x_max)),
-            self.y_bounds.unwrap_or((y_min, y_max)),
+            self.x_bounds.unwrap_or(default_x),
+            self.y_bounds.unwrap_or(default_y),
         )
     }
 }
@@ -818,12 +837,15 @@ impl Widget for LineChart<'_> {
         let y_axis_width: u16 = if self.y_labels.is_empty() {
             1
         } else {
-            self.y_labels
-                .iter()
-                .map(|l| display_width(l))
-                .max()
-                .unwrap_or(0) as u16
-                + 1
+            u16::try_from(
+                self.y_labels
+                    .iter()
+                    .map(|l| display_width(l))
+                    .max()
+                    .unwrap_or(0),
+            )
+            .unwrap_or(u16::MAX)
+            .saturating_add(1)
         };
         let x_axis_height: u16 = if self.x_labels.is_empty() { 1 } else { 2 };
 
@@ -840,6 +862,14 @@ impl Widget for LineChart<'_> {
 
         let ((mut x_min, mut x_max), (mut y_min, mut y_max)) = self.auto_bounds();
 
+        if !(x_min.is_finite() && x_max.is_finite()) {
+            x_min = 0.0;
+            x_max = 1.0;
+        }
+        if !(y_min.is_finite() && y_max.is_finite()) {
+            y_min = 0.0;
+            y_max = 1.0;
+        }
         if (x_max - x_min).abs() < f64::EPSILON {
             x_min -= 1.0;
             x_max += 1.0;
@@ -854,15 +884,15 @@ impl Widget for LineChart<'_> {
 
         // Draw data using Canvas/Painter with Braille mode.
         let mut painter = Painter::for_area(chart_area, Mode::Braille);
-        let px_w = (chart_area.width * Mode::Braille.cols_per_cell()) as f64;
-        let px_h = (chart_area.height * Mode::Braille.rows_per_cell()) as f64;
+        let px_w = f64::from(chart_area.width) * f64::from(Mode::Braille.cols_per_cell());
+        let px_h = f64::from(chart_area.height) * f64::from(Mode::Braille.rows_per_cell());
 
         let to_px = |x: f64, y: f64| -> (i32, i32) {
             let px = (x - x_min) / x_range * (px_w - 1.0);
             let py = (y_max - y) / y_range * (px_h - 1.0);
 
-            let px = if px.is_nan() { 0.0 } else { px };
-            let py = if py.is_nan() { 0.0 } else { py };
+            let px = if px.is_finite() { px } else { 0.0 };
+            let py = if py.is_finite() { py } else { 0.0 };
 
             (px.round() as i32, py.round() as i32)
         };
@@ -872,22 +902,32 @@ impl Widget for LineChart<'_> {
                 continue;
             }
 
-            // Draw lines between consecutive points.
-            for window in series.data.windows(2) {
-                let (x0, y0) = to_px(window[0].0, window[0].1);
-                let (x1, y1) = to_px(window[1].0, window[1].1);
-                painter.line_colored(x0, y0, x1, y1, Some(series.color));
-            }
+            let is_finite = |pt: (f64, f64)| pt.0.is_finite() && pt.1.is_finite();
 
-            // Single point: just a dot.
-            if series.data.len() == 1 {
-                let (px, py) = to_px(series.data[0].0, series.data[0].1);
-                painter.point_colored(px, py, series.color);
+            // Draw lines between consecutive finite points, and a dot for any
+            // isolated finite point (single-point series or flanked by NaN/inf).
+            for (idx, &pt) in series.data.iter().enumerate() {
+                if !is_finite(pt) {
+                    continue;
+                }
+                let prev_finite = idx > 0 && is_finite(series.data[idx - 1]);
+                let next_finite = idx + 1 < series.data.len() && is_finite(series.data[idx + 1]);
+                if next_finite {
+                    let (x0, y0) = to_px(pt.0, pt.1);
+                    let (x1, y1) = to_px(series.data[idx + 1].0, series.data[idx + 1].1);
+                    painter.line_colored(x0, y0, x1, y1, Some(series.color));
+                } else if !prev_finite {
+                    let (px, py) = to_px(pt.0, pt.1);
+                    painter.point_colored(px, py, series.color);
+                }
             }
 
             // Optional markers.
             if series.show_markers {
                 for &(x, y) in series.data {
+                    if !x.is_finite() || !y.is_finite() {
+                        continue;
+                    }
                     let (px, py) = to_px(x, y);
                     for d in -1..=1 {
                         painter.point_colored(px + d, py, series.color);
@@ -902,7 +942,8 @@ impl Widget for LineChart<'_> {
 
         // Y axis line.
         let axis_x = chart_area.x.saturating_sub(1);
-        if axis_x >= area.x {
+        let has_y_axis = y_axis_width > 0 && axis_x >= area.x && axis_x < chart_area.x;
+        if has_y_axis {
             for y in chart_area.y..chart_area.bottom() {
                 let mut cell = Cell::from_char('│');
                 style_cell(&mut cell, self.style);
@@ -919,7 +960,7 @@ impl Widget for LineChart<'_> {
                 frame.buffer.set_fast(x, axis_y, cell);
             }
             // Corner.
-            if axis_x >= area.x {
+            if has_y_axis {
                 let mut cell = Cell::from_char('└');
                 style_cell(&mut cell, self.style);
                 frame.buffer.set_fast(axis_x, axis_y, cell);
@@ -1019,12 +1060,17 @@ impl Widget for LineChart<'_> {
                 .map(|s| display_width(s.name))
                 .max()
                 .unwrap_or(0);
-            let legend_width = (max_name as u16).saturating_add(3); // "■ name"
-            let legend_x = chart_area.right().saturating_sub(legend_width);
+            let legend_width = u16::try_from(max_name)
+                .unwrap_or(u16::MAX)
+                .saturating_add(3); // "■ name"
+            let legend_x = chart_area
+                .right()
+                .saturating_sub(legend_width)
+                .max(chart_area.x);
 
             for (i, series) in self.series.iter().enumerate() {
                 let y = chart_area.y.saturating_add(i as u16);
-                if y >= chart_area.bottom() {
+                if y >= chart_area.bottom() || legend_x >= chart_area.right() {
                     break;
                 }
                 let mut marker = Cell::from_char('■');
@@ -1038,7 +1084,7 @@ impl Widget for LineChart<'_> {
                     if g_width == 0 {
                         continue;
                     }
-                    if x as u32 + g_width as u32 > area.right() as u32 {
+                    if x as u32 + g_width as u32 > chart_area.right() as u32 {
                         break;
                     }
                     let content = if g_width > 1 || grapheme.chars().count() > 1 {
@@ -1065,7 +1111,7 @@ impl Widget for LineChart<'_> {
                 let names: Vec<&str> = self
                     .series
                     .iter()
-                    .map(|s| s.name)
+                    .map(|s| s.name.trim())
                     .filter(|n| !n.is_empty())
                     .take(6)
                     .collect();
@@ -2054,5 +2100,51 @@ mod tests {
                 .any(|n| n.name.as_deref() == Some("Bar chart")),
             "1-column horizontal BarChart should not emit an a11y node"
         );
+    }
+
+    #[test]
+    fn line_chart_long_legend_clamps_to_chart_area_on_offset_rect() {
+        let data = [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)];
+        let chart = LineChart::new(vec![Series::new(
+            "very_long_series_legend_name",
+            &data,
+            PackedRgba::rgb(255, 128, 0),
+        )])
+        .y_labels(vec!["100", "0"])
+        .legend(true);
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(40, 12, &mut pool);
+        // Sentinel outside the widget's left edge.
+        frame.buffer.set_fast(9, 2, Cell::from_char('#'));
+
+        // Area starts at x=10, y_axis_width=4 (3-col label + axis), chart_area.x=14, width=10.
+        let area = Rect::new(10, 2, 14, 8);
+        chart.render(area, &mut frame);
+
+        // Must never write left of area.x or overwrite the Y-axis column (x=13).
+        assert_eq!(frame.buffer.get(9, 2).unwrap().content.as_char(), Some('#'));
+        assert_eq!(
+            frame.buffer.get(13, 2).unwrap().content.as_char(),
+            Some('│')
+        );
+        // Legend marker must anchor at chart_area.x (14).
+        assert_eq!(
+            frame.buffer.get(14, 2).unwrap().content.as_char(),
+            Some('■')
+        );
+    }
+
+    #[test]
+    fn line_chart_handles_empty_and_non_finite_series() {
+        let nan_data = [(f64::NAN, 1.0), (2.0, f64::INFINITY)];
+        let chart = LineChart::new(vec![
+            Series::new("empty", &[], PackedRgba::rgb(255, 0, 0)),
+            Series::new("bad", &nan_data, PackedRgba::rgb(0, 255, 0)).markers(true),
+        ]);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(30, 10, &mut pool);
+        chart.render(Rect::new(0, 0, 30, 10), &mut frame);
+        assert_eq!(frame.buffer.get(0, 0).unwrap().content.as_char(), Some('│'));
     }
 }

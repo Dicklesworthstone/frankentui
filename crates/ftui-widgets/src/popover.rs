@@ -248,16 +248,32 @@ impl Popover {
     /// How much space is available in the given direction.
     fn available_space(&self, placement: Placement, viewport: Rect) -> u16 {
         match placement {
-            Placement::Above | Placement::AboveCentered => self.anchor.y.saturating_sub(viewport.y),
+            Placement::Above | Placement::AboveCentered => self
+                .anchor
+                .y
+                .min(viewport.bottom())
+                .saturating_sub(viewport.y),
             Placement::Below | Placement::BelowCentered => {
-                let bottom = viewport.y.saturating_add(viewport.height);
-                let anchor_bottom = self.anchor.y.saturating_add(self.anchor.height);
+                let bottom = viewport.bottom();
+                let anchor_bottom = self
+                    .anchor
+                    .y
+                    .saturating_add(self.anchor.height)
+                    .max(viewport.y);
                 bottom.saturating_sub(anchor_bottom)
             }
-            Placement::Left => self.anchor.x.saturating_sub(viewport.x),
+            Placement::Left => self
+                .anchor
+                .x
+                .min(viewport.right())
+                .saturating_sub(viewport.x),
             Placement::Right => {
-                let right = viewport.x.saturating_add(viewport.width);
-                let anchor_right = self.anchor.x.saturating_add(self.anchor.width);
+                let right = viewport.right();
+                let anchor_right = self
+                    .anchor
+                    .x
+                    .saturating_add(self.anchor.width)
+                    .max(viewport.x);
                 right.saturating_sub(anchor_right)
             }
         }
@@ -290,40 +306,49 @@ impl Popover {
         let border_overhead = if self.bordered { 2 } else { 0 };
         let total_width = content_width.saturating_add(border_overhead);
 
-        // Compute x position
-        let x = match placement {
-            Placement::Above | Placement::Below => clamp_x(self.anchor.x, total_width, viewport),
+        let vp_right = viewport.right();
+        let vp_bottom = viewport.bottom();
+
+        // Compute x position and available width
+        let (x, clamped_width) = match placement {
+            Placement::Above | Placement::Below => {
+                let x = clamp_x(self.anchor.x, total_width, viewport);
+                (x, total_width.min(vp_right.saturating_sub(x)))
+            }
             Placement::AboveCentered | Placement::BelowCentered => {
                 let center = self.anchor.x.saturating_add(self.anchor.width / 2);
                 let start = center.saturating_sub(total_width / 2);
-                clamp_x(start, total_width, viewport)
+                let x = clamp_x(start, total_width, viewport);
+                (x, total_width.min(vp_right.saturating_sub(x)))
             }
             Placement::Left => {
-                let end = self.anchor.x.saturating_sub(self.gap);
-                end.saturating_sub(total_width)
+                let end = self.anchor.x.saturating_sub(self.gap).min(vp_right);
+                let space_left = end.saturating_sub(viewport.x);
+                let width = total_width.min(space_left);
+                let x = end.saturating_sub(width).max(viewport.x);
+                (x, width)
             }
-            Placement::Right => self
-                .anchor
-                .x
-                .saturating_add(self.anchor.width)
-                .saturating_add(self.gap),
+            Placement::Right => {
+                let x = self
+                    .anchor
+                    .x
+                    .saturating_add(self.anchor.width)
+                    .saturating_add(self.gap)
+                    .max(viewport.x);
+                (x, total_width.min(vp_right.saturating_sub(x)))
+            }
         };
 
         // Compute y position and available height
         let (y, available_height) = match placement {
             Placement::Above | Placement::AboveCentered => {
-                let space_above = self
-                    .anchor
-                    .y
+                let anchor_top = self.anchor.y.min(vp_bottom);
+                let space_above = anchor_top
                     .saturating_sub(viewport.y)
                     .saturating_sub(self.gap);
                 let max_h = self.max_height.unwrap_or(space_above).min(space_above);
-                let total_h = max_h.saturating_add(border_overhead);
-                let y_pos = self
-                    .anchor
-                    .y
-                    .saturating_sub(self.gap)
-                    .saturating_sub(total_h);
+                let total_h = max_h.saturating_add(border_overhead).min(space_above);
+                let y_pos = anchor_top.saturating_sub(self.gap).saturating_sub(total_h);
                 (y_pos.max(viewport.y), total_h)
             }
             Placement::Below | Placement::BelowCentered => {
@@ -331,17 +356,16 @@ impl Popover {
                     .anchor
                     .y
                     .saturating_add(self.anchor.height)
-                    .saturating_add(self.gap);
-                let bottom = viewport.y.saturating_add(viewport.height);
-                let space_below = bottom.saturating_sub(y_start);
+                    .saturating_add(self.gap)
+                    .max(viewport.y);
+                let space_below = vp_bottom.saturating_sub(y_start);
                 let max_h = self.max_height.unwrap_or(space_below).min(space_below);
                 let total_h = max_h.saturating_add(border_overhead).min(space_below);
                 (y_start, total_h)
             }
             Placement::Left | Placement::Right => {
-                let y_start = self.anchor.y;
-                let bottom = viewport.y.saturating_add(viewport.height);
-                let space_below = bottom.saturating_sub(y_start);
+                let y_start = self.anchor.y.max(viewport.y);
+                let space_below = vp_bottom.saturating_sub(y_start);
                 let max_h = self
                     .max_height
                     .map(|h| h.saturating_add(border_overhead))
@@ -351,19 +375,15 @@ impl Popover {
             }
         };
 
-        // Clamp width to viewport
-        let vp_right = viewport.x.saturating_add(viewport.width);
-        let clamped_width = total_width.min(vp_right.saturating_sub(x));
-
         (x, y, clamped_width, available_height)
     }
 }
 
 /// Clamp x position so the popover doesn't overflow the viewport.
 fn clamp_x(x: u16, width: u16, viewport: Rect) -> u16 {
-    let vp_right = viewport.x.saturating_add(viewport.width);
+    let vp_right = viewport.right();
     if x.saturating_add(width) > vp_right {
-        vp_right.saturating_sub(width)
+        vp_right.saturating_sub(width).max(viewport.x)
     } else {
         x.max(viewport.x)
     }
@@ -677,5 +697,46 @@ mod tests {
                 .as_char(),
             Some(' ')
         );
+    }
+
+    #[test]
+    fn offset_viewport_oversized_width_stays_within_viewport() {
+        let viewport = Rect::new(20, 5, 12, 10);
+        let anchor = Rect::new(22, 6, 4, 1);
+        let popover = Popover::new(anchor, Placement::Below)
+            .width(30)
+            .max_height(3);
+        let area = popover.compute_area(viewport).unwrap();
+        assert_eq!(area.x, viewport.x);
+        assert_eq!(area.width, viewport.width);
+        assert!(area.right() <= viewport.right());
+    }
+
+    #[test]
+    fn bordered_above_without_max_height_does_not_overlap_anchor() {
+        let viewport = Rect::new(0, 0, 80, 24);
+        let anchor = Rect::new(10, 5, 20, 1);
+        let popover = Popover::new(anchor, Placement::Above)
+            .width(20)
+            .with_border(true)
+            .auto_flip(false);
+        let area = popover.compute_area(viewport).unwrap();
+        assert_eq!(area.y, 0);
+        assert_eq!(area.height, 5);
+        assert!(area.bottom() <= anchor.y);
+    }
+
+    #[test]
+    fn left_placement_on_offset_viewport_stays_inside_viewport_and_left_of_anchor() {
+        let viewport = Rect::new(20, 5, 30, 15);
+        let anchor = Rect::new(24, 10, 8, 1);
+        let popover = Popover::new(anchor, Placement::Left)
+            .width(15)
+            .max_height(3)
+            .auto_flip(false);
+        let area = popover.compute_area(viewport).unwrap();
+        assert_eq!(area.x, 20);
+        assert_eq!(area.width, 4);
+        assert!(area.right() <= anchor.x);
     }
 }

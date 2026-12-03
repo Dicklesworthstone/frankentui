@@ -344,6 +344,9 @@ pub use telemetry::{
     is_safe_env_var, redact,
 };
 
+#[cfg(test)]
+pub(crate) static TRACING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(all(test, feature = "experimental"))]
 mod experimental_smoke {
     use crate::countmin_sketch::CountMinSketch;

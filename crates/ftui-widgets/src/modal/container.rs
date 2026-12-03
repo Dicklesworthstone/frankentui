@@ -186,8 +186,8 @@ impl ModalPosition {
     fn resolve(self, area: Rect, size: Size) -> Rect {
         let base_x = area.x as i32;
         let base_y = area.y as i32;
-        let max_x = base_x + (area.width as i32 - size.width as i32);
-        let max_y = base_y + (area.height as i32 - size.height as i32);
+        let max_x = base_x + (area.width as i32 - size.width as i32).max(0);
+        let max_y = base_y + (area.height as i32 - size.height as i32).max(0);
 
         let (mut x, mut y) = match self {
             Self::Center => (
@@ -892,6 +892,15 @@ mod tests {
         // center_x = 5 + (20-8)/2 = 11
         // y = 3 + 1 = 4
         assert_eq!(rect, Rect::new(11, 4, 8, 4));
+    }
+
+    #[test]
+    fn position_resolve_oversized_modal_does_not_panic() {
+        let area = Rect::new(5, 3, 10, 4);
+        let size = Size::new(20, 10);
+        let rect = ModalPosition::Center.resolve(area, size);
+        assert_eq!(rect.x, area.x);
+        assert_eq!(rect.y, area.y);
     }
 
     // --- ModalConfig tests ---

@@ -283,8 +283,19 @@ impl<'a> DriftVisualization<'a> {
 
     /// Color for a confidence value.
     fn confidence_color(&self, confidence: f64) -> PackedRgba {
-        let fallback = self.fallback_threshold.clamp(0.0, 1.0);
-        let caution = self.caution_threshold.clamp(fallback, 1.0);
+        if confidence.is_nan() {
+            return ZONE_RED;
+        }
+        let fallback = if self.fallback_threshold.is_nan() {
+            0.5
+        } else {
+            self.fallback_threshold.clamp(0.0, 1.0)
+        };
+        let caution = if self.caution_threshold.is_nan() {
+            0.8_f64.max(fallback)
+        } else {
+            self.caution_threshold.clamp(fallback, 1.0)
+        };
 
         if confidence >= caution {
             ZONE_GREEN
@@ -1095,5 +1106,15 @@ mod tests {
                 assert_eq!(frame.buffer.get(x, y).unwrap().content.as_char(), Some(' '));
             }
         }
+    }
+
+    #[test]
+    fn confidence_color_handles_nan_thresholds_and_values() {
+        let tl = make_drift_timeline();
+        let viz = DriftVisualization::new(&tl)
+            .fallback_threshold(f64::NAN)
+            .caution_threshold(f64::NAN);
+        assert_eq!(viz.confidence_color(f64::NAN), ZONE_RED);
+        assert_eq!(viz.confidence_color(0.95), ZONE_GREEN);
     }
 }

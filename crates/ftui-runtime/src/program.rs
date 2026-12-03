@@ -16275,6 +16275,9 @@ mod tests {
     fn headless_a11y_privacy_preserves_local_content_and_explicit_capture() {
         use tracing_subscriber::prelude::*;
 
+        let _trace_guard = crate::TRACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for enabled in [false, true] {
             for include_text in [false, true] {
                 for max_announcements in [2, 8] {
@@ -16291,6 +16294,7 @@ mod tests {
                         });
                     }
                     let (local, dropped) = tracing::subscriber::with_default(subscriber, || {
+                        tracing::callsite::rebuild_interest_cache();
                         exercise_a11y_privacy(config)
                     });
                     let trace = capture.0.lock().expect("capture lock").clone();
@@ -16341,13 +16345,18 @@ mod tests {
     fn headless_a11y_privacy_preserves_callback_when_evidence_write_fails() {
         use tracing_subscriber::prelude::*;
 
+        let _trace_guard = crate::TRACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let capture = A11yTraceCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
         let config = ProgramConfig::default()
             .with_accessibility(ScreenReaderPolicy::default())
             .with_evidence_sink(EvidenceSinkConfig::enabled_file("/dev/full"));
-        let (local, _) =
-            tracing::subscriber::with_default(subscriber, || exercise_a11y_privacy(config));
+        let (local, _) = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            exercise_a11y_privacy(config)
+        });
         assert!(!local.is_empty());
         assert!(
             local
@@ -16448,7 +16457,11 @@ mod tests {
         let (layer, provider) = telemetry.build_layer().expect("real OTLP exporter");
         let subscriber = tracing_subscriber::registry().with(layer);
         let evidence_path = temp_evidence_path("a11y_otlp_private");
+        let _trace_guard = crate::TRACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (local, _) = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             let _span = tracing::info_span!("a11y_privacy_live_export").entered();
             exercise_a11y_privacy(
                 ProgramConfig::default()
@@ -20777,6 +20790,9 @@ mod tests {
     fn asupersync_lane_falls_back_to_structured_without_feature() {
         use tracing_subscriber::prelude::*;
 
+        let _trace_guard = crate::TRACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let capture = A11yTraceCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone().with_filter(
             tracing_subscriber::filter::filter_fn(|metadata| {
@@ -20785,6 +20801,7 @@ mod tests {
             }),
         ));
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             assert_eq!(RuntimeLane::Asupersync.resolve(), RuntimeLane::Structured);
         });
         let warning = capture.0.lock().expect("capture lock");
@@ -20799,6 +20816,9 @@ mod tests {
     fn public_constructor_reports_fallback_once_and_actual_backend() {
         use tracing_subscriber::prelude::*;
 
+        let _trace_guard = crate::TRACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for (effect_queue, expected_backend) in [
             (EffectQueueConfig::default(), "spawned"),
             (
@@ -20817,6 +20837,7 @@ mod tests {
                 }),
             ));
             tracing::subscriber::with_default(subscriber, || {
+                tracing::callsite::rebuild_interest_cache();
                 let config = ProgramConfig::default()
                     .with_lane(RuntimeLane::Asupersync)
                     .with_effect_queue(effect_queue)
