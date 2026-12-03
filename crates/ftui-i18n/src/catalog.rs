@@ -297,8 +297,11 @@ impl StringCatalog {
     ) -> Option<String> {
         self.get_plural(locale, key, count).map(|template| {
             let count_str = count.to_string();
-            let mut all_args: Vec<(&str, &str)> = vec![("count", &count_str)];
+            // Place caller-supplied `extra_args` ahead of the default `count` so
+            // callers can supply a locale-formatted `{count}` override.
+            let mut all_args: Vec<(&str, &str)> = Vec::with_capacity(extra_args.len() + 1);
             all_args.extend_from_slice(extra_args);
+            all_args.push(("count", &count_str));
             interpolate(template, &all_args)
         })
     }
@@ -422,6 +425,12 @@ fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
                 if c == '}' {
                     found_close = true;
                     break;
+                }
+                if c == '{' {
+                    result.push('{');
+                    result.push_str(&placeholder);
+                    placeholder.clear();
+                    continue;
                 }
                 placeholder.push(c);
             }
@@ -823,5 +832,32 @@ mod tests {
         let report = catalog.coverage_report();
         assert_eq!(report.total_keys, 0);
         assert!(report.locales.is_empty());
+    }
+
+    #[test]
+    fn interpolate_handles_literal_braces_before_placeholder() {
+        let mut catalog = StringCatalog::new();
+        let mut en = LocaleStrings::new();
+        en.insert("syntax", "Expected { before {token}");
+        en.insert("braced", "{{name}}");
+        catalog.add_locale("en", en);
+
+        assert_eq!(
+            catalog.format("en", "syntax", &[("token", "foo")]),
+            Some("Expected { before foo".to_string())
+        );
+        assert_eq!(
+            catalog.format("en", "braced", &[("name", "Alice")]),
+            Some("{Alice}".to_string())
+        );
+    }
+
+    #[test]
+    fn format_plural_allows_overriding_count_via_extra_args() {
+        let catalog = english_catalog();
+        assert_eq!(
+            catalog.format_plural("en", "items", 1000, &[("count", "1,000")]),
+            Some("1,000 items".to_string())
+        );
     }
 }

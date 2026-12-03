@@ -307,6 +307,10 @@ impl NumberFormatter {
             is_negative,
         );
 
+        let rounded_is_zero =
+            int_str.bytes().all(|b| b == b'0') && frac_str.bytes().all(|b| b == b'0');
+        let emit_minus = is_negative && !rounded_is_zero;
+
         let padded_int = if int_str.len() < self.config.min_integer_digits {
             format!(
                 "{:0>width$}",
@@ -331,7 +335,7 @@ impl NumberFormatter {
         }
 
         let mut out = String::with_capacity(num_str.len() + 8);
-        if is_negative {
+        if emit_minus {
             out.push_str(self.symbols.minus_sign);
         }
 
@@ -1017,5 +1021,41 @@ mod tests {
     fn test_unsupported_locale() {
         let res = NumberFormatter::for_locale("xx-unsupported");
         assert!(matches!(res, Err(FormattingError::UnsupportedLocale(_))));
+    }
+
+    #[test]
+    fn test_negative_float_rounding_to_zero_omits_minus_sign() {
+        let en = NumberFormatter::for_locale("en").unwrap();
+        assert_eq!(en.format_float(-0.0001).unwrap(), "0");
+
+        let ceil = NumberFormatter::with_config(
+            "en",
+            NumberFormat::new()
+                .fraction_digits(0, 0)
+                .rounding_mode(RoundingMode::Ceil),
+        )
+        .unwrap();
+        assert_eq!(ceil.format_float(-0.1).unwrap(), "0");
+
+        let usd = NumberFormatter::with_config(
+            "en",
+            NumberFormat::new()
+                .style(NumberStyle::Currency {
+                    code: None,
+                    symbol: None,
+                })
+                .fraction_digits(2, 2),
+        )
+        .unwrap();
+        assert_eq!(usd.format_float(-0.001).unwrap(), "$0.00");
+
+        let pct = NumberFormatter::with_config(
+            "en",
+            NumberFormat::new()
+                .style(NumberStyle::Percent)
+                .fraction_digits(0, 0),
+        )
+        .unwrap();
+        assert_eq!(pct.format_float(-0.0001).unwrap(), "0%");
     }
 }

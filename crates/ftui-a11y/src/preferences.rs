@@ -245,21 +245,27 @@ impl MotionProfile {
     #[inline]
     #[must_use]
     pub const fn scaled_duration_ms(self, base_ms: u32) -> u32 {
-        ((base_ms as u64 * self.animation_scale_bps as u64) / 10_000) as u32
+        let scaled = (base_ms as u64 * self.animation_scale_bps as u64) / 10_000;
+        if scaled > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            scaled as u32
+        }
     }
 
-    /// Apply reduced-motion coalescing to a bounded announcement batch.
+    /// Apply reduced-motion filtering to a bounded announcement batch.
     ///
-    /// When [`announcement_coalescing`](Self::announcement_coalescing) is off
-    /// the input is returned verbatim (zero coalesced / downgraded). When on:
+    /// When both [`announcement_coalescing`](Self::announcement_coalescing) and
+    /// [`suppress_transient`](Self::suppress_transient) are off the input is
+    /// returned verbatim (zero coalesced / downgraded). Otherwise:
     ///
     /// - **Focus** and **live-region-policy** announcements are preserved as-is
     ///   (they are intentional, not motion).
-    /// - **Live-content** / **live-region-added** announcements (the
-    ///   motion-like churn) are coalesced per node ID, keeping only the *latest*
-    ///   occurrence, and — when
-    ///   [`suppress_transient`](Self::suppress_transient) is on — any
-    ///   assertive urgency is downgraded to polite.
+    /// - When [`announcement_coalescing`](Self::announcement_coalescing) is on,
+    ///   **live-content** / **live-region-added** announcements are coalesced
+    ///   per node ID, keeping only the *latest* occurrence.
+    /// - When [`suppress_transient`](Self::suppress_transient) is on, any
+    ///   assertive motion-like urgency is downgraded to polite.
     ///
     /// Output order is preserved from the (already deterministic) input, so the
     /// result is itself deterministic.
@@ -268,7 +274,7 @@ impl MotionProfile {
         self,
         input: &ScreenReaderAnnouncements,
     ) -> MotionFilteredAnnouncements {
-        if !self.announcement_coalescing {
+        if !self.announcement_coalescing && !self.suppress_transient {
             return MotionFilteredAnnouncements {
                 announcements: input.announcements.clone(),
                 dropped_count: input.dropped_count,
@@ -278,14 +284,17 @@ impl MotionProfile {
         }
 
         // Determine, for each coalescable node ID, the index of its LAST
-        // motion-like announcement. Earlier occurrences are dropped.
+        // motion-like announcement. Earlier occurrences are dropped when
+        // coalescing is enabled.
         let mut last_index_for_node: std::collections::HashMap<u64, usize> =
             std::collections::HashMap::new();
-        for (idx, ann) in input.announcements.iter().enumerate() {
-            if is_motion_like(ann.reason)
-                && let Some(node_id) = ann.node_id
-            {
-                last_index_for_node.insert(node_id, idx);
+        if self.announcement_coalescing {
+            for (idx, ann) in input.announcements.iter().enumerate() {
+                if is_motion_like(ann.reason)
+                    && let Some(node_id) = ann.node_id
+                {
+                    last_index_for_node.insert(node_id, idx);
+                }
             }
         }
 
@@ -295,7 +304,9 @@ impl MotionProfile {
 
         for (idx, ann) in input.announcements.iter().enumerate() {
             if is_motion_like(ann.reason) {
-                if let Some(node_id) = ann.node_id {
+                if self.announcement_coalescing
+                    && let Some(node_id) = ann.node_id
+                {
                     // Keep only the latest motion-like announcement per node.
                     if last_index_for_node.get(&node_id) != Some(&idx) {
                         coalesced_count += 1;
@@ -811,5 +822,55 @@ mod tests {
             m.filter_announcements(&batch),
             m.filter_announcements(&batch)
         );
+    }
+
+    #[test]
+    fn scaled_duration_saturates_instead_of_wrapping() {
+        let slow = MotionProfile {
+            animation_scale_bps: 20_000,
+            ..MotionProfile::FULL
+        };
+        assert_eq!(slow.scaled_duration_ms(2_147_483_648), u32::MAX);
+        assert_eq!(slow.scaled_duration_ms(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn suppress_transient_works_without_announcement_coalescing() {
+        let profile = MotionProfile {
+            reduced_motion: false,
+            animation_scale_bps: 10_000,
+            announcement_coalescing: false,
+            suppress_transient: true,
+        };
+        let batch = ScreenReaderAnnouncements {
+            announcements: vec![
+                ann(
+                    1,
+                    LiveRegion::Assertive,
+                    AnnouncementReason::LiveContentChanged,
+                    "step 1",
+                ),
+                ann(
+                    1,
+                    LiveRegion::Assertive,
+                    AnnouncementReason::LiveContentChanged,
+                    "step 2",
+                ),
+                ann(
+                    2,
+                    LiveRegion::Assertive,
+                    AnnouncementReason::FocusChanged,
+                    "button: OK",
+                ),
+            ],
+            dropped_count: 0,
+        };
+        let out = profile.filter_announcements(&batch);
+        assert_eq!(out.announcements.len(), 3);
+        assert_eq!(out.coalesced_count, 0);
+        assert_eq!(out.downgraded_count, 2);
+        assert_eq!(out.announcements[0].urgency, LiveRegion::Polite);
+        assert_eq!(out.announcements[1].urgency, LiveRegion::Polite);
+        assert_eq!(out.announcements[2].urgency, LiveRegion::Assertive);
     }
 }

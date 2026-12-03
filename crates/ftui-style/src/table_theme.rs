@@ -16,7 +16,11 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
 
 #[inline]
 fn lerp_color(a: PackedRgba, b: PackedRgba, t: f32) -> PackedRgba {
-    let t = t.clamp(0.0, 1.0);
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     PackedRgba::rgba(
         lerp_u8(a.r(), b.r(), t),
         lerp_u8(a.g(), b.g(), t),
@@ -196,7 +200,11 @@ impl Gradient {
     /// Sample the gradient at a normalized position in [0, 1].
     #[must_use]
     pub fn sample(&self, t: f32) -> PackedRgba {
-        let t = t.clamp(0.0, 1.0);
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let Some(first) = self.stops.first() else {
             return PackedRgba::TRANSPARENT;
         };
@@ -1558,7 +1566,7 @@ impl TableTheme {
                 row_hover: Style::new()
                     .fg(PackedRgba::rgb(245, 245, 245))
                     .bg(PackedRgba::rgb(60, 60, 60)),
-                divider: Style::new().fg(PackedRgba::rgb(74, 85, 104)),
+                divider: Style::new().fg(PackedRgba::rgb(110, 122, 144)),
             },
         )
     }
@@ -1577,9 +1585,9 @@ impl TableTheme {
         let header_bg = classic_color(profile, (0, 90, 140), Ansi16::Blue);
         let row_fg = classic_color(profile, (230, 230, 230), Ansi16::White);
         let row_alt_bg = classic_color(profile, (30, 30, 30), Ansi16::Black);
-        let selected_bg = classic_color(profile, (160, 90, 10), Ansi16::Yellow);
+        let selected_bg = classic_color(profile, (215, 155, 40), Ansi16::Yellow);
         let hover_bg = classic_color(profile, (70, 70, 70), Ansi16::BrightBlack);
-        let divider = classic_color(profile, (120, 120, 120), Ansi16::BrightBlack);
+        let divider = classic_color(profile, (140, 140, 140), Ansi16::BrightBlack);
 
         Self::build(
             TablePresetId::TerminalClassic,
@@ -1683,9 +1691,6 @@ fn resolve_effects_for_scope(
         min_priority = min_priority.min(rule.priority);
         max_priority = max_priority.max(rule.priority);
     }
-    if min_priority == u8::MAX {
-        return base;
-    }
 
     let mut resolved = base;
     for priority in min_priority..=max_priority {
@@ -1706,6 +1711,9 @@ fn resolve_effects_for_scope(
 #[inline]
 fn apply_effect_rule(mut base: Style, rule: &TableEffectRule, phase: f32) -> Style {
     let sample = sample_effect(&rule.effect, phase);
+    if !sample.alpha.is_finite() {
+        return base;
+    }
     let alpha = sample.alpha.clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return base;
@@ -1805,7 +1813,11 @@ fn sample_effect(effect: &TableEffect, phase: f32) -> EffectSample {
 
 #[inline]
 fn normalize_phase(phase: f32) -> f32 {
-    phase.rem_euclid(1.0)
+    if !phase.is_finite() {
+        return 0.0;
+    }
+    let t = phase.rem_euclid(1.0);
+    if t >= 1.0 { 0.0 } else { t }
 }
 
 #[inline]
@@ -1821,6 +1833,9 @@ fn breathing_curve(t: f32, asymmetry: f32) -> f32 {
 
 #[inline]
 fn skew_phase(t: f32, asymmetry: f32) -> f32 {
+    if !asymmetry.is_finite() {
+        return t;
+    }
     let skew = asymmetry.clamp(-0.9, 0.9);
     if skew == 0.0 {
         return t;
@@ -1834,7 +1849,12 @@ fn skew_phase(t: f32, asymmetry: f32) -> f32 {
 
 #[inline]
 fn with_alpha(color: PackedRgba, alpha: f32) -> PackedRgba {
-    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let factor = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let a = (f32::from(color.a()) * factor).round() as u8;
     PackedRgba::rgba(color.r(), color.g(), color.b(), a)
 }
 
@@ -2436,25 +2456,23 @@ mod tests {
 
     #[test]
     fn presets_meet_wcag_contrast_targets() {
-        let presets = [
-            TablePresetId::Aurora,
-            TablePresetId::Graphite,
-            TablePresetId::Neon,
-            TablePresetId::Slate,
-            TablePresetId::Solar,
-            TablePresetId::Orchard,
-            TablePresetId::Paper,
-            TablePresetId::Midnight,
-            TablePresetId::TerminalClassic,
-        ];
-
-        for preset in presets {
-            let theme = match preset {
-                TablePresetId::TerminalClassic => {
-                    TableTheme::terminal_classic_for(ColorDepth::Ansi16)
+        let mut cases: Vec<(TablePresetId, TableTheme)> = Vec::new();
+        for &preset in TablePresetId::ALL {
+            if preset == TablePresetId::TerminalClassic {
+                for depth in [
+                    ColorDepth::Mono,
+                    ColorDepth::Ansi16,
+                    ColorDepth::Ansi256,
+                    ColorDepth::TrueColor,
+                ] {
+                    cases.push((preset, TableTheme::terminal_classic_for(depth)));
                 }
-                _ => TableTheme::preset(preset),
-            };
+            } else {
+                cases.push((preset, TableTheme::preset(preset)));
+            }
+        }
+
+        for (preset, theme) in cases {
             let base = base_bg(&theme);
 
             let header_fg = expect_fg(preset, "header", theme.header);
@@ -3668,5 +3686,96 @@ mod tests {
         assert_eq!(cloned.style_hash(), theme.style_hash());
         assert_eq!(cloned.effects_hash(), theme.effects_hash());
         assert_eq!(cloned.preset_id, theme.preset_id);
+    }
+
+    #[test]
+    fn effect_rule_with_u8_max_priority_is_applied() {
+        let theme = TableTheme::aurora().with_effect(
+            TableEffectRule::new(
+                TableEffectTarget::AllRows,
+                TableEffect::Pulse {
+                    fg_a: PackedRgba::RED,
+                    fg_b: PackedRgba::RED,
+                    bg_a: PackedRgba::BLACK,
+                    bg_b: PackedRgba::BLACK,
+                    speed: 1.0,
+                    phase_offset: 0.0,
+                },
+            )
+            .priority(u8::MAX),
+        );
+        let base = Style::new().fg(PackedRgba::WHITE);
+        let out = theme.effect_resolver().resolve(
+            base,
+            TableEffectScope::row(TableSection::Body, 0),
+            0.5,
+        );
+        assert_eq!(out.fg, Some(PackedRgba::RED));
+    }
+
+    #[test]
+    fn non_finite_phase_and_overflow_never_corrupt_to_transparent_black() {
+        let theme = TableTheme::graphite().with_effect(TableEffectRule::new(
+            TableEffectTarget::AllRows,
+            TableEffect::Pulse {
+                fg_a: PackedRgba::RED,
+                fg_b: PackedRgba::BLUE,
+                bg_a: PackedRgba::WHITE,
+                bg_b: PackedRgba::WHITE,
+                speed: 10.0,
+                phase_offset: 0.0,
+            },
+        ));
+        let base = Style::new().fg(PackedRgba::GREEN).bg(PackedRgba::WHITE);
+        for phase in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e38_f32] {
+            let out = theme.effect_resolver().resolve(
+                base,
+                TableEffectScope::row(TableSection::Body, 0),
+                phase,
+            );
+            assert_eq!(out.fg, Some(PackedRgba::RED));
+            assert_eq!(out.bg, Some(PackedRgba::WHITE));
+        }
+
+        let glow = TableTheme::graphite().with_effect(TableEffectRule::new(
+            TableEffectTarget::AllRows,
+            TableEffect::BreathingGlow {
+                fg: PackedRgba::RED,
+                bg: PackedRgba::BLUE,
+                intensity: f32::NAN,
+                speed: 1.0,
+                phase_offset: 0.0,
+                asymmetry: f32::NAN,
+            },
+        ));
+        let out = glow.effect_resolver().resolve(
+            base,
+            TableEffectScope::row(TableSection::Body, 0),
+            f32::NAN,
+        );
+        assert_eq!(out.fg, Some(PackedRgba::GREEN));
+        assert_eq!(out.bg, Some(PackedRgba::WHITE));
+    }
+
+    #[test]
+    fn with_alpha_preserves_source_alpha_for_transparent_effects() {
+        let theme = TableTheme::graphite().with_effect(
+            TableEffectRule::new(
+                TableEffectTarget::AllRows,
+                TableEffect::GradientSweep {
+                    gradient: Gradient::new(vec![]),
+                    speed: 1.0,
+                    phase_offset: 0.0,
+                },
+            )
+            .blend_mode(BlendMode::Multiply),
+        );
+        let out = theme.effect_resolver().resolve(
+            Style::new().fg(PackedRgba::WHITE).bg(PackedRgba::WHITE),
+            TableEffectScope::row(TableSection::Body, 0),
+            0.0,
+        );
+        assert_eq!(out.fg, Some(PackedRgba::WHITE));
+        assert_eq!(out.bg, Some(PackedRgba::WHITE));
     }
 }

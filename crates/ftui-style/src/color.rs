@@ -71,9 +71,15 @@ pub fn contrast_ratio(fg: Rgb, bg: Rgb) -> f64 {
 }
 
 /// Compute WCAG 2.0 contrast ratio between two `PackedRgba` colors.
+///
+/// Translucent foreground colors are alpha-composited over the opaque
+/// background via source-over blending before luminance is evaluated, so
+/// fully transparent text yields a `1.0:1` contrast ratio.
 #[must_use]
 pub fn contrast_ratio_packed(fg: PackedRgba, bg: PackedRgba) -> f64 {
-    contrast_ratio(Rgb::from(fg), Rgb::from(bg))
+    let bg_opaque = PackedRgba::rgb(bg.r(), bg.g(), bg.b());
+    let effective_fg = fg.over(bg_opaque);
+    contrast_ratio(Rgb::from(effective_fg), Rgb::from(bg_opaque))
 }
 
 /// Check if a color combination meets WCAG 2.0 AA for normal text (4.5:1).
@@ -1364,6 +1370,24 @@ mod downgrade_edge_cases {
             (126..=130).contains(&mid_gray),
             "Mid gray luma {} not near 128",
             mid_gray
+        );
+    }
+
+    #[test]
+    fn contrast_ratio_packed_composites_foreground_alpha() {
+        let ratio = contrast_ratio_packed(PackedRgba::TRANSPARENT, PackedRgba::WHITE);
+        assert!(
+            (ratio - 1.0).abs() < 1e-6,
+            "transparent foreground must have 1:1 contrast, got {ratio}"
+        );
+        assert!(!meets_wcag_aa_packed(
+            PackedRgba::TRANSPARENT,
+            PackedRgba::WHITE
+        ));
+        let dark = PackedRgba::rgb(20, 20, 20);
+        assert_eq!(
+            best_text_color_packed(PackedRgba::WHITE, &[dark, PackedRgba::TRANSPARENT]),
+            dark
         );
     }
 }

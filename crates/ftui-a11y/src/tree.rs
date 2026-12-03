@@ -314,15 +314,33 @@ impl A11yTree {
             self.collect_mirror_order(root, 0, &mut visited, &mut order);
         }
 
-        let mut disconnected: Vec<u64> = self
+        let mut disconnected_roots: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|(id, node)| {
+                !visited.contains(*id)
+                    && node
+                        .parent
+                        .is_none_or(|p| !self.nodes.contains_key(&p) || visited.contains(&p))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        disconnected_roots.sort_unstable();
+
+        for id in disconnected_roots {
+            self.collect_mirror_order(id, 0, &mut visited, &mut order);
+        }
+
+        // Fallback pass for any remaining unvisited nodes belonging to disconnected cycles.
+        let mut disconnected_cycles: Vec<u64> = self
             .nodes
             .keys()
             .copied()
             .filter(|id| !visited.contains(id))
             .collect();
-        disconnected.sort_unstable();
+        disconnected_cycles.sort_unstable();
 
-        for id in disconnected {
+        for id in disconnected_cycles {
             self.collect_mirror_order(id, 0, &mut visited, &mut order);
         }
 
@@ -813,6 +831,25 @@ fn diff_state(
         };
     }
 
+    fn opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+        match (a, b) {
+            (Some(x), Some(y)) => (x.is_nan() && y.is_nan()) || x == y,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    macro_rules! check_option_f64 {
+        ($field:ident) => {
+            if !opt_f64_eq(old.$field, new.$field) {
+                changes.push(A11yChange::StateChanged {
+                    field: stringify!($field).to_owned(),
+                    description: format!("{:?}", new.$field),
+                });
+            }
+        };
+    }
+
     check_bool!(focused);
     check_bool!(disabled);
     check_option!(checked);
@@ -821,9 +858,9 @@ fn diff_state(
     check_bool!(readonly);
     check_bool!(required);
     check_bool!(busy);
-    check_option!(value_now);
-    check_option!(value_min);
-    check_option!(value_max);
+    check_option_f64!(value_now);
+    check_option_f64!(value_min);
+    check_option_f64!(value_max);
 
     if old.value_text != new.value_text {
         changes.push(A11yChange::StateChanged {
@@ -1046,7 +1083,7 @@ fn node_summary(
 
     let mut states = state_summaries(&node.state);
     states.extend(cleared_states.iter().map(|text| (*text).to_owned()));
-    if focused || node.state.focused {
+    if focused {
         states.insert(0, "focused".to_owned());
     }
     if !states.is_empty() {
@@ -1940,6 +1977,67 @@ mod focused_state_tests {
         assert_eq!(
             batch.announcements[0].text,
             "slider: Control. focused, expanded, selected, value 20"
+        );
+    }
+
+    #[test]
+    fn diff_is_reflexive_with_nan_value_fields() {
+        let mut node =
+            A11yNodeInfo::new(1, A11yRole::Slider, Rect::new(0, 0, 20, 1)).with_name("Gain");
+        node.state.value_now = Some(f64::NAN);
+        node.state.value_min = Some(f64::NAN);
+        node.state.value_max = Some(f64::NAN);
+        let tree = snapshot(vec![node], Some(1));
+
+        let diff = tree.diff(&tree);
+        assert!(
+            diff.is_empty(),
+            "identical trees with NaN values must diff empty: {diff:?}"
+        );
+        let batch = tree.screen_reader_announcements_since(&tree, ScreenReaderPolicy::default());
+        assert!(batch.announcements.is_empty());
+    }
+
+    #[test]
+    fn screen_reader_mirror_preserves_disconnected_subtree_hierarchy() {
+        let mut b = A11yTreeBuilder::new();
+        b.add_node(
+            A11yNodeInfo::new(1, A11yRole::Window, Rect::new(0, 0, 80, 1)).with_name("Header"),
+        );
+        b.add_node(
+            A11yNodeInfo::new(500, A11yRole::Dialog, Rect::new(10, 5, 40, 10))
+                .with_name("Confirm")
+                .with_children(vec![50]),
+        );
+        b.add_node(
+            A11yNodeInfo::new(50, A11yRole::Button, Rect::new(12, 10, 8, 1))
+                .with_name("OK")
+                .with_parent(500),
+        );
+        b.set_root(1);
+
+        let mirror = b
+            .build()
+            .screen_reader_mirror(ScreenReaderPolicy::default());
+        assert_eq!(
+            mirror.lines,
+            vec!["window: Header", "dialog: Confirm", "  button: OK"]
+        );
+    }
+
+    #[test]
+    fn screen_reader_mirror_ignores_stale_per_node_focused_flag() {
+        let mut stale =
+            A11yNodeInfo::new(1, A11yRole::Button, Rect::new(0, 0, 10, 1)).with_name("Cancel");
+        stale.state.focused = true;
+        let active =
+            A11yNodeInfo::new(2, A11yRole::Button, Rect::new(12, 0, 10, 1)).with_name("Save");
+
+        let mirror = snapshot(vec![stale, active], Some(2))
+            .screen_reader_mirror(ScreenReaderPolicy::default());
+        assert_eq!(
+            mirror.lines,
+            vec!["button: Cancel", "button: Save. focused"]
         );
     }
 }

@@ -175,10 +175,10 @@ impl Theme {
     }
 
     fn detect_dark_mode_from_colorfgbg(colorfgbg: Option<&str>) -> bool {
-        // COLORFGBG format: "fg;bg" where values are ANSI color indices
-        // Common light terminals use bg=15 (white), dark use bg=0 (black)
+        // COLORFGBG format: "fg;bg" (or "fg;extra;bg") where values are ANSI color indices.
+        // Require a ';' delimiter so single-token values default to dark mode.
         if let Some(colorfgbg) = colorfgbg
-            && let Some(bg_part) = colorfgbg.split(';').next_back()
+            && let Some((_, bg_part)) = colorfgbg.rsplit_once(';')
             && let Ok(bg) = bg_part.trim().parse::<u8>()
         {
             // High ANSI indices (7, 15) typically mean light background
@@ -1361,8 +1361,18 @@ mod tests {
 
     #[test]
     fn detect_dark_mode_with_no_semicolon() {
-        let result = Theme::detect_dark_mode_from_colorfgbg(Some("0"));
-        assert!(result, "COLORFGBG without semicolon should default to dark");
+        assert!(
+            Theme::detect_dark_mode_from_colorfgbg(Some("0")),
+            "COLORFGBG without semicolon should default to dark"
+        );
+        assert!(
+            Theme::detect_dark_mode_from_colorfgbg(Some("15")),
+            "single-token COLORFGBG='15' without semicolon must default to dark"
+        );
+        assert!(
+            Theme::detect_dark_mode_from_colorfgbg(Some("7")),
+            "single-token COLORFGBG='7' without semicolon must default to dark"
+        );
     }
 
     #[test]
