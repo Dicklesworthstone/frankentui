@@ -1031,14 +1031,24 @@ impl Widget for CommandPalette {
             area
         } else {
             // Calculate palette dimensions: centered, ~60% width, height based on results.
-            let palette_width = (area.width * 3 / 5).max(30).min(area.width - 2);
+            let palette_width = ((u32::from(area.width) * 3 / 5) as u16)
+                .max(30)
+                .min(area.width.saturating_sub(2));
             let result_rows = self.filtered.len().min(self.max_visible);
             // +3 for: border top, query line, border bottom. +1 if empty hint.
-            let palette_height = (result_rows as u16 + 3)
+            let palette_height = u16::try_from(result_rows)
+                .unwrap_or(u16::MAX)
+                .saturating_add(3)
                 .max(5)
                 .min(area.height.saturating_sub(2));
-            let palette_x = area.x + (area.width.saturating_sub(palette_width)) / 2;
-            let palette_y = area.y + area.height / 6; // ~1/6 from top
+            let palette_x = area
+                .x
+                .saturating_add(area.width.saturating_sub(palette_width) / 2);
+            let palette_y = area
+                .y
+                .saturating_add(area.height / 6) // ~1/6 from top
+                .min(area.bottom().saturating_sub(palette_height))
+                .max(area.y);
             Rect::new(palette_x, palette_y, palette_width, palette_height)
         };
 
@@ -3569,6 +3579,38 @@ mod widget_tests {
                 .and_then(|c| c.content.as_char()),
             Some('╯')
         );
+    }
+
+    #[test]
+    fn render_tall_palette_keeps_bottom_border_inside_area() {
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let mut palette = CommandPalette::new().with_max_visible(25);
+        for i in 0..25 {
+            palette.register(format!("Command {i}"), None, &[]);
+        }
+        palette.open();
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(80, 24, &mut pool);
+        palette.render(area, &mut frame);
+
+        // Bottom border must land inside row 23 (never clipped past area.bottom()).
+        let mut found_bottom_left = false;
+        let mut found_bottom_right = false;
+        for x in area.x..area.right() {
+            match frame
+                .buffer
+                .get(x, area.bottom() - 1)
+                .and_then(|c| c.content.as_char())
+            {
+                Some('╰') => found_bottom_left = true,
+                Some('╯') => found_bottom_right = true,
+                _ => {}
+            }
+        }
+        assert!(found_bottom_left && found_bottom_right);
     }
 
     #[test]
