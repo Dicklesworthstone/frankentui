@@ -201,6 +201,11 @@ impl FocusGraph {
         self.nodes.keys().copied()
     }
 
+    /// Iterate `(id, node)` pairs directly without per-node hash lookups.
+    pub(crate) fn nodes_iter(&self) -> impl Iterator<Item = (FocusId, &FocusNode)> + '_ {
+        self.nodes.iter().map(|(&id, node)| (id, node))
+    }
+
     /// Nodes in tab order (ascending `tab_index`, ties broken by ID).
     /// Skips nodes with `tab_index < 0` or `!is_focusable`.
     pub fn tab_order(&self) -> Vec<FocusId> {

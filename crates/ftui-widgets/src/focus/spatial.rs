@@ -62,21 +62,19 @@ pub(crate) fn spatial_navigate_filtered(
 
     let mut best: Option<(FocusId, i64)> = None;
 
-    // Pre-collect candidate data to avoid per-candidate HashMap lookups.
-    for candidate_id in graph.node_ids() {
-        if candidate_id == origin {
-            continue;
-        }
-        let Some(candidate) = graph.get(candidate_id) else {
-            continue;
-        };
-        if !candidate.is_focusable || !allow(candidate_id) {
+    // Iterate graph nodes directly to avoid per-candidate HashMap lookups.
+    for (candidate_id, candidate) in graph.nodes_iter() {
+        if candidate_id == origin || !candidate.is_focusable {
             continue;
         }
 
         let cc = center_i32(&candidate.bounds);
 
         if !in_quadrant_i32(oc, cc, dir) {
+            continue;
+        }
+
+        if !allow(candidate_id) {
             continue;
         }
 
