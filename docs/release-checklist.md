@@ -94,7 +94,18 @@ Both default mode and `--strict` are **fail-closed**: any check with status `fai
    - Confirm docs.rs build status for `ftui` `X.Y.Z`.
    - Ensure `origin/master` matches `origin/main`: `git push origin main:master`.
 
-## 5. Rollback & Yank Policy
+## 5. Cross-Compilation Notes (`aarch64-unknown-linux-gnu`)
+
+When cross-compiling release binaries for glibc 2.28 via `cargo-zigbuild` (for example `cargo zigbuild --locked --release -p ftui-demo-showcase --bin profile_sweep --target aarch64-unknown-linux-gnu.2.28`) using `zig 0.14.1` (LLVM 19.1.7) with the pinned `rustc` toolchain (LLVM 23.1.0), the linker can emit repeated warnings:
+
+```text
+warning: linker stderr: '-b16b16' is not a recognized feature for this target (ignoring feature)
+warning: linker stderr: '-use-scalar-inc-vl' is not a recognized feature for this target (ignoring feature)
+```
+
+These warnings are **harmless**: `zig 0.14.1`'s `std/Target/aarch64.zig` emits `-b16b16` and `-use-scalar-inc-vl` into Clang `-cc1` / LLVM IR target-features for `aarch64-linux-gnu.2.28`, whereas LLVM 20+ split `b16b16` into `sve-b16b16`/`sme-b16b16` and removed `use-scalar-inc-vl`, so `rust-lld` (LLVM 23.1.0) ignores both unrecognized negative feature flags while producing a valid `aarch64` binary. Verify the resulting binary under `qemu-aarch64` (e.g. `qemu-aarch64 target/aarch64-unknown-linux-gnu/release/profile_sweep --cycles 1 --render-mode view --json`).
+
+## 6. Rollback & Yank Policy
 
 - **Never delete git tags or force-push `main`/`master`.** Tag deletion is forbidden by `AGENTS.md`.
 - **Crates.io versions are immutable.** If a broken release is published, fix forward with `vX.Y.(Z+1)`.
