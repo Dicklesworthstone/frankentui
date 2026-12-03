@@ -71,9 +71,15 @@ except ModuleNotFoundError:
 PY
 
 COV_RUSTFLAGS="${RUSTFLAGS:-} -C instrument-coverage -Z coverage-options=branch -C debuginfo=0"
+COV_RUSTFLAGS_CONFIG="$(python3 - "${COV_RUSTFLAGS}" <<'PY'
+import json, shlex, sys
+tokens = shlex.split(sys.argv[1])
+print("build.rustflags=" + json.dumps(tokens))
+PY
+)"
 
 echo "[coverage] discovering complete executed object set for doctor_frankentui (cold or warm cache)"
-python3 - "${ROOT_DIR}" "${COV_TARGET_DIR}" "${COV_RUSTFLAGS}" "${OBJECTS_JSON}" <<'PY'
+python3 - "${ROOT_DIR}" "${COV_TARGET_DIR}" "${COV_RUSTFLAGS}" "${COV_RUSTFLAGS_CONFIG}" "${OBJECTS_JSON}" <<'PY'
 import json
 import os
 import subprocess
@@ -83,7 +89,8 @@ from pathlib import Path
 root_dir = Path(sys.argv[1])
 target_dir = sys.argv[2]
 cov_rustflags = sys.argv[3]
-objects_json_path = Path(sys.argv[4])
+cov_rustflags_config = sys.argv[4]
+objects_json_path = Path(sys.argv[5])
 
 env = os.environ.copy()
 probe_env = env.copy()
@@ -106,11 +113,23 @@ else:
     env.pop("RCH_CARGO_WRAPPER_BYPASS", None)
     env.setdefault("RCH_QUEUE_WHEN_BUSY", "1")
 env["CARGO_TARGET_DIR"] = target_dir
-env["RUSTFLAGS"] = cov_rustflags
+# Pass coverage flags via --config build.rustflags (which RCH forwards verbatim)
+# and clear RUSTFLAGS so it cannot override build.rustflags locally.
+env.pop("RUSTFLAGS", None)
 env["DOCTOR_REAL_TOOL_INTEGRATION"] = "1"
 
 proc = subprocess.run(
-    ["cargo", "test", "-p", "doctor_frankentui", "--all-targets", "--no-run", "--message-format=json"],
+    [
+        "cargo",
+        "test",
+        "-p",
+        "doctor_frankentui",
+        "--all-targets",
+        "--no-run",
+        "--message-format=json",
+        "--config",
+        cov_rustflags_config,
+    ],
     cwd=root_dir,
     env=env,
     stdout=subprocess.PIPE,
@@ -118,8 +137,27 @@ proc = subprocess.run(
     check=True,
 )
 
+
+def resolve_local_executable(raw_exe: str, local_target: Path) -> str | None:
+    direct = Path(raw_exe)
+    if direct.is_file():
+        return str(direct)
+    # RCH rewrites CARGO_TARGET_DIR on remote workers (e.g. .rch-target-<worker>-pool-<hash>/debug/...)
+    # and retrieves built executables back into local_target/debug/...
+    marker = "/debug/"
+    if marker in raw_exe:
+        candidate = local_target / "debug" / raw_exe.split(marker, 1)[1]
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+local_target_path = Path(target_dir)
 executables: list[str] = []
+test_executables: list[str] = []
+bin_executable: str | None = None
 seen: set[str] = set()
+seen_tests: set[str] = set()
 for line in proc.stdout.splitlines():
     line = line.strip()
     if not line.startswith("{"):
@@ -130,12 +168,36 @@ for line in proc.stdout.splitlines():
     pkg_id = msg.get("package_id", "")
     if "doctor_frankentui" not in pkg_id:
         continue
-    exe = msg.get("executable")
-    if exe and exe not in seen and Path(exe).is_file():
+    raw_exe = msg.get("executable")
+    if not raw_exe:
+        continue
+    exe = resolve_local_executable(raw_exe, local_target_path)
+    if not exe:
+        continue
+    if exe not in seen:
         seen.add(exe)
         executables.append(exe)
+    profile = msg.get("profile") or {}
+    target = msg.get("target") or {}
+    if profile.get("test") is True and exe not in seen_tests:
+        seen_tests.add(exe)
+        test_executables.append(exe)
+    elif (
+        profile.get("test") is False
+        and target.get("name") == "doctor_frankentui"
+        and "bin" in (target.get("kind") or [])
+    ):
+        bin_executable = exe
 
-if not executables:
+if bin_executable is None:
+    fallback_bin = local_target_path / "debug" / "doctor_frankentui"
+    if fallback_bin.is_file():
+        bin_executable = str(fallback_bin)
+        if bin_executable not in seen:
+            seen.add(bin_executable)
+            executables.append(bin_executable)
+
+if not executables or not test_executables:
     raise SystemExit("[coverage] failed to discover any doctor_frankentui test/bin executables")
 
 payload = {
@@ -144,27 +206,56 @@ payload = {
     "rustflags": cov_rustflags.strip(),
     "executable_count": len(executables),
     "executables": executables,
+    "test_executable_count": len(test_executables),
+    "test_executables": test_executables,
+    "bin_executable": bin_executable,
 }
 objects_json_path.write_text(json.dumps(payload, indent=2) + "\n")
-print(f"[coverage] discovered {len(executables)} instrumented executables -> {objects_json_path}")
+print(
+    f"[coverage] discovered {len(executables)} instrumented executables "
+    f"({len(test_executables)} test binaries) -> {objects_json_path}"
+)
 PY
 
 echo "[coverage] executing doctor_frankentui unit + integration test suite with DOCTOR_REAL_TOOL_INTEGRATION=1"
 if [[ "${RCH_CARGO_WRAPPER_BYPASS:-}" != "0" ]] && RCH_CARGO_WRAPPER_BYPASS=1 cargo -V >/dev/null 2>&1; then
-  RCH_CARGO_WRAPPER_BYPASS=1 \
+  env -u RUSTFLAGS \
+    RCH_CARGO_WRAPPER_BYPASS=1 \
     CARGO_TARGET_DIR="${COV_TARGET_DIR}" \
-    RUSTFLAGS="${COV_RUSTFLAGS}" \
     DOCTOR_REAL_TOOL_INTEGRATION=1 \
     LLVM_PROFILE_FILE="${PROFRAW_DIR}/doctor-%p-%m.profraw" \
-    cargo test -p doctor_frankentui --all-targets
+    cargo test -p doctor_frankentui --all-targets --config "${COV_RUSTFLAGS_CONFIG}"
 else
-  env -u RCH_CARGO_WRAPPER_BYPASS \
-    RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}" \
-    CARGO_TARGET_DIR="${COV_TARGET_DIR}" \
-    RUSTFLAGS="${COV_RUSTFLAGS}" \
-    DOCTOR_REAL_TOOL_INTEGRATION=1 \
-    LLVM_PROFILE_FILE="${PROFRAW_DIR}/doctor-%p-%m.profraw" \
-    cargo test -p doctor_frankentui --all-targets
+  # Under RCH, `cargo test` executes on a remote worker whose .profraw files would not be
+  # written to local PROFRAW_DIR. Run the RCH-compiled, locally retrieved instrumented test
+  # executables directly on this host so local real tools and local .profraw collection work.
+  python3 - "${ROOT_DIR}" "${COV_TARGET_DIR}" "${PROFRAW_DIR}" "${OBJECTS_JSON}" <<'PY'
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+root_dir = Path(sys.argv[1])
+target_dir = sys.argv[2]
+profraw_dir = sys.argv[3]
+objects_payload = json.loads(Path(sys.argv[4]).read_text())
+test_executables = objects_payload["test_executables"]
+bin_executable = objects_payload.get("bin_executable")
+crate_dir = root_dir / "crates" / "doctor_frankentui"
+
+env = os.environ.copy()
+env["CARGO_MANIFEST_DIR"] = str(crate_dir)
+env["CARGO_TARGET_DIR"] = target_dir
+env["DOCTOR_REAL_TOOL_INTEGRATION"] = "1"
+env["LLVM_PROFILE_FILE"] = f"{profraw_dir}/doctor-%p-%m.profraw"
+if bin_executable:
+    env["CARGO_BIN_EXE_doctor_frankentui"] = bin_executable
+
+for idx, exe in enumerate(test_executables, 1):
+    print(f"[coverage] ({idx}/{len(test_executables)}) running {Path(exe).name}", flush=True)
+    subprocess.run([exe], cwd=crate_dir, env=env, check=True)
+PY
 fi
 
 echo "[coverage] merging profraw files and exporting branch+line+function coverage summary"

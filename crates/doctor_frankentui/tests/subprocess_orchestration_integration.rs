@@ -10,7 +10,9 @@ use tempfile::tempdir;
 use std::os::unix::fs::PermissionsExt;
 
 fn doctor_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_doctor_frankentui"))
+    std::env::var_os("CARGO_BIN_EXE_doctor_frankentui")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_doctor_frankentui")))
 }
 
 fn resolve_command_path(command: &str) -> Option<PathBuf> {
