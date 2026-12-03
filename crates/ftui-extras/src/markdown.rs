@@ -2174,6 +2174,7 @@ impl<'t> RenderState<'t> {
                     let remaining = content_limit.saturating_sub(used);
                     if remaining > 0 {
                         let (left, _right) = span.split_at_cell(remaining);
+                        used += left.width();
                         out.push(left);
                     }
                     break;
@@ -2181,8 +2182,10 @@ impl<'t> RenderState<'t> {
             }
         }
 
-        out.push(Span::styled("…", base_style));
-        (out, max_width)
+        let ellipsis = Span::styled("…", base_style);
+        let ellipsis_width = ellipsis.width();
+        out.push(ellipsis);
+        (out, used + ellipsis_width)
     }
 
     fn apply_table_cell_style(
@@ -2468,17 +2471,15 @@ fn mermaid_buffer_to_lines(buf: &Buffer) -> Vec<Line> {
 
         for x in 0..buf.width() {
             let cell = buf.get(x, y).expect("buffer cell");
-            let is_continuation = cell.content.is_continuation();
-            let ch = if cell.content.is_empty() || is_continuation {
+            if cell.content.is_continuation() {
+                continue;
+            }
+            let ch = if cell.content.is_empty() {
                 ' '
             } else {
                 cell.content.as_char().unwrap_or(' ')
             };
-            let style = if is_continuation {
-                current_style.unwrap_or_else(|| mermaid_style_from_cell(cell))
-            } else {
-                mermaid_style_from_cell(cell)
-            };
+            let style = mermaid_style_from_cell(cell);
 
             if let Some(existing) = current_style {
                 if existing != style {
@@ -3975,5 +3976,50 @@ The time complexity is **O(2^n)** which can be improved with memoization."#;
         assert_eq!(lines_pad2[0], "┌─────┬─────┐");
         assert_eq!(lines_pad2[1], "│  A  │  B  │");
         assert_eq!(lines_pad2[3], "│  1  │  2  │");
+    }
+
+    #[test]
+    fn table_cell_truncation_with_wide_char_preserves_column_alignment() {
+        use ftui_core::text_width::display_width;
+
+        let md = "| Col |\n|-----|\n| 漢字漢字 |";
+        let theme = MarkdownTheme::default();
+        // Force narrow table width so wide CJK text must truncate with ellipsis.
+        let text = MarkdownRenderer::new(theme).table_max_width(8).render(md);
+        let rendered = plain(&text);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert!(lines.len() >= 4, "expected full table lines, got {lines:?}");
+        let top_width = display_width(lines[0]);
+        for (i, line) in lines.iter().enumerate() {
+            assert_eq!(
+                display_width(line),
+                top_width,
+                "table row {i} ({line:?}) must match top border width {top_width}"
+            );
+        }
+    }
+
+    #[cfg(feature = "diagram")]
+    #[test]
+    fn mermaid_buffer_to_lines_skips_wide_char_continuation_cells() {
+        use ftui_core::text_width::display_width;
+
+        let mut buf = Buffer::new(6, 1);
+        buf.set_fast(0, 0, Cell::from_char('│'));
+        buf.set_fast(1, 0, Cell::from_char('漢'));
+        buf.set_fast(2, 0, Cell::CONTINUATION);
+        buf.set_fast(3, 0, Cell::from_char('字'));
+        buf.set_fast(4, 0, Cell::CONTINUATION);
+        buf.set_fast(5, 0, Cell::from_char('│'));
+
+        let lines = mermaid_buffer_to_lines(&buf);
+        assert_eq!(lines.len(), 1);
+        let rendered: String = lines[0]
+            .spans()
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(rendered, "│漢字│");
+        assert_eq!(display_width(&rendered), 6);
     }
 }

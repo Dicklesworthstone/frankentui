@@ -130,10 +130,6 @@ impl TerminalEmulator {
             return;
         }
 
-        if x != cursor.x || y != cursor.y {
-            return;
-        }
-
         if let Some(cell) = frame.buffer.get_mut(x, y) {
             match cursor.shape {
                 CursorShape::Block | CursorShape::Bar => {
@@ -282,10 +278,12 @@ impl StatefulWidget for TerminalEmulator {
 
             // Render cursor (only when not scrolled)
             let cursor = terminal.cursor();
-            let cursor_x = area.x + cursor.x;
-            let cursor_y = area.y + cursor.y;
-            if cursor_x < area.x + area.width && cursor_y < area.y + area.height {
-                self.apply_cursor(cursor, cursor_x, cursor_y, frame);
+            if cursor.x < area.width && cursor.y < area.height {
+                let cursor_x = area.x.saturating_add(cursor.x);
+                let cursor_y = area.y.saturating_add(cursor.y);
+                if cursor_x < area.right() && cursor_y < area.bottom() {
+                    self.apply_cursor(cursor, cursor_x, cursor_y, frame);
+                }
             }
         }
 
@@ -664,27 +662,32 @@ mod tests {
     }
 
     #[test]
-    fn apply_cursor_wrong_position_no_effect() {
+    fn apply_cursor_uses_frame_coordinates_for_offset_areas() {
         use ftui_render::grapheme_pool::GraphemePool;
 
         let widget = TerminalEmulator::new();
         let cursor = Cursor {
-            x: 5,
-            y: 3,
+            x: 2,
+            y: 1,
             visible: true,
             shape: CursorShape::Block,
             saved: None,
         };
 
         let mut pool = GraphemePool::new();
-        let mut frame = Frame::new(10, 5, &mut pool);
-        // Pass position (0,0) but cursor is at (5,3) - should not modify
-        widget.apply_cursor(&cursor, 0, 0, &mut frame);
+        let mut frame = Frame::new(10, 6, &mut pool);
+        // Apply cursor at offset frame coordinates (7, 4) for an area at (5, 3).
+        widget.apply_cursor(&cursor, 7, 4, &mut frame);
 
-        let cell = frame.buffer.get(0, 0).unwrap();
+        let offset_cell = frame.buffer.get(7, 4).unwrap();
         assert!(
-            !cell.attrs.flags().contains(StyleFlags::REVERSE),
-            "Cursor should not modify cell at wrong position"
+            offset_cell.attrs.flags().contains(StyleFlags::REVERSE),
+            "Cursor should style the provided frame coordinates (7, 4)"
+        );
+        let unoffset_cell = frame.buffer.get(2, 1).unwrap();
+        assert!(
+            !unoffset_cell.attrs.flags().contains(StyleFlags::REVERSE),
+            "Cursor should not modify un-offset terminal coordinates (2, 1)"
         );
     }
 
@@ -1178,6 +1181,32 @@ mod tests {
         assert_eq!(
             node.description.as_deref(),
             Some("40x10, scrolled up 2 lines")
+        );
+    }
+
+    #[test]
+    fn cursor_renders_correctly_in_offset_area() {
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let widget = TerminalEmulator::new().show_cursor(true);
+        let mut state = TerminalEmulatorState::new(10, 5);
+        state.terminal_mut().move_cursor(2, 1);
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 10, &mut pool);
+        let area = Rect::new(5, 3, 10, 5);
+        StatefulWidget::render(&widget, area, &mut frame, &mut state);
+
+        // Cursor at terminal (2, 1) should render at frame (7, 4), not (2, 1).
+        let cursor_cell = frame.buffer.get(7, 4).unwrap();
+        assert!(
+            cursor_cell.attrs.flags().contains(StyleFlags::REVERSE),
+            "cursor must be rendered at offset frame coordinates (7, 4)"
+        );
+        let origin_cell = frame.buffer.get(2, 1).unwrap();
+        assert!(
+            !origin_cell.attrs.flags().contains(StyleFlags::REVERSE),
+            "cursor must not leak to un-offset frame coordinates (2, 1)"
         );
     }
 }

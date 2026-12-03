@@ -89,13 +89,17 @@ impl HtmlExporter {
 
     fn export_inline(&self, buffer: &Buffer, pool: &GraphemePool) -> String {
         let mut out = String::with_capacity(buffer.len() * 20);
+        let class_prefix = sanitize_css_class_prefix(&self.class_prefix);
+        let font_family = sanitize_css_value(&self.font_family);
+        let font_size = sanitize_css_value(&self.font_size);
 
-        write!(
-            out,
-            "<pre class=\"{}\" style=\"font-family:{};font-size:{};line-height:1.2;\">",
-            self.class_prefix, self.font_family, self.font_size,
-        )
-        .unwrap();
+        out.push_str("<pre class=\"");
+        out.push_str(&class_prefix);
+        out.push_str("\" style=\"font-family:");
+        html_escape_into(&mut out, &font_family);
+        out.push_str(";font-size:");
+        html_escape_into(&mut out, &font_size);
+        out.push_str(";line-height:1.2;\">");
 
         for y in 0..buffer.height() {
             if y > 0 {
@@ -140,12 +144,14 @@ impl HtmlExporter {
 
     fn export_css_classes(&self, buffer: &Buffer, pool: &GraphemePool) -> String {
         let mut css_rules = String::with_capacity(512);
+        let class_prefix = sanitize_css_class_prefix(&self.class_prefix);
+        let font_family = sanitize_css_value(&self.font_family);
+        let font_size = sanitize_css_value(&self.font_size);
 
         // Base style for the <pre>.
         write!(
             css_rules,
-            ".{}{{font-family:{};font-size:{};line-height:1.2;}}",
-            self.class_prefix, self.font_family, self.font_size,
+            ".{class_prefix}{{font-family:{font_family};font-size:{font_size};line-height:1.2;}}",
         )
         .unwrap();
 
@@ -153,7 +159,7 @@ impl HtmlExporter {
         let mut next_style_id = 0usize;
 
         let mut pre = String::with_capacity(buffer.len() * 20);
-        write!(pre, "<pre class=\"{}\">", self.class_prefix).unwrap();
+        write!(pre, "<pre class=\"{class_prefix}\">").unwrap();
 
         for y in 0..buffer.height() {
             if y > 0 {
@@ -193,19 +199,14 @@ impl HtmlExporter {
                         style_ids.insert(key, id);
 
                         // Emit the class definition immediately (in first-seen order).
-                        write!(
-                            css_rules,
-                            ".{} .{}-s{}{{",
-                            self.class_prefix, self.class_prefix, id
-                        )
-                        .unwrap();
+                        write!(css_rules, ".{class_prefix} .{class_prefix}-s{id}{{").unwrap();
                         self.write_inline_style(&mut css_rules, cell.fg, cell.bg, cell.attrs);
                         css_rules.push('}');
 
                         id
                     };
 
-                    write!(pre, "<span class=\"{}-s{}\">", self.class_prefix, style_id).unwrap();
+                    write!(pre, "<span class=\"{class_prefix}-s{style_id}\">").unwrap();
                 }
 
                 html_escape_into(&mut pre, &content);
@@ -334,12 +335,9 @@ impl SvgExporter {
             .unwrap();
         }
 
-        write!(
-            out,
-            "<g font-family=\"{}\" font-size=\"{}\">",
-            self.font_family, self.font_size,
-        )
-        .unwrap();
+        out.push_str("<g font-family=\"");
+        svg_attr_escape_into(&mut out, &self.font_family);
+        write!(out, "\" font-size=\"{}\">", self.font_size).unwrap();
 
         for y in 0..buffer.height() {
             for x in 0..buffer.width() {
@@ -569,6 +567,47 @@ fn svg_escape_into(out: &mut String, s: &str) {
             _ => out.push(c),
         }
     }
+}
+
+/// SVG-escape an attribute value into the output buffer.
+fn svg_attr_escape_into(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            '\u{0}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => out.push(char::REPLACEMENT_CHARACTER),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// Restrict a CSS class prefix to safe identifier characters `[A-Za-z0-9_-]`.
+fn sanitize_css_class_prefix(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        "ftui".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Strip characters that could break out of a CSS declaration or `<style>` tag.
+fn sanitize_css_value(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                ';' | ':' | '{' | '}' | '<' | '>' | '\\' | '\r' | '\n' | '\0'
+            )
+        })
+        .collect()
 }
 
 /// Write ANSI SGR escape codes for the given style.
@@ -1727,5 +1766,42 @@ mod tests {
         assert!(buf.get(0, 0).unwrap().content.as_char() == Some('A'));
         assert!(buf.get(1, 0).unwrap().content.as_char() == Some('B'));
         assert!(buf.get(2, 0).unwrap().content.as_char() == Some('C'));
+    }
+
+    #[test]
+    fn exporters_escape_config_metadata_against_markup_and_css_injection() {
+        let (buf, pool) = make_buffer("A", 1);
+
+        let html_inline = HtmlExporter {
+            class_prefix: "x\" onclick=\"alert(1)".into(),
+            font_family: "mono\" ; background:url(x)</style><script>".into(),
+            font_size: "14px;color:red".into(),
+            inline_styles: true,
+        }
+        .export(&buf, &pool);
+        assert!(!html_inline.contains("onclick=\"alert"));
+        assert!(!html_inline.contains("</style>"));
+        assert!(!html_inline.contains("<script>"));
+        assert!(!html_inline.contains("background:url(x)"));
+
+        let html_classes = HtmlExporter {
+            class_prefix: "x}</style><script>".into(),
+            font_family: "mono</style><script>alert(1)</script>".into(),
+            font_size: "14px}body{display:none".into(),
+            inline_styles: false,
+        }
+        .export(&buf, &pool);
+        assert!(!html_classes.contains("<script>"));
+        assert_eq!(html_classes.matches("</style>").count(), 1);
+
+        let svg = SvgExporter {
+            font_family: "Mono\" onload=\"alert(1)<script>".into(),
+            ..SvgExporter::default()
+        }
+        .export(&buf, &pool);
+        assert!(!svg.contains("onload=\"alert"));
+        assert!(!svg.contains("<script>"));
+        assert!(svg.contains("&quot;"));
+        assert!(svg.contains("&lt;script&gt;"));
     }
 }

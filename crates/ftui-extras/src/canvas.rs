@@ -333,7 +333,7 @@ impl Painter {
     }
 
     #[inline]
-    fn line_out_code(x: i32, y: i32, max_x: i32, max_y: i32) -> u8 {
+    fn line_out_code(x: i64, y: i64, max_x: i64, max_y: i64) -> u8 {
         const LEFT: u8 = 1;
         const RIGHT: u8 = 2;
         const TOP: u8 = 4;
@@ -360,10 +360,10 @@ impl Painter {
     #[inline]
     fn clip_line_to_bounds(
         &self,
-        mut x0: i32,
-        mut y0: i32,
-        mut x1: i32,
-        mut y1: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
     ) -> Option<(i32, i32, i32, i32)> {
         if self.width_i32 <= 0 || self.height_i32 <= 0 {
             return None;
@@ -373,8 +373,12 @@ impl Painter {
         const TOP: u8 = 4;
         const BOTTOM: u8 = 8;
 
-        let max_x = self.width_i32 - 1;
-        let max_y = self.height_i32 - 1;
+        let max_x = i64::from(self.width_i32 - 1);
+        let max_y = i64::from(self.height_i32 - 1);
+        let mut x0 = i64::from(x0);
+        let mut y0 = i64::from(y0);
+        let mut x1 = i64::from(x1);
+        let mut y1 = i64::from(y1);
 
         // Cohen-Sutherland converges quickly for axis-aligned clip rectangles.
         // Guard iterations defensively to avoid non-progress loops from integer rounding.
@@ -383,51 +387,48 @@ impl Painter {
             let c1 = Self::line_out_code(x1, y1, max_x, max_y);
 
             if (c0 | c1) == 0 {
-                return Some((x0, y0, x1, y1));
+                return Some((x0 as i32, y0 as i32, x1 as i32, y1 as i32));
             }
             if (c0 & c1) != 0 {
                 return None;
             }
 
             let out = if c0 != 0 { c0 } else { c1 };
-            let (mut nx, mut ny);
+            let (nx, ny);
 
             if (out & TOP) != 0 {
                 if y1 == y0 {
                     return None;
                 }
-                let num = (i64::from(x1) - i64::from(x0)) * (0_i64 - i64::from(y0));
-                let den = i64::from(y1) - i64::from(y0);
-                nx = x0.saturating_add((num / den) as i32);
+                let num = i128::from(x1 - x0) * i128::from(-y0);
+                let den = i128::from(y1 - y0);
+                nx = x0 + (num / den) as i64;
                 ny = 0;
             } else if (out & BOTTOM) != 0 {
                 if y1 == y0 {
                     return None;
                 }
-                let num = (i64::from(x1) - i64::from(x0)) * (i64::from(max_y) - i64::from(y0));
-                let den = i64::from(y1) - i64::from(y0);
-                nx = x0.saturating_add((num / den) as i32);
+                let num = i128::from(x1 - x0) * i128::from(max_y - y0);
+                let den = i128::from(y1 - y0);
+                nx = x0 + (num / den) as i64;
                 ny = max_y;
             } else if (out & RIGHT) != 0 {
                 if x1 == x0 {
                     return None;
                 }
-                let num = (i64::from(y1) - i64::from(y0)) * (i64::from(max_x) - i64::from(x0));
-                let den = i64::from(x1) - i64::from(x0);
-                ny = y0.saturating_add((num / den) as i32);
+                let num = i128::from(y1 - y0) * i128::from(max_x - x0);
+                let den = i128::from(x1 - x0);
+                ny = y0 + (num / den) as i64;
                 nx = max_x;
             } else {
                 if x1 == x0 {
                     return None;
                 }
-                let num = (i64::from(y1) - i64::from(y0)) * (0_i64 - i64::from(x0));
-                let den = i64::from(x1) - i64::from(x0);
-                ny = y0.saturating_add((num / den) as i32);
+                let num = i128::from(y1 - y0) * i128::from(-x0);
+                let den = i128::from(x1 - x0);
+                ny = y0 + (num / den) as i64;
                 nx = 0;
             }
-
-            nx = nx.clamp(0, max_x);
-            ny = ny.clamp(0, max_y);
 
             if out == c0 {
                 if nx == x0 && ny == y0 {
@@ -2004,6 +2005,33 @@ mod tests {
                 low_count >= high_count,
                 "lower threshold should render more pixels: low={low_count} high={high_count}"
             );
+        }
+    }
+
+    #[test]
+    fn offscreen_diagonal_does_not_fabricate_edge_pixels() {
+        let mut p = Painter::new(10, 10, Mode::Braille);
+        // Diagonal from (5, -10) to (20, 5) passes completely outside [0..=9, 0..=9]
+        // (at y=0, x=15 > 9; at x=9, y=-6 < 0).
+        p.line(5, -10, 20, 5);
+        for y in 0..10 {
+            for x in 0..10 {
+                assert!(
+                    !p.get(x, y),
+                    "off-screen diagonal must not plot fabricated pixel at ({x}, {y})"
+                );
+            }
+        }
+
+        // Diagonal from (-5, 5) to (5, 15) passes through (0, 10) -> still outside [0..=9, 0..=9].
+        p.line(-5, 5, 5, 15);
+        for y in 0..10 {
+            for x in 0..10 {
+                assert!(
+                    !p.get(x, y),
+                    "second off-screen diagonal must not plot fabricated pixel at ({x}, {y})"
+                );
+            }
         }
     }
 }

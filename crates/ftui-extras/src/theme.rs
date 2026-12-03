@@ -3171,9 +3171,17 @@ pub mod contrast {
     }
 
     pub fn best_text_color(bg: PackedRgba, candidates: &[PackedRgba]) -> PackedRgba {
-        let mut best = candidates[0];
+        let Some((&first, rest)) = candidates.split_first() else {
+            return if contrast_ratio(PackedRgba::WHITE, bg) >= contrast_ratio(PackedRgba::BLACK, bg)
+            {
+                PackedRgba::WHITE
+            } else {
+                PackedRgba::BLACK
+            };
+        };
+        let mut best = first;
         let mut best_ratio = contrast_ratio(best, bg);
-        for &candidate in candidates.iter().skip(1) {
+        for &candidate in rest {
             let ratio = contrast_ratio(candidate, bg);
             if ratio > best_ratio {
                 best = candidate;
@@ -4440,6 +4448,18 @@ mod tests {
         assert!(
             (ratio - 21.0).abs() < 0.1,
             "HighContrast fg/bg should be ~21:1, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn best_text_color_empty_candidates_falls_back_to_black_or_white() {
+        assert_eq!(
+            contrast::best_text_color(PackedRgba::BLACK, &[]),
+            PackedRgba::WHITE
+        );
+        assert_eq!(
+            contrast::best_text_color(PackedRgba::WHITE, &[]),
+            PackedRgba::BLACK
         );
     }
 }

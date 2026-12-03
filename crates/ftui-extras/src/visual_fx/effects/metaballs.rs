@@ -253,6 +253,7 @@ pub struct MetaballsFx {
     x_coords: Vec<f64>,
     y_coords: Vec<f64>,
     ball_cache: Vec<BallSample>,
+    row_dy_sq: Vec<f64>,
     #[cfg(feature = "fx-gpu")]
     gpu_ball_cache: Vec<gpu::GpuBall>,
 }
@@ -266,6 +267,7 @@ impl MetaballsFx {
             x_coords: Vec::new(),
             y_coords: Vec::new(),
             ball_cache: Vec::new(),
+            row_dy_sq: Vec::new(),
             #[cfg(feature = "fx-gpu")]
             gpu_ball_cache: Vec::new(),
         }
@@ -406,6 +408,7 @@ impl BackdropFx for MetaballsFx {
 
         let inv_threshold_range = 1.0 / (threshold - glow);
         let ball_count = self.ball_cache.len();
+        self.row_dy_sq.resize(ball_count, 0.0);
 
         let width = ctx.width as usize;
         let height = ctx.height as usize;
@@ -415,13 +418,12 @@ impl BackdropFx for MetaballsFx {
 
             // Precompute per-row dy² for each ball. ny and ball.y are constant
             // within a row, so this saves 1 subtract + 1 multiply per ball per pixel.
-            let mut row_dy_sq = [0.0_f64; 16];
-            for (b, ball) in self.ball_cache.iter().enumerate() {
+            for (dy_sq, ball) in self.row_dy_sq.iter_mut().zip(self.ball_cache.iter()) {
                 let bdy = ny - ball.y;
-                row_dy_sq[b] = bdy * bdy;
+                *dy_sq = bdy * bdy;
             }
 
-            let row_dy_sq = &row_dy_sq[..ball_count];
+            let row_dy_sq = &self.row_dy_sq[..ball_count];
             let row_base = dy * width;
 
             for dx in 0..width {
@@ -1875,5 +1877,37 @@ mod tests {
         let cloned = fx.clone();
         assert_eq!(fx.params.balls.len(), cloned.params.balls.len());
         assert_eq!(fx.params.palette, cloned.params.palette);
+    }
+
+    #[test]
+    fn metaballs_renders_more_than_sixteen_balls() {
+        let balls: Vec<Metaball> = (0..20)
+            .map(|i| Metaball {
+                x: (i as f64 + 0.5) / 20.0,
+                y: 0.5,
+                vx: 0.1,
+                vy: -0.1,
+                radius: 0.15,
+                hue: i as f64 / 20.0,
+                phase: i as f64 * 0.3,
+            })
+            .collect();
+        let params = MetaballsParams {
+            balls,
+            ..MetaballsParams::default()
+        };
+        let mut fx = MetaballsFx::new(params);
+        let theme = ThemeInputs::default_dark();
+        let ctx = FxContext {
+            width: 12,
+            height: 6,
+            frame: 1,
+            time_seconds: 0.5,
+            quality: FxQuality::Full,
+            theme: &theme,
+        };
+        let mut out = vec![PackedRgba::TRANSPARENT; 12 * 6];
+        fx.render(ctx, &mut out);
+        assert!(out.iter().any(|&px| px != PackedRgba::TRANSPARENT));
     }
 }

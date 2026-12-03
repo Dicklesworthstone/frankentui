@@ -3665,7 +3665,7 @@ impl StyledText {
                     color = gradient.sample(t);
                 }
                 TextEffect::RainbowGradient { speed } => {
-                    let hue = (t_x + t_y * 0.3 + self.time * speed).rem_euclid(1.0);
+                    let hue = ((t_x + t_y * 0.3 + self.time * speed).rem_euclid(1.0)) * 360.0;
                     color = hsv_to_rgb(hue, 0.9, 1.0);
                 }
                 TextEffect::VerticalGradient { gradient } => {
@@ -3688,8 +3688,8 @@ impl StyledText {
                     let dy = t_y - center.1;
                     let dist = (dx * dx + dy * dy).sqrt();
                     let max_dist = {
-                        let corner_dx = (0.5_f64.max(center.0) - center.0.min(0.5)) * aspect;
-                        let corner_dy = 0.5_f64.max(center.1) - center.1.min(0.5);
+                        let corner_dx = center.0.abs().max((1.0 - center.0).abs()) * aspect.abs();
+                        let corner_dy = center.1.abs().max((1.0 - center.1).abs());
                         (corner_dx * corner_dx + corner_dy * corner_dy).sqrt()
                     };
                     let normalized = if max_dist > 0.0 {
@@ -9998,7 +9998,7 @@ impl StyledMultiLine {
                     color = gradient.sample(t);
                 }
                 TextEffect::RainbowGradient { speed } => {
-                    let hue = (t_x + t_y * 0.3 + self.time * speed).rem_euclid(1.0);
+                    let hue = ((t_x + t_y * 0.3 + self.time * speed).rem_euclid(1.0)) * 360.0;
                     color = hsv_to_rgb(hue, 0.9, 1.0);
                 }
                 TextEffect::VerticalGradient { gradient } => {
@@ -10023,10 +10023,10 @@ impl StyledMultiLine {
                     let dx = (t_x - center.0) * aspect;
                     let dy = t_y - center.1;
                     let dist = (dx * dx + dy * dy).sqrt();
-                    // Max distance is from center to corner
+                    // Max distance is from center to farthest corner
                     let max_dist = {
-                        let corner_dx = (0.5_f64.max(center.0) - center.0.min(0.5)) * aspect;
-                        let corner_dy = 0.5_f64.max(center.1) - center.1.min(0.5);
+                        let corner_dx = center.0.abs().max((1.0 - center.0).abs()) * aspect.abs();
+                        let corner_dy = center.1.abs().max((1.0 - center.1).abs());
                         (corner_dx * corner_dx + corner_dy * corner_dy).sqrt()
                     };
                     let normalized = if max_dist > 0.0 {
@@ -10692,27 +10692,33 @@ impl MatrixRainState {
 
     /// Render the Matrix rain to a Frame.
     pub fn render(&self, area: Rect, frame: &mut Frame) {
-        if !self.initialized {
+        if !self.initialized || area.is_empty() {
             return;
         }
 
         for col in &self.columns {
-            // Check if column is in view
-            if col.x < area.x || col.x >= area.x + area.width {
+            // Column coordinates are relative to `area`.
+            if col.x >= area.width {
                 continue;
             }
 
-            let px = col.x;
+            let px = area.x.saturating_add(col.x);
+            if px >= area.right() {
+                continue;
+            }
 
             for (i, (ch, brightness)) in col.chars.iter().enumerate() {
                 let char_y = col.y_offset as i32 - i as i32;
 
-                // Skip if outside area
-                if char_y < area.y as i32 || char_y >= (area.y + area.height) as i32 {
+                // Skip if outside area vertically.
+                if char_y < 0 || char_y >= i32::from(area.height) {
                     continue;
                 }
 
-                let py = char_y as u16;
+                let py = area.y.saturating_add(char_y as u16);
+                if py >= area.bottom() {
+                    continue;
+                }
 
                 // Calculate color based on brightness
                 // Head (i=0, brightness=1.0) is white-green
@@ -11581,5 +11587,89 @@ mod preset_tests {
                 |n| n.role == A11yRole::Label && n.name.as_deref() == Some("Line One Line Two")
             )
         );
+    }
+
+    #[test]
+    fn multiline_rainbow_and_radial_gradients_span_full_color_range() {
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        // 2D RainbowGradient must convert [0, 1) to [0, 360) degrees so green/blue appear.
+        let rainbow =
+            StyledMultiLine::new(vec!["ABCDEFGHIJ".to_string(), "KLMNOPQRST".to_string()])
+                .effect(TextEffect::RainbowGradient { speed: 0.0 });
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 2, &mut pool);
+        rainbow.render(Rect::new(0, 0, 10, 2), &mut frame);
+        let left_fg = frame.buffer.get(0, 0).unwrap().fg;
+        let mid_fg = frame.buffer.get(5, 0).unwrap().fg;
+        assert_ne!(
+            left_fg, mid_fg,
+            "2D RainbowGradient must vary hue across columns instead of staying near 0..1 deg red"
+        );
+        assert!(
+            mid_fg.g() > 150 || mid_fg.b() > 150,
+            "midpoint of 2D RainbowGradient should reach cyan/green/blue, got {mid_fg:?}"
+        );
+
+        // 2D RadialGradient with default center (0.5, 0.5) must transition from center to corners.
+        let grad = ColorGradient::new(vec![
+            (0.0, PackedRgba::rgb(255, 0, 0)),
+            (1.0, PackedRgba::rgb(0, 0, 255)),
+        ]);
+        let radial = StyledMultiLine::new(vec![
+            "AAAAA".to_string(),
+            "BBBBB".to_string(),
+            "CCCCC".to_string(),
+        ])
+        .effect(TextEffect::RadialGradient {
+            gradient: grad,
+            center: (0.5, 0.5),
+            aspect: 1.0,
+        });
+        let mut frame = Frame::new(5, 3, &mut pool);
+        radial.render(Rect::new(0, 0, 5, 3), &mut frame);
+        let center_fg = frame.buffer.get(2, 1).unwrap().fg;
+        let corner_fg = frame.buffer.get(0, 0).unwrap().fg;
+        assert!(
+            center_fg.r() > corner_fg.r() && corner_fg.b() > center_fg.b(),
+            "2D RadialGradient should transition from center red ({center_fg:?}) toward corner blue ({corner_fg:?})"
+        );
+    }
+
+    #[test]
+    fn matrix_rain_renders_into_offset_area() {
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let mut state = MatrixRainState::with_seed(42);
+        let area = Rect::new(10, 5, 8, 6);
+        state.init(area.width, area.height);
+        for _ in 0..40 {
+            state.update();
+        }
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(30, 20, &mut pool);
+        state.render(area, &mut frame);
+
+        let mut rendered_inside = 0;
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                if frame.buffer.get(x, y).unwrap().content.as_char().is_some() {
+                    rendered_inside += 1;
+                }
+            }
+        }
+        assert!(
+            rendered_inside > 0,
+            "MatrixRainState should render characters inside offset area {area:?}"
+        );
+        // Must not draw at un-offset origin (0..8, 0..6)
+        for y in 0..area.y {
+            for x in 0..area.x {
+                assert!(
+                    frame.buffer.get(x, y).unwrap().content.as_char().is_none(),
+                    "MatrixRainState must not write outside offset area at ({x}, {y})"
+                );
+            }
+        }
     }
 }

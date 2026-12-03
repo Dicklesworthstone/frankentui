@@ -366,15 +366,10 @@ impl QuakeRenderer {
                 let w1 = ((fx - s2[0]) * e20_dy - row_w1_fy) * inv_area;
                 let w2 = 1.0 - w0 - w1;
 
-                // Inside triangle test
-                if area > 0.0 {
-                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                        if entered {
-                            break;
-                        }
-                        continue;
-                    }
-                } else if w0 > 0.0 || w1 > 0.0 || w2 > 0.0 {
+                // Inside triangle test: because w0 and w1 are already divided by
+                // signed `area`, all interior points satisfy w0, w1, w2 >= 0 for
+                // both CW and CCW screen-space windings.
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
                     if entered {
                         break;
                     }
@@ -1505,5 +1500,45 @@ mod tests {
                 "full light ({sum1}) should be >= half light ({sum2})"
             );
         }
+    }
+
+    #[test]
+    fn rasterizer_draws_both_cw_and_ccw_wound_triangles() {
+        let make_map = |indices: Vec<usize>| {
+            let mut map = QuakeMap::new();
+            map.vertices = vec![[20.0, -30.0, 52.0], [20.0, 30.0, 52.0], [20.0, 0.0, -8.0]];
+            map.faces = vec![Face {
+                vertex_indices: indices,
+                normal: [-1.0, 0.0, 0.0],
+                dist: 0.0,
+                color_index: 0,
+                is_sky: false,
+                light_level: 1.0,
+                tex_type: TexType::Floor,
+            }];
+            map
+        };
+
+        let player = Player::default();
+        let mut r_cw = QuakeRenderer::new(64, 40);
+        let mut fb_cw = QuakeFramebuffer::new(64, 40);
+        r_cw.render(&mut fb_cw, &make_map(vec![0, 1, 2]), &player);
+
+        let mut r_ccw = QuakeRenderer::new(64, 40);
+        let mut fb_ccw = QuakeFramebuffer::new(64, 40);
+        r_ccw.render(&mut fb_ccw, &make_map(vec![0, 2, 1]), &player);
+
+        assert!(
+            r_cw.stats.pixels_written > 0,
+            "CW triangle should rasterize pixels"
+        );
+        assert!(
+            r_ccw.stats.pixels_written > 0,
+            "CCW triangle (negative signed screen area) should also rasterize pixels"
+        );
+        assert_eq!(
+            r_cw.stats.pixels_written, r_ccw.stats.pixels_written,
+            "reversing vertex winding should cover the same pixels"
+        );
     }
 }

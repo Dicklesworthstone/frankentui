@@ -679,20 +679,16 @@ impl GenericTokenizer {
                 continue;
             }
 
-            // Line comment
-            if !self.config.line_comment.is_empty()
-                && line[pos..].starts_with(self.config.line_comment)
-            {
-                tokens.push(Token::new(
-                    TokenKind::Comment,
-                    base_offset + pos..base_offset + bytes.len(),
-                ));
-                return (tokens, LineState::Normal);
-            }
+            let matches_block = !self.config.block_comment_start.is_empty()
+                && line[pos..].starts_with(self.config.block_comment_start);
+            let matches_line = !self.config.line_comment.is_empty()
+                && line[pos..].starts_with(self.config.line_comment);
 
-            // Block comment start
-            if !self.config.block_comment_start.is_empty()
-                && line[pos..].starts_with(self.config.block_comment_start)
+            // Prefer block comment when its delimiter is at least as specific as
+            // the line comment (e.g., Lua `--[[` vs `--`).
+            if matches_block
+                && (!matches_line
+                    || self.config.block_comment_start.len() >= self.config.line_comment.len())
             {
                 let start = pos;
                 if self.config.nested_comments {
@@ -736,6 +732,15 @@ impl GenericTokenizer {
                     }
                 }
                 continue;
+            }
+
+            // Line comment
+            if matches_line {
+                tokens.push(Token::new(
+                    TokenKind::Comment,
+                    base_offset + pos..base_offset + bytes.len(),
+                ));
+                return (tokens, LineState::Normal);
             }
 
             // String literals
@@ -2789,21 +2794,21 @@ impl Tokenizer for JsonTokenizer {
                         b'"' => {
                             let start = pos;
                             pos += 1; // skip opening quote
+                            let mut closed = false;
                             while pos < len {
                                 if bytes[pos] == b'\\' && pos + 1 < len {
                                     pos += 2;
                                 } else if bytes[pos] == b'"' {
                                     pos += 1;
+                                    closed = true;
                                     break;
                                 } else {
                                     pos += 1;
                                 }
                             }
-                            if pos <= len && pos > start + 1 && bytes[pos - 1] == b'"' {
-                                tokens.push(Token::new(TokenKind::String, start..pos));
-                            } else {
+                            tokens.push(Token::new(TokenKind::String, start..pos));
+                            if !closed {
                                 // Unterminated string continues on next line
-                                tokens.push(Token::new(TokenKind::String, start..pos));
                                 current_state = LineState::InString(StringKind::Double);
                             }
                         }
@@ -2855,8 +2860,9 @@ impl Tokenizer for JsonTokenizer {
                             pos += 4;
                         }
                         _ => {
-                            tokens.push(Token::new(TokenKind::Error, pos..pos + 1));
-                            pos += 1;
+                            let step = line[pos..].chars().next().map_or(1, char::len_utf8);
+                            tokens.push(Token::new(TokenKind::Error, pos..pos + step));
+                            pos += step;
                         }
                     }
                 }
@@ -2978,6 +2984,8 @@ impl Tokenizer for TomlTokenizer {
                             }
                             if pos + 1 < len {
                                 pos += 2; // skip ]]
+                            } else {
+                                pos = len;
                             }
                         } else {
                             pos += 1;
@@ -3000,6 +3008,7 @@ impl Tokenizer for TomlTokenizer {
                     if pos + 2 < len && bytes[pos + 1] == b'"' && bytes[pos + 2] == b'"' {
                         // Multi-line basic string
                         pos += 3;
+                        let mut closed = false;
                         while pos < len {
                             if bytes[pos] == b'\\' && pos + 1 < len {
                                 pos += 2;
@@ -3009,17 +3018,13 @@ impl Tokenizer for TomlTokenizer {
                                 && bytes[pos + 2] == b'"'
                             {
                                 pos += 3;
+                                closed = true;
                                 break;
                             } else {
                                 pos += 1;
                             }
                         }
-                        if pos >= len
-                            && (pos < 3
-                                || bytes[pos.saturating_sub(1)] != b'"'
-                                || bytes[pos.saturating_sub(2)] != b'"'
-                                || bytes[pos.saturating_sub(3)] != b'"')
-                        {
+                        if !closed {
                             current_state = LineState::InString(StringKind::Triple);
                         }
                         tokens.push(Token::new(TokenKind::String, start..pos));
@@ -3044,6 +3049,7 @@ impl Tokenizer for TomlTokenizer {
                     if pos + 2 < len && bytes[pos + 1] == b'\'' && bytes[pos + 2] == b'\'' {
                         // Multi-line literal string
                         pos += 3;
+                        let mut closed = false;
                         while pos < len {
                             if pos + 2 < len
                                 && bytes[pos] == b'\''
@@ -3051,17 +3057,13 @@ impl Tokenizer for TomlTokenizer {
                                 && bytes[pos + 2] == b'\''
                             {
                                 pos += 3;
+                                closed = true;
                                 break;
                             } else {
                                 pos += 1;
                             }
                         }
-                        if pos >= len
-                            && (pos < 3
-                                || bytes[pos.saturating_sub(1)] != b'\''
-                                || bytes[pos.saturating_sub(2)] != b'\''
-                                || bytes[pos.saturating_sub(3)] != b'\'')
-                        {
+                        if !closed {
                             current_state = LineState::InString(StringKind::Single);
                         }
                         tokens.push(Token::new(TokenKind::String, start..pos));
@@ -3134,8 +3136,9 @@ impl Tokenizer for TomlTokenizer {
                     tokens.push(Token::new(TokenKind::Identifier, start..pos));
                 }
                 _ => {
-                    tokens.push(Token::new(TokenKind::Text, pos..pos + 1));
-                    pos += 1;
+                    let step = line[pos..].chars().next().map_or(1, char::len_utf8);
+                    tokens.push(Token::new(TokenKind::Text, pos..pos + step));
+                    pos += step;
                 }
             }
         }
@@ -5397,14 +5400,23 @@ fn main() {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn lua_line_comment_takes_priority_over_block() {
+    fn lua_block_comment_takes_priority_over_line_comment() {
         let t = lua_tokenizer();
-        // In the generic tokenizer, "--" is the line comment prefix and
-        // "--[[" is the block comment start. Because line comment check
-        // runs first, "--[[ comment ]]" is consumed as a line comment.
+        // "--[[" is more specific than "--", so a Lua block comment closes at "]]"
+        // and leaves trailing code tokenized normally.
         let (tokens, state) = t.tokenize_line("x --[[ comment ]] y", LineState::Normal);
         assert_eq!(state, LineState::Normal);
-        assert!(tokens.iter().any(|t| t.kind == TokenKind::Comment));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::CommentBlock));
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Identifier && t.range == (18..19))
+        );
+
+        // Plain "--" still starts a single-line comment.
+        let (line_tokens, line_state) = t.tokenize_line("x -- comment", LineState::Normal);
+        assert_eq!(line_state, LineState::Normal);
+        assert!(line_tokens.iter().any(|t| t.kind == TokenKind::Comment));
     }
 
     // -----------------------------------------------------------------------
@@ -5495,5 +5507,63 @@ fn main() {
         for (a, b) in from_text.lines().iter().zip(from_lines.lines().iter()) {
             assert_eq!(a, b);
         }
+    }
+
+    #[test]
+    fn generic_tokenizer_prefers_block_comment_when_line_comment_is_prefix() {
+        let lua = GenericTokenizer::new(GenericTokenizerConfig {
+            name: "lua",
+            extensions: &["lua"],
+            keywords: &["local"],
+            control_keywords: &[],
+            type_keywords: &[],
+            line_comment: "--",
+            block_comment_start: "--[[",
+            block_comment_end: "]]",
+            nested_comments: false,
+        });
+        let (tokens, state) = lua.tokenize_line("--[[ multi", LineState::Normal);
+        assert_eq!(state, LineState::InComment(CommentKind::Block));
+        assert_eq!(tokens[0].kind, TokenKind::CommentBlock);
+    }
+
+    #[test]
+    fn json_tokenizer_handles_escaped_quote_at_eol_and_utf8_error_tokens() {
+        let json = JsonTokenizer;
+        let (_tokens, state) = json.tokenize_line("\"abc\\\"", LineState::Normal);
+        assert_eq!(state, LineState::InString(StringKind::Double));
+
+        let line = "é";
+        let (tokens, state) = json.tokenize_line(line, LineState::Normal);
+        assert_eq!(state, LineState::Normal);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(&line[tokens[0].range.clone()], "é");
+    }
+
+    #[test]
+    fn toml_tokenizer_handles_unclosed_headers_utf8_and_multiline_openers() {
+        let toml = TomlTokenizer;
+
+        // Unclosed [[ header with trailing multi-byte UTF-8 must not slice mid-char.
+        let header = "[[café";
+        let (tokens, _) = toml.tokenize_line(header, LineState::Normal);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(&header[tokens[0].range.clone()], header);
+
+        // Standalone non-ASCII character outside strings must advance by char length.
+        let sym = "§";
+        let (tokens, _) = toml.tokenize_line(sym, LineState::Normal);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(&sym[tokens[0].range.clone()], "§");
+
+        // Opening-only triple quotes must transition into InString.
+        let (_, state_basic) = toml.tokenize_line("x = \"\"\"", LineState::Normal);
+        assert_eq!(state_basic, LineState::InString(StringKind::Triple));
+
+        let (_, state_escaped) = toml.tokenize_line("x = \"\"\"\\\"\"\"", LineState::Normal);
+        assert_eq!(state_escaped, LineState::InString(StringKind::Triple));
+
+        let (_, state_lit) = toml.tokenize_line("x = '''", LineState::Normal);
+        assert_eq!(state_lit, LineState::InString(StringKind::Single));
     }
 }

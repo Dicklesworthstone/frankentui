@@ -636,15 +636,15 @@ impl MetaballsCanvasAdapter {
         let step = match quality {
             FxQuality::Full => 1,
             FxQuality::Reduced => {
-                if balls_len > 4 {
-                    4
+                if balls_len > 2 {
+                    2
                 } else {
                     1
                 }
             }
             FxQuality::Minimal => {
                 if balls_len > 2 {
-                    2
+                    4
                 } else {
                     1
                 }
@@ -1745,8 +1745,8 @@ mod tests {
 
         for (quality, expected_step) in [
             (FxQuality::Full, 0),
-            (FxQuality::Reduced, 4),
-            (FxQuality::Minimal, 2),
+            (FxQuality::Reduced, 2),
+            (FxQuality::Minimal, 4),
         ] {
             let mut adapter = MetaballsCanvasAdapter::new();
             adapter.prepare(0.5, quality);

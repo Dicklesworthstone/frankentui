@@ -300,28 +300,31 @@ impl<'a> DotParser<'a> {
             return None;
         }
         self.advance(); // opening quote
-        let mut s = String::new();
+        let mut bytes = Vec::new();
         loop {
             match self.advance()? {
                 b'\\' => {
                     if let Some(next) = self.advance() {
                         match next {
-                            b'n' => s.push('\n'),
-                            b't' => s.push('\t'),
-                            b'"' => s.push('"'),
-                            b'\\' => s.push('\\'),
+                            b'n' => bytes.push(b'\n'),
+                            b't' => bytes.push(b'\t'),
+                            b'"' => bytes.push(b'"'),
+                            b'\\' => bytes.push(b'\\'),
                             other => {
-                                s.push('\\');
-                                s.push(other as char);
+                                bytes.push(b'\\');
+                                bytes.push(other);
                             }
                         }
                     }
                 }
                 b'"' => break,
-                other => s.push(other as char),
+                other => bytes.push(other),
             }
         }
-        Some(s)
+        Some(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        )
     }
 
     fn read_html_label(&mut self) -> Option<String> {
@@ -330,24 +333,26 @@ impl<'a> DotParser<'a> {
         }
         self.advance(); // <
         let mut depth = 1u32;
-        let mut s = String::new();
+        let mut bytes = Vec::new();
         loop {
             let b = self.advance()?;
             match b {
                 b'<' => {
                     depth += 1;
-                    s.push('<');
+                    bytes.push(b'<');
                 }
                 b'>' => {
                     depth -= 1;
                     if depth == 0 {
                         break;
                     }
-                    s.push('>');
+                    bytes.push(b'>');
                 }
-                _ => s.push(b as char),
+                _ => bytes.push(b),
             }
         }
+        let s = String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         // Strip HTML tags for the label text
         let plain = strip_html_tags(&s);
         Some(plain)
@@ -1588,5 +1593,19 @@ mod tests {
         let result = parse_dot("digraph { A -> B; }").unwrap();
         assert!(result.warnings.is_empty());
         assert!(result.errors.is_empty());
+    }
+
+    #[test]
+    fn utf8_quoted_and_html_labels_preserve_unicode() {
+        let input = r#"digraph {
+            A [label="Café 東京 🚀"];
+            B [label=<<b>Résumé 日本語</b>>];
+            A -> B;
+        }"#;
+        let result = parse_dot(input).unwrap();
+        let a_label = result.ir.nodes[0].label.unwrap();
+        let b_label = result.ir.nodes[1].label.unwrap();
+        assert_eq!(result.ir.labels[a_label.0].text, "Café 東京 🚀");
+        assert_eq!(result.ir.labels[b_label.0].text, "Résumé 日本語");
     }
 }

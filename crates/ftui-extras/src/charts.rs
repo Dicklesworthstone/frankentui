@@ -359,11 +359,19 @@ impl<'a> BarChart<'a> {
                 .iter()
                 .flat_map(|g| g.values.iter())
                 .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
                 .fold(0.0_f64, f64::max),
             BarMode::Stacked => self
                 .groups
                 .iter()
-                .map(|g| g.values.iter().sum::<f64>())
+                .map(|g| {
+                    g.values
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .sum::<f64>()
+                })
+                .filter(|v| v.is_finite())
                 .fold(0.0_f64, f64::max),
         }
     }
@@ -384,7 +392,7 @@ impl Widget for BarChart<'_> {
         }
 
         let max_val = self.compute_max();
-        if max_val <= 0.0 {
+        if !max_val.is_finite() || max_val <= 0.0 {
             return;
         }
 
@@ -451,19 +459,30 @@ impl BarChart<'_> {
                 BarMode::Grouped => {
                     // Baseline y: bottom row of the chart area (above label row).
                     let base_y = area.bottom().saturating_sub(2);
-                    for (si, &val) in group.values.iter().enumerate() {
+                    let max_rows = base_y.saturating_sub(area.y).saturating_add(1);
+                    for (si, &raw_val) in group.values.iter().enumerate() {
                         if si > 0 {
                             x_cursor = x_cursor.saturating_add(self.bar_gap);
                         }
-                        let h = (val / max_val) * chart_height;
-                        let h = if h.is_nan() { 0.0 } else { h };
-                        let full = h.floor() as u16;
-                        let frac_idx = ((h - h.floor()) * 8.0).round().min(8.0) as usize;
+                        let val = if raw_val.is_finite() && raw_val > 0.0 {
+                            raw_val
+                        } else {
+                            0.0
+                        };
+                        let h = ((val / max_val) * chart_height).clamp(0.0, chart_height);
+                        let mut full = (h.floor() as u16).min(max_rows);
+                        let mut frac_idx = ((h - h.floor()) * 8.0).round() as usize;
+                        if frac_idx >= 8 {
+                            full = full.saturating_add(1).min(max_rows);
+                            frac_idx = 0;
+                        }
                         let color = self.get_color(si);
 
                         // Full rows from bottom up.
                         for row in 0..full {
-                            let y = base_y.saturating_sub(row);
+                            let Some(y) = base_y.checked_sub(row) else {
+                                break;
+                            };
                             if y < area.y {
                                 break;
                             }
@@ -478,17 +497,17 @@ impl BarChart<'_> {
                         }
 
                         // Fractional top row.
-                        if frac_idx > 0 {
-                            let y = base_y.saturating_sub(full);
-                            if y >= area.y {
-                                let ch = BAR_CHARS[frac_idx];
-                                for dx in 0..self.bar_width {
-                                    let x = x_cursor.saturating_add(dx);
-                                    if x < area.right() {
-                                        let mut cell = Cell::from_char(ch);
-                                        cell.fg = color;
-                                        frame.buffer.set_fast(x, y, cell);
-                                    }
+                        if frac_idx > 0
+                            && let Some(y) = base_y.checked_sub(full)
+                            && y >= area.y
+                        {
+                            let ch = BAR_CHARS[frac_idx];
+                            for dx in 0..self.bar_width {
+                                let x = x_cursor.saturating_add(dx);
+                                if x < area.right() {
+                                    let mut cell = Cell::from_char(ch);
+                                    cell.fg = color;
+                                    frame.buffer.set_fast(x, y, cell);
                                 }
                             }
                         }
@@ -501,15 +520,29 @@ impl BarChart<'_> {
                     let base_y = area.bottom().saturating_sub(2);
                     // Use cumulative heights to avoid fractional gaps.
                     let mut cumulative = 0.0_f64;
-                    for (si, &val) in group.values.iter().enumerate() {
-                        let prev_rows = (cumulative / max_val * chart_height).round() as u16;
+                    for (si, &raw_val) in group.values.iter().enumerate() {
+                        let val = if raw_val.is_finite() && raw_val > 0.0 {
+                            raw_val
+                        } else {
+                            0.0
+                        };
+                        let prev_rows = ((cumulative / max_val) * chart_height)
+                            .clamp(0.0, chart_height)
+                            .round() as u16;
                         cumulative += val;
-                        let curr_rows = (cumulative / max_val * chart_height).round() as u16;
+                        let curr_rows = ((cumulative / max_val) * chart_height)
+                            .clamp(0.0, chart_height)
+                            .round() as u16;
                         let segment = curr_rows.saturating_sub(prev_rows);
                         let color = self.get_color(si);
 
                         for row in 0..segment {
-                            let y = base_y.saturating_sub(prev_rows).saturating_sub(row);
+                            let Some(y) = base_y
+                                .checked_sub(prev_rows)
+                                .and_then(|top| top.checked_sub(row))
+                            else {
+                                break;
+                            };
                             if y < area.y {
                                 break;
                             }
@@ -598,15 +631,21 @@ impl BarChart<'_> {
 
             match self.mode {
                 BarMode::Grouped => {
-                    for (si, &val) in group.values.iter().enumerate() {
+                    let max_cols = chart_width as u16;
+                    for (si, &raw_val) in group.values.iter().enumerate() {
                         if si > 0 {
                             y_cursor = y_cursor.saturating_add(self.bar_gap);
                         }
-                        let bar_len_f = (val / max_val) * chart_width;
-                        let bar_len = if bar_len_f.is_nan() || val == 0.0 {
+                        let val = if raw_val.is_finite() && raw_val > 0.0 {
+                            raw_val
+                        } else {
+                            0.0
+                        };
+                        let bar_len = if val == 0.0 || max_cols == 0 {
                             0
                         } else {
-                            (bar_len_f.round() as u16).max(1) // min 1 char for non-zero
+                            let bar_len_f = ((val / max_val) * chart_width).clamp(0.0, chart_width);
+                            (bar_len_f.round() as u16).max(1).min(max_cols) // min 1 char for positive
                         };
                         let color = self.get_color(si);
 
@@ -630,10 +669,19 @@ impl BarChart<'_> {
                 }
                 BarMode::Stacked => {
                     let mut cumulative = 0.0_f64;
-                    for (si, &val) in group.values.iter().enumerate() {
-                        let prev_cols = (cumulative / max_val * chart_width).round() as u16;
+                    for (si, &raw_val) in group.values.iter().enumerate() {
+                        let val = if raw_val.is_finite() && raw_val > 0.0 {
+                            raw_val
+                        } else {
+                            0.0
+                        };
+                        let prev_cols = ((cumulative / max_val) * chart_width)
+                            .clamp(0.0, chart_width)
+                            .round() as u16;
                         cumulative += val;
-                        let curr_cols = (cumulative / max_val * chart_width).round() as u16;
+                        let curr_cols = ((cumulative / max_val) * chart_width)
+                            .clamp(0.0, chart_width)
+                            .round() as u16;
                         let bar_len = curr_cols.saturating_sub(prev_cols);
                         let color = self.get_color(si);
 
@@ -930,8 +978,12 @@ impl Widget for LineChart<'_> {
                     }
                     let (px, py) = to_px(x, y);
                     for d in -1..=1 {
-                        painter.point_colored(px + d, py, series.color);
-                        painter.point_colored(px, py + d, series.color);
+                        if let Some(mx) = px.checked_add(d) {
+                            painter.point_colored(mx, py, series.color);
+                        }
+                        if let Some(my) = py.checked_add(d) {
+                            painter.point_colored(px, my, series.color);
+                        }
                     }
                 }
             }
@@ -2146,5 +2198,49 @@ mod tests {
         let mut frame = Frame::new(30, 10, &mut pool);
         chart.render(Rect::new(0, 0, 30, 10), &mut frame);
         assert_eq!(frame.buffer.get(0, 0).unwrap().content.as_char(), Some('│'));
+    }
+
+    #[test]
+    fn bar_chart_handles_nan_negative_infinite_and_oversized_values() {
+        let groups = vec![
+            BarGroup::new("A", vec![-10.0, f64::NAN, f64::INFINITY, 50.0]),
+            BarGroup::new("B", vec![1e30, 25.0]),
+        ];
+        for direction in [BarDirection::Vertical, BarDirection::Horizontal] {
+            for mode in [BarMode::Grouped, BarMode::Stacked] {
+                let chart = BarChart::new(groups.clone())
+                    .direction(direction)
+                    .mode(mode)
+                    .max(100.0);
+                let mut pool = GraphemePool::new();
+                let mut frame = Frame::new(30, 10, &mut pool);
+                chart.render(Rect::new(0, 0, 30, 10), &mut frame);
+            }
+        }
+
+        // Negative values in horizontal grouped mode must not draw a bar.
+        let neg = BarChart::new(vec![BarGroup::new("N", vec![-5.0, 10.0])])
+            .direction(BarDirection::Horizontal)
+            .mode(BarMode::Grouped);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 4, &mut pool);
+        neg.render(Rect::new(0, 0, 20, 4), &mut frame);
+        // Row 0 is the -5.0 series; no block character should be drawn on row 0.
+        for x in 0..20 {
+            assert_ne!(frame.buffer.get(x, 0).unwrap().content.as_char(), Some('█'));
+        }
+    }
+
+    #[test]
+    fn line_chart_markers_handle_extreme_coordinates() {
+        let extreme = [(1e300, 1e300), (-1e300, -1e300)];
+        let chart = LineChart::new(vec![
+            Series::new("ext", &extreme, PackedRgba::rgb(255, 0, 0)).markers(true),
+        ])
+        .x_bounds(0.0, 1.0)
+        .y_bounds(0.0, 1.0);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 10, &mut pool);
+        chart.render(Rect::new(0, 0, 20, 10), &mut frame);
     }
 }

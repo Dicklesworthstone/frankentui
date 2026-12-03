@@ -398,6 +398,10 @@ impl Console {
 
     /// Print text with word wrapping.
     fn print_word_wrapped(&mut self, text: &str, style: Style) {
+        if self.width == 0 {
+            self.current_line.push(text, style);
+            return;
+        }
         let mut remaining = text;
 
         while !remaining.is_empty() {
@@ -454,6 +458,10 @@ impl Console {
 
     /// Print text with character wrapping.
     fn print_char_wrapped(&mut self, text: &str, style: Style) {
+        if self.width == 0 {
+            self.current_line.push(text, style);
+            return;
+        }
         let mut remaining = text;
 
         while !remaining.is_empty() {
@@ -1402,5 +1410,18 @@ mod tests {
         // Stack's fg persists, segment's bold merges in
         assert_eq!(lines[0].segments[0].style.fg, Some(RED));
         assert!(lines[0].segments[0].style.has_attr(StyleFlags::BOLD));
+    }
+
+    #[test]
+    fn zero_width_console_does_not_hang_in_wrap_modes() {
+        for mode in [WrapMode::Word, WrapMode::Character] {
+            let sink = ConsoleSink::capture();
+            let mut console = Console::with_options(0, sink, mode);
+            console.print_text("hello world");
+            console.newline();
+            let lines = console.into_captured_lines();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].plain_text(), "hello world");
+        }
     }
 }

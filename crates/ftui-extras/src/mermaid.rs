@@ -9696,8 +9696,12 @@ fn parse_quadrant_line(line: &str, span: Span) -> Option<Statement> {
 /// Strip surrounding quotes (single or double) from a string.
 fn strip_quotes(s: &str) -> String {
     let s = s.trim();
-    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with(SQUOTE) && s.ends_with(SQUOTE)) {
-        s[1..s.len() - 1].to_string()
+    if let Some(inner) = s
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .or_else(|| s.strip_prefix(SQUOTE).and_then(|t| t.strip_suffix(SQUOTE)))
+    {
+        inner.to_string()
     } else {
         s.to_string()
     }
@@ -14721,5 +14725,15 @@ B --> C
         assert_eq!(ir.ir.sequence_participants.len(), 6);
         assert!(!ir.ir.sequence_controls.is_empty());
         assert_eq!(ir.ir.sequence_notes.len(), 1);
+    }
+
+    #[test]
+    fn strip_quotes_handles_single_quote_character() {
+        assert_eq!(strip_quotes("\""), "\"");
+        assert_eq!(strip_quotes("'"), "'");
+        assert_eq!(strip_quotes("\"\""), "");
+        assert_eq!(strip_quotes("''"), "");
+        assert_eq!(strip_quotes(" \"hello\" "), "hello");
+        assert_eq!(strip_quotes(" 'world' "), "world");
     }
 }

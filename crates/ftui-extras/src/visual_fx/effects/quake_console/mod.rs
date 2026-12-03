@@ -29,7 +29,11 @@ impl QuakeConsoleFx {
     }
 
     pub fn set_progress(&mut self, progress: f32) {
-        self.drop_progress = progress.clamp(0.0, 1.0);
+        self.drop_progress = if progress.is_nan() {
+            0.0
+        } else {
+            progress.clamp(0.0, 1.0)
+        };
     }
 
     /// Generate a procedural grunge texture.
@@ -76,9 +80,12 @@ impl QuakeConsoleFx {
     #[cfg(feature = "canvas")]
     pub fn render_painter(&mut self, painter: &mut Painter, theme: &crate::visual_fx::ThemeInputs) {
         let (w, h) = painter.size();
+        if w == 0 || h == 0 {
+            return;
+        }
         let width = w as usize;
         let height = h as usize;
-        let drop_height = (height as f32 * self.drop_progress).round() as usize;
+        let drop_height = ((height as f32 * self.drop_progress).round() as usize).min(height);
 
         if self.texture_size != (w, h) {
             self.generate_texture(w, h, theme.bg_base, theme.bg_surface);
@@ -116,7 +123,7 @@ impl BackdropFx for QuakeConsoleFx {
 
         let width = ctx.width as usize;
         let height = ctx.height as usize;
-        let drop_height = (height as f32 * self.drop_progress).round() as usize;
+        let drop_height = ((height as f32 * self.drop_progress).round() as usize).min(height);
 
         if self.texture_size != (ctx.width, ctx.height) {
             self.generate_texture(
@@ -149,5 +156,23 @@ impl BackdropFx for QuakeConsoleFx {
 impl Default for QuakeConsoleFx {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, feature = "canvas"))]
+mod tests {
+    use super::*;
+    use crate::canvas::Mode;
+    use crate::visual_fx::ThemeInputs;
+
+    #[test]
+    fn render_painter_handles_zero_dimensions() {
+        let mut fx = QuakeConsoleFx::new();
+        fx.set_progress(0.5);
+        let theme = ThemeInputs::default_dark();
+        for (w, h) in [(0, 0), (0, 4), (4, 0)] {
+            let mut painter = Painter::new(w, h, Mode::Braille);
+            fx.render_painter(&mut painter, &theme);
+        }
     }
 }

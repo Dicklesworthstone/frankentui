@@ -124,6 +124,9 @@ impl DoomMeltFx {
     #[cfg(feature = "canvas")]
     pub fn render_painter(&mut self, painter: &mut Painter) {
         let (w, h) = painter.size();
+        if w == 0 || h == 0 {
+            return;
+        }
         let width = w as usize;
         let height = h as usize;
 
@@ -192,5 +195,20 @@ impl BackdropFx for DoomMeltFx {
 impl Default for DoomMeltFx {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, feature = "canvas"))]
+mod tests {
+    use super::*;
+    use crate::canvas::Mode;
+
+    #[test]
+    fn render_painter_handles_zero_dimensions() {
+        let mut fx = DoomMeltFx::new();
+        for (w, h) in [(0, 0), (0, 4), (4, 0)] {
+            let mut painter = Painter::new(w, h, Mode::Braille);
+            fx.render_painter(&mut painter);
+        }
     }
 }

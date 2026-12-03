@@ -480,19 +480,19 @@ impl MetaballFieldSampler {
             return (0.0, 0.0);
         }
 
-        // Determine step based on quality
+        // Determine step based on quality (larger step = fewer sampled balls).
         let step = match quality {
             FxQuality::Full => 1,
             FxQuality::Reduced => {
-                if balls.len() > 4 {
-                    4
+                if balls.len() > 2 {
+                    2
                 } else {
                     1
                 }
             }
             FxQuality::Minimal => {
                 if balls.len() > 2 {
-                    2
+                    4
                 } else {
                     1
                 }
@@ -1172,12 +1172,14 @@ mod tests {
 
         let (f_full, _) =
             MetaballFieldSampler::sample_field_from_slice(&balls, 0.5, 0.5, FxQuality::Full);
+        let (f_reduced, _) =
+            MetaballFieldSampler::sample_field_from_slice(&balls, 0.5, 0.5, FxQuality::Reduced);
         let (f_minimal, _) =
             MetaballFieldSampler::sample_field_from_slice(&balls, 0.5, 0.5, FxQuality::Minimal);
 
         assert!(
-            f_minimal < f_full,
-            "minimal quality should use fewer balls (full={f_full}, min={f_minimal})"
+            f_minimal < f_reduced && f_reduced < f_full,
+            "quality degradation should monotonically reduce sampled balls (full={f_full}, reduced={f_reduced}, min={f_minimal})"
         );
     }
 

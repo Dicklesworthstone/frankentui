@@ -62,14 +62,19 @@ impl WadFile {
             return Err(WadError::BadHeader);
         }
 
-        let num_lumps = header.num_lumps as usize;
-        let dir_offset = header.info_table_ofs as usize;
+        let num_lumps = usize::try_from(header.num_lumps).map_err(|_| WadError::BadDirectory)?;
+        let dir_offset =
+            usize::try_from(header.info_table_ofs).map_err(|_| WadError::BadDirectory)?;
 
-        if dir_offset + num_lumps * 16 > data.len() {
+        let dir_bytes = num_lumps.checked_mul(16).ok_or(WadError::BadDirectory)?;
+        let dir_end = dir_offset
+            .checked_add(dir_bytes)
+            .ok_or(WadError::BadDirectory)?;
+        if dir_end > data.len() {
             return Err(WadError::BadDirectory);
         }
 
-        let mut directory = Vec::with_capacity(num_lumps);
+        let mut directory = Vec::with_capacity(num_lumps.min(4096));
         let mut name_index = HashMap::new();
 
         for i in 0..num_lumps {
@@ -104,9 +109,18 @@ impl WadFile {
 
     /// Get raw lump data by directory index.
     pub fn lump_data(&self, index: usize) -> &[u8] {
-        let entry = &self.directory[index];
-        let start = entry.filepos as usize;
-        let end = start + entry.size as usize;
+        let Some(entry) = self.directory.get(index) else {
+            return &[];
+        };
+        let Ok(start) = usize::try_from(entry.filepos) else {
+            return &[];
+        };
+        let Ok(size) = usize::try_from(entry.size) else {
+            return &[];
+        };
+        let Some(end) = start.checked_add(size) else {
+            return &[];
+        };
         if end > self.data.len() {
             &[]
         } else {
@@ -1112,5 +1126,59 @@ mod tests {
             name: *b"LONGNAME",
         };
         assert_eq!(entry.name_str(), "LONGNAME");
+    }
+
+    #[test]
+    fn parse_rejects_negative_and_overflowing_header_fields() {
+        // Negative num_lumps
+        let mut neg_lumps = Vec::new();
+        neg_lumps.extend_from_slice(b"IWAD");
+        neg_lumps.extend_from_slice(&(-1_i32).to_le_bytes());
+        neg_lumps.extend_from_slice(&12_i32.to_le_bytes());
+        assert!(matches!(
+            WadFile::parse(neg_lumps),
+            Err(WadError::BadDirectory)
+        ));
+
+        // Negative info_table_ofs
+        let mut neg_ofs = Vec::new();
+        neg_ofs.extend_from_slice(b"PWAD");
+        neg_ofs.extend_from_slice(&0_i32.to_le_bytes());
+        neg_ofs.extend_from_slice(&(-4_i32).to_le_bytes());
+        assert!(matches!(
+            WadFile::parse(neg_ofs),
+            Err(WadError::BadDirectory)
+        ));
+
+        // Overflowing dir_offset + num_lumps * 16
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(b"IWAD");
+        overflow.extend_from_slice(&i32::MAX.to_le_bytes());
+        overflow.extend_from_slice(&i32::MAX.to_le_bytes());
+        assert!(matches!(
+            WadFile::parse(overflow),
+            Err(WadError::BadDirectory)
+        ));
+    }
+
+    #[test]
+    fn lump_data_handles_negative_and_overflowing_offsets() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"PWAD");
+        data.extend_from_slice(&2_i32.to_le_bytes());
+        data.extend_from_slice(&12_i32.to_le_bytes());
+        // Entry 0: negative filepos
+        data.extend_from_slice(&(-8_i32).to_le_bytes());
+        data.extend_from_slice(&4_i32.to_le_bytes());
+        data.extend_from_slice(b"NEGPOS\0\0");
+        // Entry 1: negative size
+        data.extend_from_slice(&0_i32.to_le_bytes());
+        data.extend_from_slice(&(-4_i32).to_le_bytes());
+        data.extend_from_slice(b"NEGSIZE\0");
+
+        let wad = WadFile::parse(data).unwrap();
+        assert!(wad.lump_data(0).is_empty());
+        assert!(wad.lump_data(1).is_empty());
+        assert!(wad.lump_data(99).is_empty());
     }
 }
