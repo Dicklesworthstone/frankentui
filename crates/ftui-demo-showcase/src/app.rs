@@ -2897,6 +2897,16 @@ fn default_app_keymap() -> (KeyMap<AppAction>, ContextId, ContextId) {
         map.set_label(id, action.description());
     }
 
+    // Browser hosts and Kitty keyboard protocol emit Shift+Tab as Tab + SHIFT
+    // instead of BackTab. Bind it as an unlabelled alias so it dispatches
+    // identically without duplicating the BackTab entry in Help::from_keymap.
+    map.bind_in(
+        Chord::parse("Shift+Tab").expect("valid app chord"),
+        AppAction::PrevScreen("tab_prev"),
+        Priority::Global,
+        None,
+    );
+
     // Intentional PassThrough shadowing when a text input is focused (unlabelled so
     // Help::from_keymap hides the shadowed global binding without adding PassThrough).
     for chord in ["q", "?", "Shift+?"] {
@@ -4706,6 +4716,9 @@ impl AppModel {
                                 Some(AppAction::Redo)
                             }
                             (KeyCode::BackTab, _) => Some(AppAction::PrevScreen("tab_prev")),
+                            (KeyCode::Tab, m) if m.contains(Modifiers::SHIFT) => {
+                                Some(AppAction::PrevScreen("tab_prev"))
+                            }
                             _ => None,
                         };
                     }
@@ -5386,7 +5399,7 @@ impl AppModel {
     /// terminals that emit press-only mouse reports.
     /// Hover state is coalesced — only updated when the target changes.
     fn dispatch_mouse(&mut self, mouse: &MouseEvent) -> MouseDispatchResult {
-        let current = self.current_screen;
+        let current = self.display_screen();
 
         // Hit test at the mouse position using the cached grid.
         let hit = self.hit_test_full(mouse);
@@ -5807,7 +5820,7 @@ impl AppModel {
         target: ScreenId,
         current: ScreenId,
     ) {
-        if target == current {
+        if target == current && !self.tour.is_active() {
             emit_mouse_jsonl(mouse, Some(hit_id), "tab_no_change", Some(target), current);
             return;
         }
@@ -6671,9 +6684,9 @@ impl AppModel {
             crate::chrome::HitLayer::StatusToggle(raw) => {
                 let hint = match raw {
                     crate::chrome::STATUS_HELP_TOGGLE => "Toggle keyboard shortcuts help (?)",
-                    crate::chrome::STATUS_PALETTE_TOGGLE => "Open command palette (Ctrl+P)",
+                    crate::chrome::STATUS_PALETTE_TOGGLE => "Open command palette (Ctrl+K)",
                     crate::chrome::STATUS_A11Y_TOGGLE => "Toggle accessibility panel (Shift+A)",
-                    crate::chrome::STATUS_PERF_TOGGLE => "Toggle performance HUD (F2)",
+                    crate::chrome::STATUS_PERF_TOGGLE => "Toggle performance HUD (Ctrl+P)",
                     crate::chrome::STATUS_DEBUG_TOGGLE => "Toggle debug overlay (F12)",
                     crate::chrome::STATUS_MOUSE_TOGGLE => "Toggle mouse capture mode",
                     _ => return,
@@ -11362,6 +11375,76 @@ mod tests {
         assert!(
             app.sinkhorn_transition.borrow().is_none(),
             "disabling reduced_motion without a new screen switch must not trigger a stale morph"
+        );
+    }
+
+    #[test]
+    fn shift_tab_moves_to_previous_screen() {
+        let mut app = AppModel::new();
+        let start = app.current_screen;
+        let expected_prev = start.prev();
+
+        let _ = app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Tab,
+            modifiers: Modifiers::SHIFT,
+            kind: KeyEventKind::Press,
+        })));
+        assert_eq!(
+            app.current_screen, expected_prev,
+            "Shift+Tab (KeyCode::Tab + SHIFT) must switch to the previous screen"
+        );
+    }
+
+    #[test]
+    fn status_tooltips_match_actual_keybindings() {
+        let app = AppModel::new();
+        let mut pool = GraphemePool::new();
+        let area = Rect::new(0, 0, 80, 24);
+        let tab_area = Rect::new(0, 0, 80, 2);
+        let status_area = Rect::new(0, 23, 80, 1);
+
+        let mut palette_frame = Frame::new(80, 24, &mut pool);
+        app.render_chrome_hover_tooltip(
+            &mut palette_frame,
+            area,
+            tab_area,
+            status_area,
+            HitId::new(crate::chrome::STATUS_PALETTE_TOGGLE),
+            10,
+            23,
+        );
+        let palette_text: String = (0..24)
+            .map(|y| {
+                (0..80)
+                    .filter_map(|x| palette_frame.buffer.get(x, y)?.content.as_char())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            palette_text.contains("Ctrl+K"),
+            "palette tooltip should reference Ctrl+K, got: {palette_text}"
+        );
+
+        let mut perf_frame = Frame::new(80, 24, &mut pool);
+        app.render_chrome_hover_tooltip(
+            &mut perf_frame,
+            area,
+            tab_area,
+            status_area,
+            HitId::new(crate::chrome::STATUS_PERF_TOGGLE),
+            10,
+            23,
+        );
+        let perf_text: String = (0..24)
+            .map(|y| {
+                (0..80)
+                    .filter_map(|x| perf_frame.buffer.get(x, y)?.content.as_char())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            perf_text.contains("Ctrl+P"),
+            "performance HUD tooltip should reference Ctrl+P, got: {perf_text}"
         );
     }
 }

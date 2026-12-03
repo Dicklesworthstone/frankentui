@@ -9,6 +9,7 @@ import {
   decodeFlatPatches,
   encodeKeyEvent,
   encodeModifiers,
+  encodeMouseEvent,
   mountShowcase,
 } from "./showcase-host.js";
 
@@ -418,5 +419,142 @@ test("dpr_1_and_2_render_identical_grid_text_and_zoom_resize_repaints", async ()
   logCase("dpr_1_and_2_render_identical_grid_text_and_zoom_resize_repaints", "pass", {
     dprZoomEvents: host1.events.length,
   });
+});
+
+test("encodes_drag_button_from_buttons_bitmask", () => {
+  // During mousemove drag, DOM e.button is always 0 while e.buttons carries the bitmask.
+  const rightDrag = JSON.parse(
+    encodeMouseEvent({ clientX: 20, clientY: 40, button: 0, buttons: 2 }, "drag"),
+  );
+  assert.equal(rightDrag.button, 2);
+  const middleDrag = JSON.parse(
+    encodeMouseEvent({ clientX: 20, clientY: 40, button: 0, buttons: 4 }, "drag"),
+  );
+  assert.equal(middleDrag.button, 1);
+  const leftDrag = JSON.parse(
+    encodeMouseEvent({ clientX: 20, clientY: 40, button: 0, buttons: 1 }, "drag"),
+  );
+  assert.equal(leftDrag.button, 0);
+});
+
+test("host_lifecycle_guards_resize_focus_preventDefault_clipboard_and_a11y_prefs", async () => {
+  const dom = createFakeDom({ clientWidth: 800, clientHeight: 480, cellW: 10, cellH: 20 });
+  const mqls = new Map();
+  dom.win.matchMedia = (query) => {
+    const listeners = new Set();
+    const mql = {
+      media: query,
+      matches: query.includes("prefers-reduced-motion"),
+      addEventListener(type, fn) {
+        if (type === "change") listeners.add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === "change") listeners.delete(fn);
+      },
+      fire(nextMatches) {
+        this.matches = nextMatches;
+        for (const fn of listeners) fn({ matches: nextMatches });
+      },
+      listenerCount: () => listeners.size,
+    };
+    mqls.set(query, mql);
+    return mql;
+  };
+  const writtenClip = [];
+  dom.win.navigator = {
+    clipboard: {
+      writeText: (text) => {
+        writtenClip.push(text);
+        return Promise.resolve();
+      },
+      readText: () => Promise.resolve("from-clipboard"),
+    },
+  };
+  let focusedEl = null;
+  const origCreate = dom.doc.createElement.bind(dom.doc);
+  dom.doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    el.focus = () => {
+      focusedEl = el;
+    };
+    return el;
+  };
+  Object.defineProperty(dom.doc, "activeElement", {
+    get: () => focusedEl,
+  });
+
+  const a11yCalls = [];
+  const pushedInputs = [];
+  class FullContractRunner extends ContractMockRunner {
+    constructor(cols, rows) {
+      super(cols, rows);
+      this.rejectResize = false;
+      this.pendingClipboard = [{ kind: "set", text: "copied" }, { kind: "get" }];
+    }
+    setAccessibilityPreferences(r, hc, fc) {
+      a11yCalls.push({ r, hc, fc });
+    }
+    takeClipboardRequests() {
+      return this.pendingClipboard.splice(0);
+    }
+    pushEncodedInput(json) {
+      pushedInputs.push(JSON.parse(json));
+      return super.pushEncodedInput(json);
+    }
+    resize(cols, rows) {
+      if (this.rejectResize) return false;
+      return super.resize(cols, rows);
+    }
+  }
+
+  const host = await mountShowcase({ container: dom.container, RunnerClass: FullContractRunner });
+  // Initial matchMedia sync happened on mount.
+  assert.deepEqual(a11yCalls, [{ r: true, hc: false, fc: false }]);
+  mqls.get("(prefers-contrast: more)").fire(true);
+  assert.deepEqual(a11yCalls.at(-1), { r: true, hc: true, fc: false });
+
+  // Rejected resize must not replace DOM <pre> or update geometry.
+  const preBefore = dom.container.children[0];
+  preBefore.focus();
+  host.runner.rejectResize = true;
+  dom.state.clientWidth = 1000;
+  assert.equal(host.recomputeMetrics(), false);
+  assert.equal(dom.container.children[0], preBefore);
+  assert.equal(host.geometry().cols, 80);
+
+  // Accepted resize preserves focus on the new <pre>.
+  host.runner.rejectResize = false;
+  assert.equal(host.recomputeMetrics(), true);
+  assert.notEqual(dom.container.children[0], preBefore);
+  assert.equal(dom.doc.activeElement, dom.container.children[0]);
+
+  // Handled navigation keys call preventDefault().
+  let prevented = false;
+  dom.win.dispatchEvent({
+    type: "keydown",
+    key: "Tab",
+    code: "Tab",
+    preventDefault() {
+      prevented = true;
+    },
+  });
+  assert.equal(prevented, true);
+
+  // stepOnce drains clipboard requests and pushes clipboard read back as input.
+  host.stepOnce(16.0);
+  await Promise.resolve();
+  assert.deepEqual(writtenClip, ["copied"]);
+  assert.ok(
+    pushedInputs.some((ev) => ev.kind === "clipboard" && ev.text === "from-clipboard"),
+    "clipboard read must push kind:clipboard input",
+  );
+
+  // Destroy cleans up matchMedia listeners and blocks subsequent recomputeMetrics.
+  host.destroy();
+  for (const mql of mqls.values()) {
+    assert.equal(mql.listenerCount(), 0);
+  }
+  dom.state.clientWidth = 640;
+  assert.equal(host.recomputeMetrics(), false);
 });
 

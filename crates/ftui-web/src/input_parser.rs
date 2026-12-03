@@ -15,8 +15,8 @@
 //! `serde_json` for robustness and is feature-gated behind `input-parser`.
 
 use ftui_core::event::{
-    Event, ImeEvent, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent,
-    MouseEventKind, PasteEvent,
+    ClipboardEvent, ClipboardSource, Event, ImeEvent, KeyCode, KeyEvent, KeyEventKind, Modifiers,
+    MouseButton, MouseEvent, MouseEventKind, PasteEvent,
 };
 use serde::Deserialize;
 
@@ -70,6 +70,8 @@ struct RawInput {
     #[serde(default)]
     data: Option<String>,
     #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
     focused: Option<bool>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -95,6 +97,7 @@ pub fn parse_encoded_input_to_event(json: &str) -> Result<Option<Event>, InputPa
         "mouse" => parse_mouse_event(&raw),
         "wheel" => parse_wheel_event(&raw),
         "paste" => parse_paste_event(&raw).map(Some),
+        "clipboard" => parse_clipboard_event(&raw).map(Some),
         "focus" => parse_focus_event(&raw).map(Some),
         "composition" => parse_composition_event(&raw),
         // Touch, accessibility, and unknown kinds have no Event mapping.
@@ -311,6 +314,18 @@ fn parse_paste_event(raw: &RawInput) -> Result<Event, InputParseError> {
         text: data.to_string(),
         bracketed: true,
     }))
+}
+
+fn parse_clipboard_event(raw: &RawInput) -> Result<Event, InputParseError> {
+    let text = raw
+        .text
+        .as_deref()
+        .or(raw.data.as_deref())
+        .ok_or(InputParseError::MissingField("text"))?;
+    Ok(Event::Clipboard(ClipboardEvent::new(
+        text,
+        ClipboardSource::Osc52,
+    )))
 }
 
 fn parse_focus_event(raw: &RawInput) -> Result<Event, InputParseError> {
@@ -1003,5 +1018,27 @@ mod tests {
                 kind: KeyEventKind::Press,
             })
         );
+    }
+
+    #[test]
+    fn clipboard_event_accepts_text_and_data_fields() {
+        let ev_text = parse_encoded_input_to_event(r#"{"kind":"clipboard","text":"copied"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev_text,
+            Event::Clipboard(ClipboardEvent::new("copied", ClipboardSource::Osc52))
+        );
+
+        let ev_data = parse_encoded_input_to_event(r#"{"kind":"clipboard","data":"legacy"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev_data,
+            Event::Clipboard(ClipboardEvent::new("legacy", ClipboardSource::Osc52))
+        );
+
+        let err = parse_encoded_input_to_event(r#"{"kind":"clipboard"}"#).unwrap_err();
+        assert_eq!(err, InputParseError::MissingField("text"));
     }
 }

@@ -564,6 +564,53 @@ export function withShowcaseAccessibility(Base) {
     #accessibilityBridge = null;
     #automaticAccessibility = true;
     #initializedAccessibility = false;
+    #mediaCleanups = [];
+
+    #disposeMediaQueries() {
+      for (const cleanup of this.#mediaCleanups.splice(0)) {
+        try {
+          cleanup();
+        } catch {
+          // Ignore teardown errors from detached windows.
+        }
+      }
+    }
+
+    #installMediaQueries() {
+      if (this.#mediaCleanups.length > 0) return;
+      if (typeof super.setAccessibilityPreferences !== "function") return;
+      const win = this.#accessibilityBridge?.window || globalThis.window || globalThis;
+      if (typeof win?.matchMedia !== "function") return;
+      try {
+        const reducedMotion = win.matchMedia("(prefers-reduced-motion: reduce)");
+        const highContrast = win.matchMedia("(prefers-contrast: more)");
+        const forcedColors = win.matchMedia("(forced-colors: active)");
+        const sync = () => {
+          try {
+            super.setAccessibilityPreferences(
+              Boolean(reducedMotion?.matches),
+              Boolean(highContrast?.matches),
+              Boolean(forcedColors?.matches),
+            );
+          } catch {
+            // Do not fail rendering if the runner is already destroyed/freed.
+          }
+        };
+        for (const mql of [reducedMotion, highContrast, forcedColors]) {
+          if (!mql) continue;
+          if (typeof mql.addEventListener === "function") {
+            mql.addEventListener("change", sync);
+            this.#mediaCleanups.push(() => mql.removeEventListener("change", sync));
+          } else if (typeof mql.addListener === "function") {
+            mql.addListener(sync);
+            this.#mediaCleanups.push(() => mql.removeListener(sync));
+          }
+        }
+        sync();
+      } catch {
+        this.#disposeMediaQueries();
+      }
+    }
 
     #disposeAccessibility() {
       disposeShowcaseAccessibility(this.#accessibilityBridge);
@@ -593,10 +640,12 @@ export function withShowcaseAccessibility(Base) {
           this.#disposeAccessibility();
         }
       }
+      this.#installMediaQueries();
       let result;
       try {
         result = super.init();
       } catch (error) {
+        this.#disposeMediaQueries();
         this.#disposeAccessibility();
         throw error;
       }
@@ -625,6 +674,7 @@ export function withShowcaseAccessibility(Base) {
 
     destroy() {
       this.#automaticAccessibility = false;
+      this.#disposeMediaQueries();
       this.#disposeAccessibility();
       super.setAccessibilityEnabled(false);
       return super.destroy();
@@ -632,6 +682,7 @@ export function withShowcaseAccessibility(Base) {
 
     free() {
       this.#automaticAccessibility = false;
+      this.#disposeMediaQueries();
       this.#disposeAccessibility();
       return super.free();
     }

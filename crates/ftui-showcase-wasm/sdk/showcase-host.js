@@ -337,7 +337,19 @@ export function encodeMouseEvent(
     y,
     mods: encodeModifiers(event),
   };
-  if (phase !== "move") {
+  if (phase === "drag") {
+    if (typeof event?.buttons === "number" && event.buttons !== 0) {
+      payload.button = (event.buttons & 1)
+        ? 0
+        : (event.buttons & 4)
+          ? 1
+          : (event.buttons & 2)
+            ? 2
+            : 0;
+    } else {
+      payload.button = typeof event?.button === "number" ? event.button : 0;
+    }
+  } else if (phase !== "move") {
     payload.button = typeof event?.button === "number" ? event.button : 0;
   }
   return JSON.stringify(payload);
@@ -431,7 +443,38 @@ export async function mountShowcase({
     container.replaceChildren(gridState.pre);
   }
 
+  let destroyed = false;
   const runner = new ShowcaseRunner(geometry.cols, geometry.rows);
+
+  const mediaCleanups = [];
+  if (
+    typeof runner.setAccessibilityPreferences === "function" &&
+    typeof win.matchMedia === "function"
+  ) {
+    const reducedMotion = win.matchMedia("(prefers-reduced-motion: reduce)");
+    const highContrast = win.matchMedia("(prefers-contrast: more)");
+    const forcedColors = win.matchMedia("(forced-colors: active)");
+    const syncPrefs = () => {
+      if (destroyed) return;
+      runner.setAccessibilityPreferences(
+        Boolean(reducedMotion?.matches),
+        Boolean(highContrast?.matches),
+        Boolean(forcedColors?.matches),
+      );
+    };
+    for (const mql of [reducedMotion, highContrast, forcedColors]) {
+      if (!mql) continue;
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", syncPrefs);
+        mediaCleanups.push(() => mql.removeEventListener("change", syncPrefs));
+      } else if (typeof mql.addListener === "function") {
+        mql.addListener(syncPrefs);
+        mediaCleanups.push(() => mql.removeListener(syncPrefs));
+      }
+    }
+    syncPrefs();
+  }
+
   runner.init();
   applyPatchesToGrid(gridState, runner.takeFlatPatches());
 
@@ -453,6 +496,7 @@ export async function mountShowcase({
   }
 
   function recomputeMetrics() {
+    if (destroyed) return false;
     cellMetrics = measureCell(container);
     const next = readGeometry();
     const changed =
@@ -464,29 +508,41 @@ export async function mountShowcase({
       next.scale !== geometry.scale;
     if (!changed) return false;
     const sizeChanged = next.cols !== geometry.cols || next.rows !== geometry.rows;
+    const resized = runner.resize(next.cols, next.rows);
+    if (resized === false) return false;
     geometry = next;
     if (sizeChanged) {
+      const hadFocus = Boolean(gridState.pre && doc?.activeElement === gridState.pre);
       gridState = createGridState(geometry.cols, geometry.rows, doc);
       if (gridState.pre) {
         container.replaceChildren(gridState.pre);
+        if (hadFocus && typeof gridState.pre.focus === "function") {
+          gridState.pre.focus();
+        }
       }
     }
-    runner.resize(geometry.cols, geometry.rows);
     recordDprZoom(geometry);
     return true;
   }
 
   let resizeQueued = false;
+  let resizeHandle = null;
+  let resizeUsesRaf = false;
   function scheduleRecompute() {
-    if (resizeQueued) return;
+    if (destroyed || resizeQueued) return;
     resizeQueued = true;
-    const schedule = typeof win.requestAnimationFrame === "function"
-      ? win.requestAnimationFrame.bind(win)
-      : (fn) => setTimeout(fn, 0);
-    schedule(() => {
+    const run = () => {
       resizeQueued = false;
+      resizeHandle = null;
       recomputeMetrics();
-    });
+    };
+    if (typeof win.requestAnimationFrame === "function") {
+      resizeUsesRaf = true;
+      resizeHandle = win.requestAnimationFrame(run);
+    } else {
+      resizeUsesRaf = false;
+      resizeHandle = setTimeout(run, 0);
+    }
   }
 
   let resizeObserver = null;
@@ -499,35 +555,63 @@ export async function mountShowcase({
   win.visualViewport?.addEventListener?.("resize", onWinResize);
   win.visualViewport?.addEventListener?.("scroll", onWinResize);
 
+  const PREVENT_DEFAULT_KEYS = new Set([
+    "Tab",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "PageUp",
+    "PageDown",
+    "Home",
+    "End",
+    " ",
+    "Spacebar",
+    "Backspace",
+  ]);
   const onKeyDown = (e) => {
+    if (destroyed) return;
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && PREVENT_DEFAULT_KEYS.has(e.key)) {
+      e.preventDefault?.();
+    }
     runner.pushEncodedInput(encodeKeyEvent(e, "down"));
   };
   const onKeyUp = (e) => {
+    if (destroyed) return;
     runner.pushEncodedInput(encodeKeyEvent(e, "up"));
   };
   const onMouseDown = (e) => {
+    if (destroyed) return;
     const rect = gridState.pre?.getBoundingClientRect?.() || { left: 0, top: 0 };
     runner.pushEncodedInput(encodeMouseEvent(e, "down", cellMetrics, rect));
   };
   const onMouseUp = (e) => {
+    if (destroyed) return;
     const rect = gridState.pre?.getBoundingClientRect?.() || { left: 0, top: 0 };
     runner.pushEncodedInput(encodeMouseEvent(e, "up", cellMetrics, rect));
   };
   const onMouseMove = (e) => {
+    if (destroyed) return;
     const rect = gridState.pre?.getBoundingClientRect?.() || { left: 0, top: 0 };
     const phase = e.buttons ? "drag" : "move";
     runner.pushEncodedInput(encodeMouseEvent(e, phase, cellMetrics, rect));
   };
   const onWheel = (e) => {
+    if (destroyed) return;
     const rect = gridState.pre?.getBoundingClientRect?.() || { left: 0, top: 0 };
     runner.pushEncodedInput(encodeWheelEvent(e, cellMetrics, rect));
   };
   const onPaste = (e) => {
+    if (destroyed) return;
     const text = e.clipboardData?.getData?.("text") ?? "";
     if (text) runner.pushEncodedInput(encodePasteEvent(text));
   };
-  const onFocus = () => runner.pushEncodedInput(encodeFocusEvent(true));
-  const onBlur = () => runner.pushEncodedInput(encodeFocusEvent(false));
+  const onFocus = () => {
+    if (!destroyed) runner.pushEncodedInput(encodeFocusEvent(true));
+  };
+  const onBlur = () => {
+    if (!destroyed) runner.pushEncodedInput(encodeFocusEvent(false));
+  };
 
   win.addEventListener?.("keydown", onKeyDown);
   win.addEventListener?.("keyup", onKeyUp);
@@ -539,23 +623,51 @@ export async function mountShowcase({
   win.addEventListener?.("focus", onFocus);
   win.addEventListener?.("blur", onBlur);
 
+  function drainClipboardRequests() {
+    if (destroyed || typeof runner.takeClipboardRequests !== "function") return;
+    const clip = win.navigator?.clipboard || globalThis.navigator?.clipboard;
+    for (const req of runner.takeClipboardRequests()) {
+      if (req?.kind === "set" && typeof req.text === "string") {
+        clip?.writeText?.(req.text)?.catch?.(() => {});
+      } else if (req?.kind === "get") {
+        clip?.readText?.()
+          ?.then?.((text) => {
+            if (!destroyed && typeof text === "string") {
+              runner.pushEncodedInput(JSON.stringify({ kind: "clipboard", text }));
+            }
+          })
+          ?.catch?.(() => {});
+      }
+    }
+  }
+
   let lastTs = 0;
   let rafId = null;
   function stepOnce(dtMs = 16.0) {
+    if (destroyed) {
+      return { running: false, rendered: false, frame_idx: Number(runner.frameIdx()) };
+    }
     runner.advanceTime(dtMs);
     const s = runner.step();
     if (s.rendered) {
       applyPatchesToGrid(gridState, runner.takeFlatPatches());
     }
+    drainClipboardRequests();
     return s;
   }
 
   function frameLoop(ts) {
+    rafId = null;
+    if (destroyed) return;
     const dt = lastTs === 0 ? 16.0 : Math.max(0, ts - lastTs);
     lastTs = ts;
     const s = stepOnce(dt);
+    if (!s.running) {
+      handle.destroy();
+      return;
+    }
     const frameCount = Number(runner.frameIdx());
-    if (s.running && (maxFrames <= 0 || frameCount < maxFrames)) {
+    if (maxFrames <= 0 || frameCount < maxFrames) {
       if (typeof win.requestAnimationFrame === "function") {
         rafId = win.requestAnimationFrame(frameLoop);
       }
@@ -576,8 +688,23 @@ export async function mountShowcase({
     recomputeMetrics,
     stepOnce,
     destroy() {
+      if (destroyed) return;
+      destroyed = true;
       if (rafId !== null && typeof win.cancelAnimationFrame === "function") {
         win.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (resizeHandle !== null) {
+        if (resizeUsesRaf && typeof win.cancelAnimationFrame === "function") {
+          win.cancelAnimationFrame(resizeHandle);
+        } else if (!resizeUsesRaf) {
+          clearTimeout(resizeHandle);
+        }
+        resizeHandle = null;
+        resizeQueued = false;
+      }
+      for (const cleanup of mediaCleanups.splice(0)) {
+        cleanup();
       }
       resizeObserver?.disconnect?.();
       win.removeEventListener?.("resize", onWinResize);
