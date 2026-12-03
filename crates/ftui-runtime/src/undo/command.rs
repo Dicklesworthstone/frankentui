@@ -316,12 +316,15 @@ impl CommandBatch {
 
 impl UndoableCmd for CommandBatch {
     fn execute(&mut self) -> CommandResult {
+        self.executed_to = 0;
         for (i, cmd) in self.commands.iter_mut().enumerate() {
             if let Err(e) = cmd.execute() {
-                // Rollback executed commands on failure
+                // Rollback executed commands on failure and reset executed_to
+                // so a subsequent undo() cannot double-undo rolled-back commands.
                 for j in (0..i).rev() {
                     let _ = self.commands[j].undo();
                 }
+                self.executed_to = 0;
                 return Err(e);
             }
             self.executed_to = i + 1;
@@ -330,11 +333,12 @@ impl UndoableCmd for CommandBatch {
     }
 
     fn undo(&mut self) -> CommandResult {
-        // Undo in reverse order
+        // Undo in reverse order, updating executed_to after each step so a
+        // mid-batch error never leaves already-undone commands queued for undo again.
         for i in (0..self.executed_to).rev() {
             self.commands[i].undo()?;
+            self.executed_to = i;
         }
-        self.executed_to = 0;
         Ok(())
     }
 
@@ -2000,5 +2004,175 @@ mod tests {
         assert_eq!(cloned.description, "test");
         assert_eq!(cloned.source, CommandSource::Programmatic);
         assert_eq!(cloned.batch_id, Some(99));
+    }
+
+    #[test]
+    fn test_command_batch_failed_execute_resets_executed_to_prevent_double_undo() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Debug)]
+        struct TrackingCmd {
+            fail_execute: bool,
+            undo_count: Arc<AtomicUsize>,
+            meta: CommandMetadata,
+        }
+
+        impl UndoableCmd for TrackingCmd {
+            fn execute(&mut self) -> CommandResult {
+                if self.fail_execute {
+                    Err(CommandError::Other("boom".into()))
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn undo(&mut self) -> CommandResult {
+                self.undo_count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn description(&self) -> &str {
+                "tracking"
+            }
+
+            fn size_bytes(&self) -> usize {
+                std::mem::size_of::<Self>()
+            }
+
+            fn metadata(&self) -> &CommandMetadata {
+                &self.meta
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        let u0 = Arc::new(AtomicUsize::new(0));
+        let u1 = Arc::new(AtomicUsize::new(0));
+        let u2 = Arc::new(AtomicUsize::new(0));
+
+        let mut batch = CommandBatch::new("rollback");
+        batch.push(Box::new(TrackingCmd {
+            fail_execute: false,
+            undo_count: Arc::clone(&u0),
+            meta: CommandMetadata::new("t0"),
+        }));
+        batch.push(Box::new(TrackingCmd {
+            fail_execute: false,
+            undo_count: Arc::clone(&u1),
+            meta: CommandMetadata::new("t1"),
+        }));
+        batch.push(Box::new(TrackingCmd {
+            fail_execute: true,
+            undo_count: Arc::clone(&u2),
+            meta: CommandMetadata::new("t2"),
+        }));
+
+        assert!(batch.execute().is_err());
+        assert_eq!(batch.executed_to, 0);
+        assert_eq!(u0.load(Ordering::SeqCst), 1);
+        assert_eq!(u1.load(Ordering::SeqCst), 1);
+        assert_eq!(u2.load(Ordering::SeqCst), 0);
+
+        // Calling undo() after a failed execute must be a no-op (no double-undo).
+        assert!(batch.undo().is_ok());
+        assert_eq!(u0.load(Ordering::SeqCst), 1);
+        assert_eq!(u1.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_command_batch_partial_undo_error_tracks_progress_without_double_undo() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        #[derive(Debug)]
+        struct FlakyUndoCmd {
+            fail_undo: Arc<AtomicBool>,
+            undo_count: Arc<AtomicUsize>,
+            meta: CommandMetadata,
+        }
+
+        impl UndoableCmd for FlakyUndoCmd {
+            fn execute(&mut self) -> CommandResult {
+                Ok(())
+            }
+
+            fn undo(&mut self) -> CommandResult {
+                if self.fail_undo.swap(false, Ordering::SeqCst) {
+                    return Err(CommandError::Other("transient".into()));
+                }
+                self.undo_count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn description(&self) -> &str {
+                "flaky"
+            }
+
+            fn size_bytes(&self) -> usize {
+                std::mem::size_of::<Self>()
+            }
+
+            fn metadata(&self) -> &CommandMetadata {
+                &self.meta
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        let u0 = Arc::new(AtomicUsize::new(0));
+        let u1 = Arc::new(AtomicUsize::new(0));
+        let u2 = Arc::new(AtomicUsize::new(0));
+        let fail_mid = Arc::new(AtomicBool::new(true));
+
+        let mut batch = CommandBatch::new("partial-undo");
+        batch.push(Box::new(FlakyUndoCmd {
+            fail_undo: Arc::new(AtomicBool::new(false)),
+            undo_count: Arc::clone(&u0),
+            meta: CommandMetadata::new("f0"),
+        }));
+        batch.push(Box::new(FlakyUndoCmd {
+            fail_undo: Arc::clone(&fail_mid),
+            undo_count: Arc::clone(&u1),
+            meta: CommandMetadata::new("f1"),
+        }));
+        batch.push(Box::new(FlakyUndoCmd {
+            fail_undo: Arc::new(AtomicBool::new(false)),
+            undo_count: Arc::clone(&u2),
+            meta: CommandMetadata::new("f2"),
+        }));
+
+        batch.execute().expect("execute succeeds");
+        assert_eq!(batch.executed_to, 3);
+
+        // First undo: cmd 2 undoes cleanly, cmd 1 fails.
+        assert!(batch.undo().is_err());
+        assert_eq!(u2.load(Ordering::SeqCst), 1);
+        assert_eq!(u1.load(Ordering::SeqCst), 0);
+        assert_eq!(u0.load(Ordering::SeqCst), 0);
+        assert_eq!(batch.executed_to, 2);
+
+        // Retry undo: finishes cmd 1 and cmd 0 without double-undoing cmd 2.
+        batch.undo().expect("retry undo succeeds");
+        assert_eq!(u2.load(Ordering::SeqCst), 1);
+        assert_eq!(u1.load(Ordering::SeqCst), 1);
+        assert_eq!(u0.load(Ordering::SeqCst), 1);
+        assert_eq!(batch.executed_to, 0);
     }
 }

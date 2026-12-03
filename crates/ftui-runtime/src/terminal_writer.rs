@@ -1289,6 +1289,12 @@ impl<W: Write> TerminalWriter<W> {
             self.screen_mode,
             ScreenMode::Inline { .. } | ScreenMode::InlineAuto { .. }
         );
+        if was_inline && matches!(mode, ScreenMode::AltScreen) {
+            // Flush buffered main-screen logs and DECSTBM reset before the caller
+            // writes ALT_SCREEN_ENTER, so they land on the main screen instead of
+            // the alternate screen.
+            let _ = self.writer().flush();
+        }
         let is_inline = matches!(
             mode,
             ScreenMode::Inline { .. } | ScreenMode::InlineAuto { .. }
@@ -1305,6 +1311,11 @@ impl<W: Write> TerminalWriter<W> {
         self.log_floor = None;
         self.overlay_open = None;
         self.last_inline_region = None;
+        self.inline_rows_reserved = false;
+        self.last_ui_cursor = None;
+        self.cursor_ui_row = None;
+        self.decstbm_row_occupied = false;
+        self.decstbm_col = 0;
         self.resized_without_frame = false;
         self.reset_diff_strategy();
     }
@@ -3218,10 +3229,10 @@ impl<W: Write> TerminalWriter<W> {
         if self.inline_rows_reserved || !matches!(self.ui_anchor, UiAnchor::Bottom) {
             return Ok(());
         }
-        self.inline_rows_reserved = true;
         for _ in 1..ui_height.min(self.term_height) {
             self.writer().write_all(b"\r\n")?;
         }
+        self.inline_rows_reserved = true;
         self.decstbm_row_occupied = true;
         self.decstbm_col = 0;
         Ok(())
@@ -3335,103 +3346,132 @@ impl<W: Write> TerminalWriter<W> {
         let open_sync = repaint && self.capabilities.use_sync_output() && !self.in_sync_block;
         if open_sync {
             self.in_sync_block = true;
-            self.writer().write_all(SYNC_BEGIN)?;
+            if let Err(err) = self.writer().write_all(SYNC_BEGIN) {
+                self.in_sync_block = false;
+                return Err(err);
+            }
         }
         let was_visible = self.cursor_visible;
-        self.set_cursor_visibility(false)?;
-        // Leftover presenter style must not colour the logs or the rows the
-        // scroll brings in.
-        self.writer().write_all(SGR_RESET)?;
-        self.reanchor_inline_cursor()?;
-        let bottom = self.term_height - 1;
-        if height > 0 {
-            if let Some(col) = resume {
-                // Continue the open line directly above the UI.
-                self.move_to_row(bottom - height, col)?;
-            } else {
-                if start >= self.term_height {
-                    // The newest line sits on the bottom row (a UI-less
-                    // stream came first): open a fresh row below it.
-                    self.move_to_row(bottom, 0)?;
-                    self.writer().write_all(b"\r\n")?;
-                    start = bottom;
-                }
-                self.move_to_row(start, 0)?;
-            }
-            self.writer().write_all(b"\x1b[J")?;
-            for line in &lines[..open_from] {
-                self.write_log_payload(&line.text, line.mode)?;
-                self.writer().write_all(b"\r\n")?;
-            }
-            if open_from < lines.len() {
-                let resumed = if open_from == 0 { resume } else { None };
-                self.write_open_log_line(&lines[open_from..], resumed, height)?;
-            } else {
-                // `start >= term_height - height`, so these always scroll
-                // the screen far enough that the last line ends just above
-                // the UI.
-                for _ in 0..height - 1 {
-                    self.writer().write_all(b"\r\n")?;
-                }
-            }
-        } else {
-            if erase_full_displayed_ui {
-                self.move_to_row(start, 0)?;
-                self.writer().write_all(b"\x1b[J")?;
-            }
-            // No UI rows: the newest line lives on the bottom row, so each
-            // line starts with the scroll instead of ending with it, and an
-            // open line is continued in place.
-            self.move_to_row(bottom, resume.unwrap_or(0))?;
-            let mut open = resume.is_some();
-            for line in &lines {
-                if !open {
-                    self.writer().write_all(b"\r\n")?;
-                }
-                self.write_log_payload(&line.text, line.mode)?;
-                open = !line.terminated;
-            }
-            if open {
-                let start_col = if open_from == 0 {
-                    resume.unwrap_or(0)
+        let stream_result: io::Result<()> = (|| {
+            self.set_cursor_visibility(false)?;
+            // Leftover presenter style must not colour the logs or the rows the
+            // scroll brings in.
+            self.writer().write_all(SGR_RESET)?;
+            self.reanchor_inline_cursor()?;
+            let bottom = self.term_height - 1;
+            if height > 0 {
+                if let Some(col) = resume {
+                    // Continue the open line directly above the UI.
+                    self.move_to_row(bottom - height, col)?;
                 } else {
-                    0
-                };
-                let (_, end_col) = open_line_extent(
-                    start_col,
-                    lines[open_from..].iter().map(|line| line.text.as_str()),
-                    self.term_width,
-                );
-                self.record_open_log_line(end_col, 0);
-            }
-        }
-        // The last line now ends just above the bottom `height` rows (or on
-        // the bottom row when there is no UI), and the cursor is on the last
-        // of those rows.
-        self.log_floor = Some(self.term_height - height);
-        self.decstbm_row_occupied = true;
-        self.decstbm_col = 0;
-        self.cursor_ui_row = height.checked_sub(1).map(|last| (last, height));
-
-        if repaint {
-            if displayed.is_some() && height > 0 {
-                self.repaint_prev_frame(start, height)?;
-                if let Some((x, y)) = self.last_ui_cursor {
-                    self.move_to_row(y, x)?;
-                    self.set_cursor_visibility(true)?;
-                    self.cursor_ui_row =
-                        Some((y.saturating_sub(self.term_height - height), height));
-                } else if self.bottom_addressed() {
-                    self.move_to_row(self.term_height - 1, 0)?;
-                    self.cursor_ui_row = Some((height - 1, height));
+                    if start >= self.term_height {
+                        // The newest line sits on the bottom row (a UI-less
+                        // stream came first): open a fresh row below it.
+                        self.move_to_row(bottom, 0)?;
+                        self.writer().write_all(b"\r\n")?;
+                        start = bottom;
+                    }
+                    self.move_to_row(start, 0)?;
                 }
-            } else if was_visible {
-                self.set_cursor_visibility(true)?;
+                self.writer().write_all(b"\x1b[J")?;
+                for line in &lines[..open_from] {
+                    self.write_log_payload(&line.text, line.mode)?;
+                    self.writer().write_all(b"\r\n")?;
+                }
+                if open_from < lines.len() {
+                    let resumed = if open_from == 0 { resume } else { None };
+                    self.write_open_log_line(&lines[open_from..], resumed, height)?;
+                } else {
+                    // `start >= term_height - height`, so these always scroll
+                    // the screen far enough that the last line ends just above
+                    // the UI.
+                    for _ in 0..height - 1 {
+                        self.writer().write_all(b"\r\n")?;
+                    }
+                }
+            } else {
+                if erase_full_displayed_ui {
+                    self.move_to_row(start, 0)?;
+                    self.writer().write_all(b"\x1b[J")?;
+                }
+                // No UI rows: the newest line lives on the bottom row, so each
+                // line starts with the scroll instead of ending with it, and an
+                // open line is continued in place.
+                self.move_to_row(bottom, resume.unwrap_or(0))?;
+                let mut open = resume.is_some();
+                for line in &lines {
+                    if !open {
+                        self.writer().write_all(b"\r\n")?;
+                    }
+                    self.write_log_payload(&line.text, line.mode)?;
+                    open = !line.terminated;
+                }
+                if open {
+                    let start_col = if open_from == 0 {
+                        resume.unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let (_, end_col) = open_line_extent(
+                        start_col,
+                        lines[open_from..].iter().map(|line| line.text.as_str()),
+                        self.term_width,
+                    );
+                    self.record_open_log_line(end_col, 0);
+                }
             }
-            if open_sync {
-                self.writer().write_all(SYNC_END)?;
+            // The last line now ends just above the bottom `height` rows (or on
+            // the bottom row when there is no UI), and the cursor is on the last
+            // of those rows.
+            self.log_floor = Some(self.term_height - height);
+            self.decstbm_row_occupied = true;
+            self.decstbm_col = 0;
+            self.cursor_ui_row = height.checked_sub(1).map(|last| (last, height));
+
+            if repaint {
+                if displayed.is_some() && height > 0 {
+                    self.repaint_prev_frame(start, height)?;
+                    if let Some((x, y)) = self.last_ui_cursor {
+                        self.move_to_row(y, x)?;
+                        self.set_cursor_visibility(true)?;
+                        self.cursor_ui_row =
+                            Some((y.saturating_sub(self.term_height - height), height));
+                    } else if self.bottom_addressed() {
+                        self.move_to_row(self.term_height - 1, 0)?;
+                        self.cursor_ui_row = Some((height - 1, height));
+                    }
+                } else if was_visible {
+                    self.set_cursor_visibility(true)?;
+                }
+                if open_sync {
+                    self.writer().write_all(SYNC_END)?;
+                    self.in_sync_block = false;
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = stream_result {
+            // Best-effort recovery: the UI rows may already have been erased or
+            // scrolled, so invalidate cached diff/overlay state, close any open
+            // sync block, and restore cursor visibility.
+            if let Some(ref mut presenter) = self.presenter {
+                presenter.finish_frame_best_effort();
+            }
+            self.prev_buffer = None;
+            self.stale_frame = None;
+            self.last_inline_region = None;
+            self.cursor_ui_row = None;
+            self.overlay_open = None;
+            if open_sync && self.in_sync_block {
+                let _ = self.writer().write_all(SYNC_END);
                 self.in_sync_block = false;
             }
+            if was_visible && !self.cursor_visible {
+                let _ = self.set_cursor_visibility(true);
+            }
+            let _ = self.writer().flush();
+            return Err(err);
         }
         Ok(true)
     }
@@ -3886,11 +3926,15 @@ impl<W: Write> TerminalWriter<W> {
             self.in_sync_block = false;
         }
 
-        let _ = writer.write_all(CURSOR_RESTORE);
-        self.cursor_saved = false;
-
+        // Reset DECSTBM BEFORE restoring cursor: on VT100/xterm/VTE/tmux,
+        // `\x1b[r` homes the cursor to (1, 1), which would clobber `\x1b8`.
         let _ = writer.write_all(b"\x1b[r");
         self.scroll_region_active = false;
+
+        if self.cursor_saved {
+            let _ = writer.write_all(CURSOR_RESTORE);
+            self.cursor_saved = false;
+        }
 
         let _ = writer.write_all(b"\x1b[?25h");
         self.cursor_visible = true;
@@ -3911,9 +3955,17 @@ impl<W: Write> TerminalWriter<W> {
     /// baseline and inline-region cache: the screen is not ours after a stop.
     pub(crate) fn release_for_suspend(&mut self) {
         self.release_terminal_state();
-        // The shell owns the screen until resume; make room again before
-        // the next inline frame.
+        // The shell owns the screen until resume; clear all cached inline
+        // geometry/cursor/overlay state so resume makes room cleanly without
+        // reanchoring or continuing pre-suspend open lines over shell output.
         self.inline_rows_reserved = false;
+        self.cursor_ui_row = None;
+        self.overlay_open = None;
+        self.last_inline_region = None;
+        self.last_ui_cursor = None;
+        self.log_floor = None;
+        self.decstbm_row_occupied = false;
+        self.decstbm_col = 0;
     }
 
     /// Close an open sync block, reset the scroll region, restore the saved
@@ -10469,5 +10521,180 @@ mod tests {
             output.contains("brief") && output.contains("\x1b[K"),
             "shortened incremental row must emit EL after occupied width: {output:?}"
         );
+    }
+
+    #[test]
+    fn stream_pending_logs_write_fault_closes_sync_block_and_invalidates_diff_state() {
+        let mut caps = basic_caps();
+        caps.sync_output = true;
+
+        // First build a valid previous frame buffer on a clean writer.
+        let mut writer = TerminalWriter::new(
+            Vec::new(),
+            ScreenMode::Inline { ui_height: 2 },
+            UiAnchor::Bottom,
+            caps,
+        );
+        writer.set_size(40, 10);
+        let mut frame = Buffer::new(40, 2);
+        frame.set(0, 0, ftui_render::cell::Cell::from_char('A'));
+        writer.present_ui_owned(frame, None, false).unwrap();
+        assert!(writer.prev_buffer.is_some());
+
+        // Arm a fresh fault writer that lets the first chunk (including SYNC_BEGIN)
+        // hit the wire and faults on the 2nd underlying write() call mid-stream.
+        let state = Rc::new(RefCell::new(FaultState::default()));
+        let mut fault_writer = TerminalWriter::new(
+            SingleWriteFaultWriter::new(Rc::clone(&state), 2, 1024),
+            ScreenMode::Inline { ui_height: 2 },
+            UiAnchor::Bottom,
+            caps,
+        );
+        fault_writer.set_size(40, 10);
+        fault_writer.prev_buffer = writer.prev_buffer.take();
+        fault_writer.last_inline_region = Some(InlineRegion {
+            start: 8,
+            height: 2,
+        });
+        fault_writer.cursor_visible = true;
+        // Write >64KiB so BufWriter flushes mid-stream inside stream_pending_logs
+        // (triggered either automatically by write_log's batch threshold or by
+        // the explicit stream_pending_logs call).
+        let line = format!("{}\n", "x".repeat(512));
+        let err = (0..160)
+            .try_for_each(|_| fault_writer.write_log(&line))
+            .and_then(|()| fault_writer.stream_pending_logs(true, false).map(|_| ()))
+            .expect_err("mid-stream write fault must propagate");
+        assert!(err.to_string().contains("injected partial-write fault"));
+        assert!(
+            !fault_writer.in_sync_block,
+            "sync block flag must be cleared on stream error"
+        );
+        assert!(
+            fault_writer.prev_buffer.is_none(),
+            "prev_buffer must be invalidated so next frame does a full repaint"
+        );
+        assert!(fault_writer.last_inline_region.is_none());
+        assert!(fault_writer.cursor_ui_row.is_none());
+        assert!(fault_writer.overlay_open.is_none());
+        assert!(
+            fault_writer.cursor_visible,
+            "cursor visibility must be restored on stream error"
+        );
+
+        let bytes = &state.borrow().bytes;
+        let sync_begins = bytes
+            .windows(SYNC_BEGIN.len())
+            .filter(|w| *w == SYNC_BEGIN)
+            .count();
+        let sync_ends = bytes
+            .windows(SYNC_END.len())
+            .filter(|w| *w == SYNC_END)
+            .count();
+        assert_eq!(
+            sync_begins, 1,
+            "expected SYNC_BEGIN on the wire before fault"
+        );
+        assert_eq!(
+            sync_begins, sync_ends,
+            "every SYNC_BEGIN must be closed by SYNC_END even after a write fault"
+        );
+    }
+
+    #[test]
+    fn best_effort_inline_cleanup_resets_scroll_region_before_cursor_restore_and_skips_unsaved() {
+        // Case 1: cursor_saved == true -> `\x1b[r` MUST precede `\x1b8`.
+        let mut saved_writer = TerminalWriter::new(
+            Vec::new(),
+            ScreenMode::Inline { ui_height: 3 },
+            UiAnchor::Bottom,
+            basic_caps(),
+        );
+        saved_writer.cursor_saved = true;
+        saved_writer.scroll_region_active = true;
+        saved_writer.best_effort_inline_cleanup();
+        let saved_bytes = saved_writer.into_inner().unwrap();
+        let decstbm_pos = saved_bytes
+            .windows(3)
+            .position(|w| w == b"\x1b[r")
+            .expect("DECSTBM reset must be emitted");
+        let restore_pos = saved_bytes
+            .windows(CURSOR_RESTORE.len())
+            .position(|w| w == CURSOR_RESTORE)
+            .expect("CURSOR_RESTORE must be emitted when cursor_saved is true");
+        assert!(
+            decstbm_pos < restore_pos,
+            "DECSTBM reset ({decstbm_pos}) must precede CURSOR_RESTORE ({restore_pos})"
+        );
+
+        // Case 2: cursor_saved == false -> CURSOR_RESTORE must be omitted.
+        let mut unsaved_writer = TerminalWriter::new(
+            Vec::new(),
+            ScreenMode::Inline { ui_height: 3 },
+            UiAnchor::Bottom,
+            basic_caps(),
+        );
+        unsaved_writer.cursor_saved = false;
+        unsaved_writer.best_effort_inline_cleanup();
+        let unsaved_bytes = unsaved_writer.into_inner().unwrap();
+        assert!(
+            unsaved_bytes.windows(3).any(|w| w == b"\x1b[r"),
+            "DECSTBM reset should still be emitted"
+        );
+        assert!(
+            !unsaved_bytes
+                .windows(CURSOR_RESTORE.len())
+                .any(|w| w == CURSOR_RESTORE),
+            "CURSOR_RESTORE must not be emitted when cursor was never saved"
+        );
+    }
+
+    #[test]
+    fn release_for_suspend_and_set_screen_mode_clear_cached_inline_state() {
+        let mut writer = TerminalWriter::new(
+            Vec::new(),
+            ScreenMode::Inline { ui_height: 3 },
+            UiAnchor::Bottom,
+            basic_caps(),
+        );
+        writer.set_size(40, 10);
+        writer.inline_rows_reserved = true;
+        writer.cursor_ui_row = Some((2, 3));
+        writer.overlay_open = Some(OverlayOpenLine {
+            col: 5,
+            term: (40, 10),
+            ui_height: 3,
+        });
+        writer.last_inline_region = Some(InlineRegion {
+            start: 7,
+            height: 3,
+        });
+        writer.last_ui_cursor = Some((4, 8));
+        writer.log_floor = Some(7);
+        writer.decstbm_row_occupied = true;
+        writer.decstbm_col = 12;
+
+        writer.release_for_suspend();
+        assert!(!writer.inline_rows_reserved);
+        assert!(writer.cursor_ui_row.is_none());
+        assert!(writer.overlay_open.is_none());
+        assert!(writer.last_inline_region.is_none());
+        assert!(writer.last_ui_cursor.is_none());
+        assert!(writer.log_floor.is_none());
+        assert!(!writer.decstbm_row_occupied);
+        assert_eq!(writer.decstbm_col, 0);
+
+        // Switching Inline -> AltScreen must also reset inline reservation & cursor caches.
+        writer.inline_rows_reserved = true;
+        writer.cursor_ui_row = Some((1, 3));
+        writer.last_ui_cursor = Some((2, 9));
+        writer.decstbm_row_occupied = true;
+        writer.decstbm_col = 7;
+        writer.set_screen_mode(ScreenMode::AltScreen);
+        assert!(!writer.inline_rows_reserved);
+        assert!(writer.cursor_ui_row.is_none());
+        assert!(writer.last_ui_cursor.is_none());
+        assert!(!writer.decstbm_row_occupied);
+        assert_eq!(writer.decstbm_col, 0);
     }
 }

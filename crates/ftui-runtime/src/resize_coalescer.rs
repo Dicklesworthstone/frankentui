@@ -1194,14 +1194,19 @@ impl ResizeCoalescer {
             let rate = self.calculate_event_rate(now);
             if rate >= self.config.burst_exit_rate {
                 self.cooldown_remaining = self.config.cooldown_frames.max(1);
-            } else if self.cooldown_remaining > 0 {
-                self.cooldown_remaining -= 1;
+            } else {
+                self.cooldown_remaining = self.cooldown_remaining.saturating_sub(1);
                 if self.cooldown_remaining == 0 {
+                    let confidence = if self.config.burst_exit_rate > 0.0 {
+                        (1.0 - (rate / self.config.burst_exit_rate)).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
                     self.record_regime_transition(
                         now,
                         Regime::Steady,
                         TransitionReasonCode::HeuristicExitBurstCooldown,
-                        (1.0 - (rate / self.config.burst_exit_rate)).clamp(0.0, 1.0),
+                        confidence,
                         rate,
                         None,
                     );
@@ -1266,10 +1271,13 @@ impl ResizeCoalescer {
         let hard_deadline = Duration::from_millis(self.config.hard_deadline_ms);
         let hard_deadline_remaining = hard_deadline.saturating_sub(time_since_render);
 
-        // 2. Check delay since last event
+        // 2. Check delay since last event (using the exact same delay calculation as `tick_at`
+        //    so `time_until_apply(now) == Some(ZERO)` never disagrees with `tick_at(now)`).
         let delay_remaining = if let Some(last_event) = self.last_event {
             let since_last_event = duration_since_or_zero(now, last_event);
-            let delay = Duration::from_millis(self.current_delay_ms());
+            let idle_ms = since_last_event.as_secs_f64() * 1000.0;
+            let delay =
+                Duration::from_millis(self.current_delay_for_tick_ms(idle_ms, time_since_render));
             delay.saturating_sub(since_last_event)
         } else {
             Duration::ZERO
@@ -1654,8 +1662,7 @@ impl ResizeCoalescer {
     #[inline]
     fn current_delay_for_tick_ms(&self, idle_ms: f64, time_since_render: Duration) -> u64 {
         if let Some(ref bocpd) = self.bocpd
-            && (self.last_detector == RegimeDetector::Bocpd
-                || idle_ms > self.config.steady_delay_ms as f64)
+            && self.last_detector == RegimeDetector::Bocpd
         {
             let sustain_ms = self.config.burst_delay_ms.saturating_mul(3) / 2;
             if time_since_render >= Duration::from_millis(sustain_ms) {
@@ -1802,7 +1809,11 @@ impl ResizeCoalescer {
                     Regime::Steady => {
                         if rate >= self.config.burst_enter_rate {
                             self.cooldown_remaining = self.config.cooldown_frames.max(1);
-                            let confidence = (rate / self.config.burst_enter_rate).clamp(0.0, 1.0);
+                            let confidence = if self.config.burst_enter_rate > 0.0 {
+                                (rate / self.config.burst_enter_rate).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
                             self.record_regime_transition(
                                 now,
                                 Regime::Burst,
@@ -5714,5 +5725,90 @@ mod tests {
             Regime::Burst,
             "simultaneous dt=0 batch event must not drop out of Burst"
         );
+    }
+
+    #[test]
+    fn bocpd_fallback_to_heuristic_exits_burst_on_quiet_ticks() {
+        let mut config = CoalescerConfig::default().with_bocpd();
+        config.heuristic_fallback = true;
+        let mut c = ResizeCoalescer::new(config, (80, 24));
+        let base = Instant::now();
+
+        // Simulate a BOCPD->Heuristic fallback while in Regime::Burst where
+        // cooldown_remaining was never initialized by heuristic entry (still 0).
+        c.regime = Regime::Burst;
+        c.last_detector = RegimeDetector::Heuristic;
+        c.cooldown_remaining = 0;
+
+        let _ = c.tick_at(base + Duration::from_secs(1));
+        assert_eq!(
+            c.regime(),
+            Regime::Steady,
+            "quiet heuristic tick must exit Burst even when cooldown_remaining started at 0"
+        );
+    }
+
+    #[test]
+    fn time_until_apply_agrees_with_tick_at_when_heuristic_fallback_active() {
+        let mut config = CoalescerConfig::default().with_bocpd();
+        config.heuristic_fallback = true;
+        config.steady_delay_ms = 16;
+        config.burst_delay_ms = 60;
+        config.hard_deadline_ms = 500;
+
+        let mut c = ResizeCoalescer::new(config, (80, 24));
+        let base = Instant::now();
+        // Drive BOCPD into Burst, then put coalescer into Heuristic fallback
+        // with a pending resize whose age exceeds steady_delay_ms but is below burst_delay_ms.
+        for i in 0..8u16 {
+            c.handle_resize_at(
+                82 + i,
+                24 + i,
+                base + Duration::from_millis(u64::from(i) * 5),
+            );
+        }
+        c.last_detector = RegimeDetector::Heuristic;
+        c.regime = Regime::Steady;
+        c.pending_size = Some((120, 40));
+        c.last_event = Some(base + Duration::from_millis(40));
+        c.last_render = base + Duration::from_millis(40);
+
+        // At t = base + 60ms (20ms idle > steady_delay_ms=16ms), Heuristic Steady
+        // delay is 16ms so BOTH time_until_apply and tick_at must agree it is due now.
+        let check_at = base + Duration::from_millis(60);
+        assert_eq!(c.time_until_apply(check_at), Some(Duration::ZERO));
+        assert!(
+            matches!(
+                c.tick_at(check_at),
+                CoalesceAction::ApplyResize {
+                    width: 120,
+                    height: 40,
+                    ..
+                }
+            ),
+            "tick_at must apply whenever time_until_apply reports ZERO (prevents busy-spin)"
+        );
+    }
+
+    #[test]
+    fn zero_burst_enter_and_exit_rates_never_emit_nan_confidence() {
+        let config = CoalescerConfig {
+            enable_bocpd: false,
+            burst_enter_rate: 0.0,
+            burst_exit_rate: 0.0,
+            cooldown_frames: 1,
+            ..Default::default()
+        };
+
+        let mut c = ResizeCoalescer::new(config, (80, 24));
+        let base = Instant::now();
+        c.handle_resize_at(90, 30, base);
+        for tr in c.transition_logs() {
+            assert!(
+                tr.confidence.is_finite(),
+                "transition confidence must be finite, got {:?}",
+                tr.confidence
+            );
+        }
     }
 }

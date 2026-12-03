@@ -629,6 +629,9 @@ impl<M: Send + 'static> Every<M> {
         last_tick: &mut Instant,
         sender: &SubscriptionSender<M>,
     ) -> Option<usize> {
+        if self.interval.is_zero() {
+            return Some(0);
+        }
         let now = clock.now();
         let mut emitted = 0;
         while now.saturating_duration_since(*last_tick) >= self.interval {
@@ -2868,5 +2871,19 @@ mod tests {
             "stop signal spread should be < 10ms for parallel signaling, got {spread_us}us \
              (t0={t0}, t1={t1}, t2={t2})"
         );
+    }
+
+    #[test]
+    fn every_poll_virtual_zero_interval_returns_zero_without_looping() {
+        let clock = ftui_core::cx::LabClock::new();
+        let sub = Every::with_clock(1, Duration::ZERO, clock.clone(), || 42u32);
+        let (tx, rx) = mpsc::sync_channel(SUBSCRIPTION_QUEUE_CAPACITY);
+        let (signal, _trigger) = StopSignal::new();
+        let sender = SubscriptionSender::new(tx, signal);
+        let mut last_tick = clock.now();
+        clock.advance(Duration::from_millis(50));
+
+        assert_eq!(sub.poll_virtual(&clock, &mut last_tick, &sender), Some(0));
+        assert!(rx.try_recv().is_err());
     }
 }

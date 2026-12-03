@@ -5363,13 +5363,17 @@ impl<M: Model> Program<M, HeadlessEventSource, TerminalPresenter<Vec<u8>>> {
             TerminalCapabilities::basic(),
             config.diff_config.clone(),
         );
-        Self::with_event_source(
+        let mut program = Self::with_event_source(
             model,
             events,
             features,
             TerminalPresenter::new(writer),
             config,
-        )
+        )?;
+        // Headless programs only observe signals explicitly injected via
+        // `inject_termination_signal`, never the process-global OS signal slot.
+        program.global_signal_slot = false;
+        Ok(program)
     }
 }
 
@@ -5422,7 +5426,7 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
 
     /// Drain all in-flight background tasks on the active task executor up to `timeout`.
     pub fn drain_headless_tasks(&mut self, timeout: Duration) -> io::Result<()> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             self.process_task_results()?;
             self.reap_finished_tasks();
@@ -5433,7 +5437,7 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
                     break;
                 }
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -6392,6 +6396,14 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         self.write_job_control_evidence("suspend", signal, None);
         let stopped = (self.stop_process)(signal);
 
+        // If a termination signal arrived while suspended (e.g. `kill %1`),
+        // leave the terminal released and let the main loop exit cleanly
+        // instead of re-entering raw mode/alt-screen right before Drop.
+        if self.observed_termination_signal().is_some() {
+            let _ = self.take_suspend_request();
+            return Ok(());
+        }
+
         // Continued, or the stop failed: take the terminal back either way.
         self.events.resume()?;
         let _ = self.take_suspend_request();
@@ -6539,7 +6551,8 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         }
 
         // Optional deterministic exit hook (FTUI_EXIT_AFTER_MS).
-        let exit_deadline = exit_after_env("FTUI_EXIT_AFTER_MS").map(|d| Instant::now() + d);
+        let exit_deadline =
+            exit_after_env("FTUI_EXIT_AFTER_MS").and_then(|d| Instant::now().checked_add(d));
 
         // Main loop
         let mut loop_count: u64 = 0;
@@ -6577,7 +6590,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 break;
             }
             if poll_result {
-                self.drain_ready_events()?;
+                self.drain_ready_events(exit_deadline)?;
             }
             if !self.running {
                 break;
@@ -6605,7 +6618,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 break;
             }
 
-            self.process_resize_coalescer()?;
+            let resize_yielded_to_input = self.process_resize_coalescer()?;
             if !self.running {
                 break;
             }
@@ -6753,8 +6766,10 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 break;
             }
 
-            // Render if dirty and no resize is waiting in the coalescer
-            if self.dirty && !self.resize_coalescer.has_pending() {
+            // Render if dirty and either no resize is waiting in the coalescer
+            // or the fairness guard deliberately deferred the resize so queued
+            // input can present its visual feedback first.
+            if self.dirty && (!self.resize_coalescer.has_pending() || resize_yielded_to_input) {
                 self.render_frame()?;
             }
 
@@ -6938,7 +6953,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
     /// The runtime preserves low-latency draining by polling with
     /// `Duration::ZERO`, but switches to a bounded backoff path when a burst
     /// exceeds configured immediate-drain budgets.
-    fn drain_ready_events(&mut self) -> io::Result<()> {
+    fn drain_ready_events(&mut self, exit_deadline: Option<Instant>) -> io::Result<()> {
         self.immediate_drain_stats.bursts = self.immediate_drain_stats.bursts.saturating_add(1);
 
         let zero_poll_limit = self
@@ -6948,7 +6963,8 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         let max_burst_duration = self.immediate_drain_config.max_burst_duration;
         let backoff_timeout = self.immediate_drain_config.backoff_timeout;
 
-        let mut burst_start = Instant::now();
+        let drain_start = Instant::now();
+        let mut burst_start = drain_start;
         let mut zero_polls_in_burst_window: u64 = 0;
         let mut capped_this_burst = false;
 
@@ -6964,7 +6980,14 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             // outer loop parks in its normal timed poll — no busy-spin.
             if let Some(event) = self.events.read_event()? {
                 self.handle_event(event)?;
-                if !self.running {
+                if !self.running
+                    || self.observed_termination_signal().is_some()
+                    || self
+                        .pending_suspend
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != 0
+                    || exit_deadline.is_some_and(|d| Instant::now() >= d)
+                {
                     break;
                 }
             }
@@ -6984,7 +7007,16 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                     .max_zero_timeout_polls_in_burst
                     .max(zero_polls_in_burst_window);
 
-                if self.subscriptions.may_have_pending_messages() {
+                if self.subscriptions.may_have_pending_messages()
+                    || self.tick_is_due()
+                    || self.observed_termination_signal().is_some()
+                    || self
+                        .pending_suspend
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != 0
+                    || exit_deadline.is_some_and(|d| Instant::now() >= d)
+                    || drain_start.elapsed() >= max_burst_duration
+                {
                     break;
                 }
 
@@ -8709,6 +8741,12 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         }
     }
 
+    /// Pure check whether a tick is due without advancing `last_tick`.
+    fn tick_is_due(&self) -> bool {
+        self.tick_rate
+            .is_some_and(|tick_rate| self.last_tick.elapsed() >= tick_rate)
+    }
+
     /// Check if we should send a tick.
     fn should_tick(&mut self) -> bool {
         if let Some(tick_rate) = self.tick_rate
@@ -8720,10 +8758,10 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         false
     }
 
-    fn process_resize_coalescer(&mut self) -> io::Result<()> {
+    fn process_resize_coalescer(&mut self) -> io::Result<bool> {
         if !self.resize_behavior.uses_coalescer() {
             self.complete_pending_fairness_input(Instant::now());
-            return Ok(());
+            return Ok(false);
         }
 
         // Check fairness: if input is starving, skip resize application this cycle.
@@ -8740,8 +8778,8 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 pending_latency_ms = fairness_decision.pending_input_latency.map(|d| d.as_millis() as u64),
                 "Resize yielding to input for fairness"
             );
-            // Skip resize application this cycle to allow input processing.
-            return Ok(());
+            // Skip resize application this cycle so queued input renders first.
+            return Ok(true);
         }
 
         let action = self.resize_coalescer.tick();
@@ -8779,9 +8817,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                     apply_start.elapsed(),
                     Instant::now(),
                 );
-                result
+                result.map(|()| false)
             }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
@@ -22922,5 +22960,152 @@ mod tests {
             out.contains("\x1b[31mz"),
             "Raw mode must emit '\\x1b[31mz' verbatim; out={out:?}"
         );
+    }
+
+    #[test]
+    fn new_headless_disables_global_signal_slot_and_drain_handles_duration_max() {
+        let mut program = Program::new_headless(
+            TestModel { value: 0 },
+            ProgramConfig::default().with_signal_interception(true),
+        )
+        .expect("new_headless");
+        assert!(
+            !program.global_signal_slot,
+            "new_headless must not read process-global OS signal slot"
+        );
+        // Must not panic on Instant::now() + Duration::MAX.
+        program
+            .drain_headless_tasks(Duration::MAX)
+            .expect("drain_headless_tasks(Duration::MAX) succeeds when idle");
+    }
+
+    #[test]
+    fn service_suspend_skips_resume_when_terminated_while_stopped() {
+        thread_local! {
+            static STOP_SIGNAL_TARGET: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicI32>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        fn stop_and_deliver_sigterm(signal: i32) -> io::Result<()> {
+            job_log(format!("stop({signal})"));
+            STOP_SIGNAL_TARGET.with(|slot| {
+                if let Some(target) = slot.borrow().as_ref() {
+                    target.store(15, Ordering::SeqCst);
+                }
+            });
+            Ok(())
+        }
+
+        let mut program = suspendable_program(ProgramConfig::default(), true);
+        program.intercept_signals = true;
+        program.global_signal_slot = false;
+        STOP_SIGNAL_TARGET.with(|slot| {
+            *slot.borrow_mut() = Some(Arc::clone(&program.pending_signal));
+        });
+        program.stop_process = stop_and_deliver_sigterm;
+        program.inject_suspend_signal(20);
+        program.service_suspend().expect("service_suspend");
+        STOP_SIGNAL_TARGET.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+
+        let log = take_job_log();
+        assert_eq!(
+            log,
+            ["presenter.suspend", "events.suspend", "stop(20)"],
+            "must not resume terminal after a termination signal arrived while suspended"
+        );
+        assert_eq!(program.observed_termination_signal(), Some(15));
+    }
+
+    #[test]
+    fn drain_ready_events_yields_on_burst_duration_and_pending_termination() {
+        struct QueueSource {
+            events: std::collections::VecDeque<Event>,
+        }
+
+        impl BackendEventSource for QueueSource {
+            type Error = io::Error;
+
+            fn size(&self) -> io::Result<(u16, u16)> {
+                Ok((80, 24))
+            }
+
+            fn set_features(&mut self, _features: BackendFeatures) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn poll_event(&mut self, _timeout: Duration) -> io::Result<bool> {
+                Ok(!self.events.is_empty())
+            }
+
+            fn read_event(&mut self) -> io::Result<Option<Event>> {
+                Ok(self.events.pop_front())
+            }
+        }
+
+        let config = ProgramConfig::default()
+            .with_forced_size(80, 24)
+            .with_signal_interception(true)
+            .with_immediate_drain(ImmediateDrainConfig {
+                max_zero_timeout_polls_per_burst: 2,
+                max_burst_duration: Duration::ZERO,
+                backoff_timeout: Duration::from_millis(1),
+            });
+        let events = (0..20)
+            .map(|_| Event::Key(KeyEvent::new(KeyCode::Char('a'))))
+            .collect();
+        let mut program = Program::with_event_source(
+            TestModel { value: 0 },
+            QueueSource { events },
+            BackendFeatures::default(),
+            CountingPresenter::new(),
+            config,
+        )
+        .expect("program with queue source");
+        program.global_signal_slot = false;
+
+        program.drain_ready_events(None).expect("drain burst");
+        assert!(
+            program.model().value > 0 && program.model().value < 20,
+            "drain_ready_events must yield once max_burst_duration expires instead of draining unboundedly (processed={})",
+            program.model().value
+        );
+
+        // And a pending termination signal interrupts drain immediately after 1 event.
+        let before = program.model().value;
+        program.inject_termination_signal(15);
+        program.drain_ready_events(None).expect("drain interrupted");
+        assert_eq!(
+            program.model().value,
+            before + 1,
+            "pending termination signal must stop drain_ready_events immediately"
+        );
+    }
+
+    #[test]
+    fn process_resize_coalescer_reports_fairness_yield_to_caller() {
+        let mut config = ProgramConfig::default().with_resize_behavior(ResizeBehavior::Throttled);
+        config.resize_coalescer.steady_delay_ms = 0;
+        config.resize_coalescer.burst_delay_ms = 0;
+        config.resize_coalescer.hard_deadline_ms = 10_000;
+
+        let mut program = headless_program_with_config(TestModel { value: 0 }, config);
+        program.fairness_guard = InputFairnessGuard::with_config(
+            crate::input_fairness::FairnessConfig::default().with_max_latency(Duration::ZERO),
+        );
+        program
+            .fairness_guard
+            .input_arrived(Instant::now() - Duration::from_millis(1));
+        program.resize_coalescer.handle_resize(120, 40);
+
+        let yielded = program
+            .process_resize_coalescer()
+            .expect("process resize coalescer");
+        assert!(
+            yielded,
+            "fairness guard yield must return true so main loop renders queued input feedback"
+        );
+        assert!(program.resize_coalescer.has_pending());
     }
 }

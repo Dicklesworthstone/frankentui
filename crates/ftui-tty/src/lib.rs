@@ -531,16 +531,15 @@ mod unix_impl {
             let thread = std::thread::spawn(move || {
                 let pulse = [1u8; 1];
                 for _ in signals.forever() {
-                    match wake_writer.write(&pulse) {
-                        // The read side coalesces by draining all pending bytes before
-                        // querying winsize, so any successful wake byte is enough.
-                        Ok(_) => {}
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => break,
+                    loop {
+                        match wake_writer.write(&pulse) {
+                            // The read side coalesces by draining all pending bytes before
+                            // querying winsize, so any successful wake byte is enough.
+                            Ok(_) => break,
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => return,
+                        }
                     }
                 }
             });
@@ -1161,8 +1160,19 @@ mod unix_impl {
                     None
                 };
                 // Use i32 for timeout to allow values > 65s (up to ~24 days).
-                // poll(2) takes milliseconds as a signed int.
-                let timeout_ms: i32 = timeout.as_millis().try_into().unwrap_or(i32::MAX);
+                // poll(2) takes milliseconds as a signed int; round non-zero
+                // sub-millisecond durations up to 1 ms so poll_event cannot
+                // tight-spin on poll(..., 0) during the final sub-ms of a wait.
+                let timeout_ms: i32 = if timeout.is_zero() {
+                    0
+                } else {
+                    timeout
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .try_into()
+                        .unwrap_or(i32::MAX)
+                        .max(1)
+                };
                 let _ = match nix::poll::poll(
                     &mut poll_fds,
                     nix::poll::PollTimeout::try_from(timeout_ms)
@@ -1295,6 +1305,10 @@ mod unix_impl {
                     KittyPopLatch::release();
                     KITTY_KEYBOARD_ENABLE
                 } else {
+                    // This pop closes the active push; claim the latch so a
+                    // subsequent panic or signal teardown cannot emit a duplicate
+                    // pop against the enclosing terminal's keyboard stack.
+                    let _ = KittyPopLatch::try_claim();
                     KITTY_KEYBOARD_DISABLE
                 })?;
             }
@@ -1377,16 +1391,33 @@ mod unix_impl {
                 return Ok(!self.event_queue.is_empty());
             }
 
-            let deadline = std::time::Instant::now()
-                .checked_add(timeout)
-                .unwrap_or_else(std::time::Instant::now);
+            // Cap individual poll(2) slices when signal interception is active
+            // so pending termination signals are observed well within
+            // SIGNAL_SHUTDOWN_GRACE (2s) even for large poll_timeout values.
+            const SIGNAL_POLL_SLICE: Duration = Duration::from_millis(250);
+
+            let deadline = std::time::Instant::now().checked_add(timeout);
 
             loop {
                 if !self.event_queue.is_empty() {
                     return Ok(true);
                 }
 
-                if self.tty_reader.is_none() && !self.parser.has_pending_timeout_state() {
+                #[cfg(unix)]
+                if self.live && ftui_core::shutdown_signal::pending_termination_signal().is_some() {
+                    return Ok(false);
+                }
+
+                if self.tty_reader.is_none() {
+                    if self.parser.has_pending_timeout_state() {
+                        // EOF closed tty_reader so no further bytes can arrive;
+                        // flush the pending escape/UTF-8 sequence immediately
+                        // instead of spinning on a no-op poll_tty.
+                        if let Some(event) = self.parser.timeout() {
+                            self.event_queue.push_back(event);
+                            return Ok(true);
+                        }
+                    }
                     return Ok(false);
                 }
 
@@ -1400,14 +1431,22 @@ mod unix_impl {
                     }
                 }
 
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    return Ok(false);
-                }
-
-                let mut poll_for = deadline.saturating_duration_since(now);
+                let mut poll_for = match deadline {
+                    Some(dl) => {
+                        let now = std::time::Instant::now();
+                        if now >= dl {
+                            return Ok(false);
+                        }
+                        dl.saturating_duration_since(now)
+                    }
+                    None => Duration::MAX,
+                };
                 if let Some(parser_wait_budget) = self.parser_timeout_wait_budget() {
                     poll_for = poll_for.min(parser_wait_budget);
+                }
+                #[cfg(unix)]
+                if self.live && LIVE_SIGNAL_INTERCEPT_SESSIONS.load(Ordering::Relaxed) > 0 {
+                    poll_for = poll_for.min(SIGNAL_POLL_SLICE);
                 }
 
                 let _ = self.poll_tty(poll_for)?;
@@ -1583,7 +1622,15 @@ mod unix_impl {
             events.apply_feature_state(effective_features);
 
             #[cfg(unix)]
-            TTY_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+            {
+                if !effective_features.kitty_keyboard {
+                    // No Kitty keyboard push was emitted by this session; keep
+                    // the latch claimed so panic/signal cleanup does not emit
+                    // an unpaired `CSI < u` pop.
+                    let _ = KittyPopLatch::try_claim();
+                }
+                TTY_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+            }
 
             Ok(Self {
                 clock: TtyClock::new(),
@@ -1630,20 +1677,34 @@ mod unix_impl {
                 alt_screen: self.alt_screen_active,
             };
             let _output_guard = terminal_output_lock();
+            // Mark session inactive before emitting teardown & handing the
+            // terminal back to the shell so a termination signal delivered while
+            // suspended does not scribble teardown escapes or restore termios
+            // over the foreground shell.
+            let was_active = TTY_SESSION_ACTIVE.swap(false, Ordering::SeqCst);
             let mut stdout = io::stdout();
             let mouse_disable_seq =
                 mouse_disable_sequence_for_capabilities(self.events.capabilities);
             // Same sequence and order as `drop`, and for the same reasons: no
             // synchronized-output end (the presenter owns that block), cursor
             // shown and alt screen left while the terminal still reads escapes.
-            write_cleanup_sequence_policy_with_mouse(
+            if let Err(err) = write_cleanup_sequence_policy_with_mouse(
                 &session.features,
                 session.alt_screen,
                 false,
                 mouse_disable_seq,
                 &mut stdout,
-            )?;
-            stdout.flush()?;
+            )
+            .and_then(|()| stdout.flush())
+            {
+                if was_active {
+                    TTY_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+                }
+                return Err(err);
+            }
+            if session.features.kitty_keyboard {
+                let _ = KittyPopLatch::try_claim();
+            }
             // Recorded before termios, so a failure below still leaves `resume`
             // (or `drop`) with an accurate picture of what is switched off.
             self.suspended = Some(session);
@@ -1658,29 +1719,43 @@ mod unix_impl {
         /// the reverse of the teardown order.
         #[cfg(unix)]
         fn resume_session(&mut self) -> io::Result<()> {
-            let Some(session) = self.suspended.take() else {
+            let Some(session) = self.suspended else {
                 return Ok(());
             };
             let Some(raw_mode) = self.raw_mode.as_ref() else {
                 return Ok(());
             };
             raw_mode.reenter_raw()?;
+            self.suspended = None;
             let _output_guard = terminal_output_lock();
-            let mut stdout = io::stdout();
-            if session.alt_screen {
-                stdout.write_all(ALT_SCREEN_ENTER)?;
-                stdout.write_all(CLEAR_SCREEN)?;
-                stdout.write_all(CURSOR_HOME)?;
-                self.alt_screen_active = true;
+            if !session.features.kitty_keyboard {
+                let _ = KittyPopLatch::try_claim();
             }
-            TtyEventSource::write_feature_delta_for_options(
-                &BackendFeatures::default(),
-                &session.features,
-                self.events.capabilities,
-                self.events.pixel_mouse,
-                &mut stdout,
-            )?;
-            stdout.flush()?;
+            TTY_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+            let mut stdout = io::stdout();
+            let restore: io::Result<()> = (|| {
+                if session.alt_screen {
+                    stdout.write_all(ALT_SCREEN_ENTER)?;
+                    stdout.write_all(CLEAR_SCREEN)?;
+                    stdout.write_all(CURSOR_HOME)?;
+                    self.alt_screen_active = true;
+                }
+                TtyEventSource::write_feature_delta_for_options(
+                    &BackendFeatures::default(),
+                    &session.features,
+                    self.events.capabilities,
+                    self.events.pixel_mouse,
+                    &mut stdout,
+                )?;
+                stdout.flush()
+            })();
+            if let Err(err) = restore {
+                self.events.apply_feature_state(conservative_feature_union(
+                    self.events.features(),
+                    session.features,
+                ));
+                return Err(err);
+            }
             self.events.apply_feature_state(session.features);
             Ok(())
         }
@@ -1733,13 +1808,17 @@ mod unix_impl {
                 // and elsewhere it broke the begin/end pairing that
                 // editor_clipboard_payload_cap asserts. The pre-refactor Drop
                 // emitted no sync end at all.
+                let active_features = self.events.features();
                 let _ = write_cleanup_sequence_policy_with_mouse(
-                    &self.events.features(),
+                    &active_features,
                     self.alt_screen_active,
                     false,
                     mouse_disable_seq,
                     &mut stdout,
                 );
+                if active_features.kitty_keyboard {
+                    let _ = KittyPopLatch::try_claim();
+                }
                 self.alt_screen_active = false;
                 self.events.apply_feature_state(BackendFeatures::default());
 
@@ -2867,6 +2946,7 @@ mod unix_impl {
 
         #[test]
         fn feature_delta_writes_enable_sequences() {
+            let _latch_guard = kitty_latch_test_lock();
             let current = BackendFeatures::default();
             let new = BackendFeatures {
                 mouse_capture: true,
@@ -3073,6 +3153,7 @@ mod unix_impl {
 
         #[test]
         fn feature_delta_writes_disable_sequences() {
+            let _latch_guard = kitty_latch_test_lock();
             let current = BackendFeatures {
                 mouse_capture: true,
                 bracketed_paste: true,
@@ -3831,6 +3912,7 @@ mod unix_impl {
 
         #[test]
         fn disable_all_resets_feature_state() {
+            let _latch_guard = kitty_latch_test_lock();
             let mut src = TtyEventSource::new(80, 24);
             src.features = BackendFeatures {
                 mouse_capture: true,
@@ -3932,6 +4014,7 @@ mod unix_impl {
 
             #[test]
             fn backend_drop_writes_cleanup_sequences() {
+                let _latch_guard = super::kitty_latch_test_lock();
                 let (mut master, slave) = pty_pair();
                 let slave_dup = slave.try_clone().unwrap();
 
@@ -4206,6 +4289,117 @@ mod unix_impl {
                     );
                 }
             }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn poll_event_duration_max_waits_for_input_instead_of_returning_immediately() {
+            use ftui_core::event::{KeyCode, KeyEvent};
+            let (reader, mut writer) = pipe_pair();
+            let mut src = TtyEventSource::from_reader(80, 24, reader);
+            let sender = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                writer.write_all(b"x").unwrap();
+            });
+            assert!(
+                src.poll_event(Duration::MAX).unwrap(),
+                "Duration::MAX must wait instead of saturating deadline to Instant::now()"
+            );
+            let ev = src.read_event().unwrap().expect("expected key event");
+            assert_eq!(ev, Event::Key(KeyEvent::new(KeyCode::Char('x'))));
+            sender.join().unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn poll_event_live_wakes_immediately_on_pending_termination_signal() {
+            struct ClearSignalGuard;
+            impl Drop for ClearSignalGuard {
+                fn drop(&mut self) {
+                    ftui_core::shutdown_signal::clear_pending_termination_signal();
+                }
+            }
+
+            let _serial = signal_counter_lock();
+            let _guard = ClearSignalGuard;
+            let (reader, _writer) = pipe_pair();
+            let mut src = TtyEventSource::from_reader(80, 24, reader);
+            src.live = true;
+            ftui_core::shutdown_signal::record_pending_termination_signal(SIGTERM);
+
+            let start = Instant::now();
+            let ready = src.poll_event(Duration::from_secs(5)).unwrap();
+            assert!(!ready);
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "live poll_event must return promptly when termination signal is pending"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn poll_event_flushes_pending_escape_immediately_on_eof() {
+            use ftui_core::event::{KeyCode, KeyEvent};
+            let (reader, mut writer) = pipe_pair();
+            let mut src = TtyEventSource::from_reader(80, 24, reader);
+            writer.write_all(&[0x1b]).unwrap();
+            drop(writer);
+
+            // First poll reads ESC + EOF (closing tty_reader) and immediately
+            // flushes the pending Escape key without waiting out PARSER_TIMEOUT_GRACE
+            // or spinning on a closed reader.
+            let start = Instant::now();
+            assert!(
+                src.poll_event(Duration::from_millis(500)).unwrap(),
+                "pending escape must flush immediately once reader hits EOF"
+            );
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "EOF escape flush must not block for full timeout"
+            );
+            let ev = src.read_event().unwrap().expect("expected Escape key");
+            assert_eq!(ev, Event::Key(KeyEvent::new(KeyCode::Escape)));
+            assert!(!src.poll_event(Duration::from_millis(50)).unwrap());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn disabling_kitty_keyboard_claims_pop_latch() {
+            let _serial = kitty_latch_test_lock();
+            KittyPopLatch::release();
+
+            let on = BackendFeatures {
+                kitty_keyboard: true,
+                ..BackendFeatures::default()
+            };
+            let off = BackendFeatures::default();
+            let mut buf = Vec::new();
+            TtyEventSource::write_feature_delta(
+                &on,
+                &off,
+                TerminalCapabilities::modern(),
+                &mut buf,
+            )
+            .unwrap();
+            assert!(
+                buf.windows(KITTY_KEYBOARD_DISABLE.len())
+                    .any(|w| w == KITTY_KEYBOARD_DISABLE),
+                "feature delta must emit KITTY_KEYBOARD_DISABLE"
+            );
+            assert!(
+                KittyPopLatch::is_claimed(),
+                "explicitly disabling kitty keyboard must claim the pop latch so teardown cannot double-pop"
+            );
+
+            let mut teardown = Vec::new();
+            termination_cleanup_to(&mut teardown, &TerminalCapabilities::modern());
+            assert!(
+                !teardown
+                    .windows(KITTY_KEYBOARD_DISABLE.len())
+                    .any(|w| w == KITTY_KEYBOARD_DISABLE),
+                "best-effort teardown must not emit a duplicate kitty pop after explicit disable"
+            );
+            KittyPopLatch::release();
         }
     }
 }
