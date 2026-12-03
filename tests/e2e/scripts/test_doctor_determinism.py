@@ -101,6 +101,28 @@ def fixture(root: Path, mutation: str) -> Path:
             plain_stdout.write_text(f"manifest={run}/suite_manifest.json\n", encoding="utf-8")
             empty_stderr = run / "empty.stderr.log"
             empty_stderr.write_text("", encoding="utf-8")
+            build_stderr = run / "build_doctor.stderr.log"
+            build_profile = (
+                "`release` profile [optimized]"
+                if altered and mutation == "build_profile"
+                else "`dev` profile [unoptimized + debuginfo]"
+            )
+            build_warning = "warning: unused variable: `x`\n" if altered and mutation == "build_warning" else ""
+            build_compiling = (
+                "\x1b[1m\x1b[92m   Compiling\x1b[0m doctor_frankentui v0.2.0 (/data/projects/frankentui/crates/doctor_frankentui)\n"
+                if iteration == 1
+                else ""
+            )
+            build_stderr.write_text(
+                f"\n  \x1b[2m{started}\x1b[0m \x1b[32m INFO\x1b[0m \x1b[1;32mrch::hook\x1b[0m\x1b[32m: Selected worker: worker-{iteration}\x1b[0m\n"
+                f"    \x1b[2;3mat\x1b[0m rch/src/hook.rs:5690 \x1b[2;3mon\x1b[0m ThreadId(1)\n\n"
+                f"{build_compiling}"
+                f"{build_warning}"
+                f"\x1b[1m\x1b[92m    Finished\x1b[0m {build_profile} target(s) in {iteration}.25s\n"
+                f"\n  \x1b[2m{finished}\x1b[0m \x1b[32m INFO\x1b[0m \x1b[1;32mrch::transfer\x1b[0m\x1b[32m: Artifacts retrieved in {iteration}00ms\x1b[0m\n"
+                f"    \x1b[2;3mat\x1b[0m rch/src/transfer.rs:8978 \x1b[2;3mon\x1b[0m ThreadId(1)\n",
+                encoding="utf-8",
+            )
             subprocess_stderr = run / "capture.stderr.log"
             pid = 1000 + iteration
             observed_pid = pid + 1 if altered and mutation == "process_identity" else pid
@@ -141,7 +163,7 @@ def fixture(root: Path, mutation: str) -> Path:
             if altered and mutation == "empty_snapshot":
                 snapshot.write_bytes(b"")
             artifacts = [ledger, manifest_path, stdout, stderr, command, plain_stdout, snapshot,
-                         empty_stderr, port_path, seed_stdout, seed_log, doctor_stdout]
+                         empty_stderr, build_stderr, port_path, seed_stdout, seed_log, doctor_stdout]
             events = []
             run_id = f"run-{workflow}-{iteration}"
 
@@ -234,7 +256,7 @@ def main() -> None:
         "missing_iteration", "missing_workflow", "duplicate_run", "unexpected_workflow",
         "malformed_index", "skipped_workflow",
         "invalid_port", "endpoint", "seed_reason", "seed_attempt", "seed_timing",
-        "process_identity", "stream_diagnostic", "stream_hash", "all_skipped",
+        "process_identity", "stream_diagnostic", "stream_hash", "build_warning", "build_profile", "all_skipped",
     ]
     results = []
     for case in cases:

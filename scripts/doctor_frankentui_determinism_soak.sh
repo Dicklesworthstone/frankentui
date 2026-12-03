@@ -158,6 +158,40 @@ VOLATILE_ARTIFACT_SUFFIX_ALLOWLIST = [
 ]
 
 CORRELATION_SUFFIX_RE = re.compile(r"^(?P<prefix>.+)-corr-(?P<seq>\d+)$")
+ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+RCH_LOG_RE = re.compile(
+    r"^\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+rch(?:::\S+)?\s*:"
+)
+RCH_LOC_RE = re.compile(r"^\s+at rch/src/\S+:\d+(?:\s+on\s+ThreadId\(\d+\))?$")
+RCH_PREFIX_RE = re.compile(r"^(?:\[RCH\] |RCH_EXTERNAL_DEADLINE:)")
+CARGO_CACHE_PROGRESS_RE = re.compile(
+    r"^(?:   Compiling [A-Za-z0-9_.-]+ v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][^\s]+)?(?: \(.+\))?|    Blocking waiting for file lock on .+)$"
+)
+CARGO_FINISHED_RE = re.compile(
+    r"^(    Finished `[^`]+` profile .* in )[0-9]+(?:\.[0-9]+)?s$"
+)
+
+
+def normalize_build_doctor_stderr(text: str) -> str:
+    raw_lines = [ANSI_SGR_RE.sub("", raw.rstrip("\r\n")) for raw in text.splitlines()]
+    is_rch = [
+        bool(RCH_LOG_RE.match(line) or RCH_LOC_RE.match(line) or RCH_PREFIX_RE.match(line))
+        for line in raw_lines
+    ]
+    out: list[str] = []
+    for idx, clean in enumerate(raw_lines):
+        if is_rch[idx]:
+            continue
+        if not clean.strip() and (
+            (idx > 0 and is_rch[idx - 1])
+            or (idx + 1 < len(raw_lines) and is_rch[idx + 1])
+        ):
+            continue
+        if CARGO_CACHE_PROGRESS_RE.match(clean):
+            continue
+        clean = CARGO_FINISHED_RE.sub(r"\1<DURATION>s", clean)
+        out.append(clean + "\n")
+    return "".join(out)
 
 
 def now_utc_timestamp() -> str:
@@ -401,7 +435,9 @@ def normalize_text_artifact(path: Path, data: bytes, run_dir: Path) -> bytes:
         if not lines:
             raise ValueError("empty seed log")
         text = "\n".join(lines) + "\n"
-    if path.name.endswith(".stderr.log"):
+    if path.name == "build_doctor.stderr.log":
+        text = normalize_build_doctor_stderr(text)
+    elif path.name.endswith(".stderr.log"):
         lines = []
         active_pid: str | None = None
         for line in text.splitlines(keepends=True):
@@ -418,8 +454,6 @@ def normalize_text_artifact(path: Path, data: bytes, run_dir: Path) -> bytes:
                 line = f"{observation.group(1)} pid=<PID>{observation.group(3)} elapsed=<DURATION>ms{observation.group(5)}\n"
                 if "vhs exited" in observation.group(1) or "vhs timeout" in observation.group(1) or "vhs stream fatal" in observation.group(1):
                     active_pid = None
-            if path.name == "build_doctor.stderr.log":
-                line = re.sub(r"^(    Finished `[^`]+` profile .* in )[0-9]+(?:\.[0-9]+)?s$", r"\1<DURATION>s", line)
             lines.append(line)
         if active_pid is not None:
             raise ValueError("VHS spawn has no final observation")
@@ -897,7 +931,12 @@ report = {
         "seed logs": ["timestamp prefix", "elapsed_ms", "remaining_ms", "loopback endpoint port (linked to server.port)"],
         "text artifacts": ["run-directory aliases", "loopback endpoint port (linked to server.port when present)"],
         "VHS subprocess stderr": ["pid (linked to spawn/final observation)", "elapsed"],
-        "Cargo build_doctor stderr": ["Finished profile duration"],
+        "Cargo build_doctor stderr": [
+            "ANSI SGR escapes",
+            "RCH transport/tracing lines",
+            "Cargo incremental Compiling/lock progress lines",
+            "Finished profile duration",
+        ],
         "artifact size_bytes": "verified raw size, then canonical byte length; volatile artifacts require positive integer",
     },
     "workflow_reports": workflow_reports,

@@ -922,6 +922,7 @@ PY
   cat > "${runner_script}" <<SHRUN
 #!/usr/bin/env bash
 set -euo pipefail
+: > "${port_file}"
 python3 "${server_script}" > "${server_stdout}" 2> "${server_stderr}" &
 server_pid=\$!
 cleanup() {

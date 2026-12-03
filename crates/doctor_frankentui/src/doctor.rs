@@ -278,12 +278,23 @@ fn check_app_smoke_fallback_dependencies(observe: ObserveMode, ui: &CliOutput) -
 }
 
 fn run_help_check(exe: &PathBuf, command: &str) -> Result<()> {
-    let status = Command::new(exe)
-        .arg(command)
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
+    let mut attempt = 0u8;
+    let status = loop {
+        match Command::new(exe)
+            .arg(command)
+            .arg("--help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => break status,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
     if status.success() {
         Ok(())
     } else {
