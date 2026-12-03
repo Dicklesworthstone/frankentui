@@ -103,7 +103,7 @@ warning: linker stderr: '-b16b16' is not a recognized feature for this target (i
 warning: linker stderr: '-use-scalar-inc-vl' is not a recognized feature for this target (ignoring feature)
 ```
 
-These warnings are **harmless**: `zig 0.14.1`'s `std/Target/aarch64.zig` emits `-b16b16` and `-use-scalar-inc-vl` into Clang `-cc1` / LLVM IR target-features for `aarch64-linux-gnu.2.28`, whereas LLVM 20+ split `b16b16` into `sve-b16b16`/`sme-b16b16` and removed `use-scalar-inc-vl`, so `rust-lld` (LLVM 23.1.0) ignores both unrecognized negative feature flags while producing a valid `aarch64` binary. Verify the resulting binary under `qemu-aarch64` (e.g. `qemu-aarch64 target/aarch64-unknown-linux-gnu/release/profile_sweep --cycles 1 --render-mode view --json`).
+These warnings are **harmless**: `zig 0.14.1`'s `std/Target/aarch64.zig` emits `-b16b16` and `-use-scalar-inc-vl` into Clang `-cc1` / LLVM IR target-features for `aarch64-linux-gnu.2.28`, whereas LLVM 20+ split `b16b16` into `sve-b16b16`/`sme-b16b16` and removed `use-scalar-inc-vl`, so `rust-lld` (LLVM 23.1.0) ignores both unrecognized negative feature flags while producing a valid `aarch64` binary. Verify the resulting binary under `qemu-aarch64` (e.g. `qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/profile_sweep --cycles 1 --render-mode view --json`).
 
 ## 6. Rollback & Yank Policy
 
