@@ -288,7 +288,8 @@ impl Widget for StatusLine<'_> {
 
         // Calculate positions
         let left_x = area.x;
-        let right_x = area.right().saturating_sub(right_width as u16).max(area.x);
+        let right_width_u16 = u16::try_from(right_width).unwrap_or(u16::MAX);
+        let right_x = area.right().saturating_sub(right_width_u16).max(area.x);
         let available_center = width.saturating_sub(left_width).saturating_sub(right_width);
         let center_target_width = if center_width > 0 && center_spacers > 0 {
             available_center
@@ -298,14 +299,15 @@ impl Widget for StatusLine<'_> {
         let center_x = if center_width > 0 || center_spacers > 0 {
             // Center the center items in the available space
             let center_start =
-                left_width + available_center.saturating_sub(center_target_width) / 2;
-            area.x.saturating_add(center_start as u16)
+                left_width.saturating_add(available_center.saturating_sub(center_target_width) / 2);
+            area.x
+                .saturating_add(u16::try_from(center_start).unwrap_or(u16::MAX))
         } else {
             area.x
         };
 
         let center_can_render = (center_width > 0 || center_spacers > 0)
-            && center_x + center_target_width as u16 <= right_x;
+            && usize::from(center_x).saturating_add(center_target_width) <= usize::from(right_x);
         let left_max_x = if center_can_render { center_x } else { right_x };
 
         // Render left items
@@ -729,5 +731,28 @@ mod tests {
         empty.render(area, &mut frame);
 
         assert_eq!(row_full(&frame.buffer, 0, 12), " ".repeat(12));
+    }
+
+    #[test]
+    fn render_handles_oversized_center_width_without_overflow() {
+        let huge = "A".repeat(usize::from(u16::MAX) + 1);
+        let status = StatusLine::new()
+            .left(StatusItem::text("L"))
+            .center(StatusItem::text(&huge))
+            .right(StatusItem::text("R"));
+        let area = Rect::new(0, 0, 12, 1);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(12, 1, &mut pool);
+
+        status.render(area, &mut frame);
+
+        // Center must not wrap its u16 width to 0 and overwrite left/right items.
+        let row = row_full(&frame.buffer, 0, 12);
+        assert!(row.starts_with('L'), "Got: '{row}'");
+        assert!(row.ends_with('R'), "Got: '{row}'");
+        assert!(
+            !row.contains('A'),
+            "Oversized center should be skipped: '{row}'"
+        );
     }
 }

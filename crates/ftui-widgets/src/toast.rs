@@ -1462,20 +1462,16 @@ impl Widget for Toast {
         }
 
         // Draw content
-        let content_x = render_area.x + 1; // After left border
-        let content_width = width.saturating_sub(2); // Minus borders
-        let mut content_y = render_area.y + 1;
+        let content_x = render_area.x.saturating_add(1); // After left border
+        let content_right = render_area.right().saturating_sub(1); // Before right border
+        let mut content_y = render_area.y.saturating_add(1);
 
         // Draw title if present
-        if let Some(ref title) = self.content.title {
+        if let Some(ref title) = self.content.title
+            && content_y < bottom_y
+        {
             let title_style = if deg.apply_styling() {
                 self.title_style.merge(&self.style)
-            } else {
-                Style::default()
-            };
-
-            let title_style = if deg.apply_styling() {
-                title_style
             } else {
                 Style::default()
             };
@@ -1485,63 +1481,65 @@ impl Widget for Toast {
                 content_y,
                 title,
                 title_style,
-                content_x + content_width,
+                content_right,
             );
-            content_y += 1;
+            content_y = content_y.saturating_add(1);
         }
 
-        // Draw icon and message
-        let mut msg_x = content_x;
+        // Draw icon and message only if an interior row remains above the bottom border
+        if content_y < bottom_y {
+            let mut msg_x = content_x;
 
-        if let Some(icon) = self.content.icon {
-            let icon_char = if use_unicode {
-                icon.as_char()
-            } else {
-                icon.as_ascii()
-            };
+            if let Some(icon) = self.content.icon {
+                let icon_char = if use_unicode {
+                    icon.as_char()
+                } else {
+                    icon.as_ascii()
+                };
 
-            let icon_style = if deg.apply_styling() {
-                self.icon_style.merge(&self.style)
+                let icon_style = if deg.apply_styling() {
+                    self.icon_style.merge(&self.style)
+                } else {
+                    Style::default()
+                };
+                let icon_str = icon_char.to_string();
+                msg_x = crate::draw_text_span(
+                    frame,
+                    msg_x,
+                    content_y,
+                    &icon_str,
+                    icon_style,
+                    content_right,
+                );
+                msg_x = crate::draw_text_span(
+                    frame,
+                    msg_x,
+                    content_y,
+                    " ",
+                    Style::default(),
+                    content_right,
+                );
+            }
+
+            // Draw message
+            let msg_style = if deg.apply_styling() {
+                self.style
             } else {
                 Style::default()
             };
-            let icon_str = icon_char.to_string();
-            msg_x = crate::draw_text_span(
+            crate::draw_text_span(
                 frame,
                 msg_x,
                 content_y,
-                &icon_str,
-                icon_style,
-                content_x + content_width,
-            );
-            msg_x = crate::draw_text_span(
-                frame,
-                msg_x,
-                content_y,
-                " ",
-                Style::default(),
-                content_x + content_width,
+                &self.content.message,
+                msg_style,
+                content_right,
             );
         }
 
-        // Draw message
-        let msg_style = if deg.apply_styling() {
-            self.style
-        } else {
-            Style::default()
-        };
-        crate::draw_text_span(
-            frame,
-            msg_x,
-            content_y,
-            &self.content.message,
-            msg_style,
-            content_x + content_width,
-        );
-
-        // Draw action buttons if present
-        if !self.actions.is_empty() {
-            content_y += 1;
+        // Draw action buttons if present and another interior row remains
+        if !self.actions.is_empty() && content_y.saturating_add(1) < bottom_y {
+            content_y = content_y.saturating_add(1);
             let mut btn_x = content_x;
 
             for (idx, action) in self.actions.iter().enumerate() {
@@ -1554,7 +1552,7 @@ impl Widget for Toast {
                     Style::default()
                 };
 
-                let max_x = content_x + content_width;
+                let max_x = content_right;
                 let label = format!("[{}]", action.label);
                 let button_x = btn_x;
                 btn_x = crate::draw_text_span(frame, btn_x, content_y, &label, btn_style, max_x);
@@ -3343,5 +3341,43 @@ mod tests {
         let changed = state.tick(&config);
         assert!(changed);
         assert_eq!(state.phase, ToastAnimationPhase::Hidden);
+    }
+
+    #[test]
+    fn render_tight_height_with_title_and_actions_preserves_bottom_border_and_bounds() {
+        let toast = Toast::new("Saved file")
+            .title("Notice")
+            .icon(ToastIcon::Success)
+            .action(ToastAction::new("Undo", "undo"));
+        let area = Rect::new(0, 0, 24, 3);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(24, 5, &mut pool);
+        let mut builder = A11yTreeBuilder::new();
+        frame.set_a11y(&mut builder);
+
+        // Sentinel row below the toast area must stay untouched.
+        for x in 0..24 {
+            frame.buffer.set_fast(x, 3, Cell::from_char('X'));
+        }
+
+        toast.render(area, &mut frame);
+        frame.finish_a11y();
+
+        // Bottom border on y=2 must remain intact (not overwritten by message/actions).
+        assert_eq!(cell_at(&frame, 0, 2).content.as_char(), Some('\u{2514}'));
+        assert_eq!(cell_at(&frame, 1, 2).content.as_char(), Some('\u{2500}'));
+        assert_eq!(cell_at(&frame, 2, 2).content.as_char(), Some('\u{2500}'));
+        // Row below the toast area must remain untouched.
+        for x in 0..24 {
+            assert_eq!(cell_at(&frame, x, 3).content.as_char(), Some('X'));
+        }
+        // Hidden actions must not emit out-of-bounds a11y button nodes.
+        let tree = builder.build();
+        assert_eq!(
+            tree.nodes()
+                .filter(|node| node.role == A11yRole::Button)
+                .count(),
+            0
+        );
     }
 }

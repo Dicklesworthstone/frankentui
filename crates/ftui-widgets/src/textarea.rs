@@ -276,8 +276,10 @@ impl TextArea {
                 if area.is_empty() {
                     return false;
                 }
-                let x = mouse.x.clamp(area.x, area.right() - 1);
-                let y = mouse.y.clamp(area.y, area.bottom() - 1);
+                let max_x = area.right().saturating_sub(1).max(area.x);
+                let max_y = area.bottom().saturating_sub(1).max(area.y);
+                let x = mouse.x.clamp(area.x, max_x);
+                let y = mouse.y.clamp(area.y, max_y);
                 let pos = self.position_in_area(area, x, y);
                 self.editor.extend_selection_to(pos);
                 true
@@ -2498,6 +2500,15 @@ mod tests {
             );
             assert!(ta.handle_event_at(&Event::Mouse(drag), 10));
             assert_eq!(ta.selected_text().as_deref(), Some("brave world\nne"));
+        }
+
+        #[test]
+        fn drag_with_u16_max_origin_does_not_panic() {
+            let mut ta = TextArea::new().with_text("hello");
+            ta.last_area.set(Rect::new(u16::MAX, u16::MAX, 4, 2));
+            ta.mouse_selecting = true;
+            let drag = MouseEvent::new(MouseEventKind::Drag(MouseButton::Left), u16::MAX, u16::MAX);
+            assert!(ta.handle_event_at(&Event::Mouse(drag), 10));
         }
 
         #[test]

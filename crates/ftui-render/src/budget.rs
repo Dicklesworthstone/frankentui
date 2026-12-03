@@ -143,8 +143,13 @@ impl PidState {
         if !error.is_finite() {
             return 0.0;
         }
-        // Integral with anti-windup clamping
-        self.integral = (self.integral + error).clamp(-gains.integral_max, gains.integral_max);
+        // Integral with anti-windup clamping (guard negative/NaN integral_max)
+        let integral_max = if gains.integral_max.is_finite() {
+            gains.integral_max.abs()
+        } else {
+            0.0
+        };
+        self.integral = (self.integral + error).clamp(-integral_max, integral_max);
 
         // Derivative (first-frame uses zero derivative)
         let derivative = error - self.prev_error;
@@ -5164,6 +5169,26 @@ mod tests {
                     "Expected mean final e_value < 3.0 over {runs} null runs of {frames} frames, got {mean_final_e}"
                 );
             }
+        }
+
+        #[test]
+        fn pid_update_handles_negative_and_nan_integral_max() {
+            let mut state = PidState::default();
+            let neg_gains = PidGains {
+                integral_max: -2.0,
+                ..PidGains::default()
+            };
+            let out_neg = state.update(10.0, &neg_gains);
+            assert!(out_neg.is_finite());
+            assert!((state.integral - 2.0).abs() < 1e-12);
+
+            let nan_gains = PidGains {
+                integral_max: f64::NAN,
+                ..PidGains::default()
+            };
+            let out_nan = state.update(10.0, &nan_gains);
+            assert!(out_nan.is_finite());
+            assert_eq!(state.integral, 0.0);
         }
     }
 }

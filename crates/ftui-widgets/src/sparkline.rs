@@ -174,7 +174,7 @@ impl<'a> Sparkline<'a> {
         let mut min_val = f64::INFINITY;
         let mut max_val = f64::NEG_INFINITY;
         for (i, &v) in data.iter().enumerate() {
-            if v.is_nan() {
+            if !v.is_finite() {
                 continue;
             }
             if v < min_val {
@@ -266,20 +266,28 @@ impl<'a> Sparkline<'a> {
 
     /// Compute the min/max bounds from data or explicit settings.
     fn compute_bounds(&self) -> (f64, f64) {
-        let data_min = self
-            .min
-            .unwrap_or_else(|| self.data.iter().copied().fold(f64::INFINITY, f64::min));
-        let data_max = self
-            .max
-            .unwrap_or_else(|| self.data.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        let data_min = self.min.unwrap_or_else(|| {
+            self.data
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(f64::INFINITY, f64::min)
+        });
+        let data_max = self.max.unwrap_or_else(|| {
+            self.data
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(f64::NEG_INFINITY, f64::max)
+        });
 
         // Ensure min <= max; handle edge cases
         let min = if data_min.is_finite() { data_min } else { 0.0 };
         let max = if data_max.is_finite() { data_max } else { 1.0 };
 
         if min >= max {
-            // All values are the same; create a range around the value
-            (min - 0.5, max + 0.5)
+            // Flat or inverted bounds: create a positive unit span around `min`.
+            (min - 0.5, min + 0.5)
         } else {
             (min, max)
         }
@@ -300,7 +308,18 @@ impl<'a> Sparkline<'a> {
             return 4; // Middle bar for flat data
         }
 
-        let normalized = (value - min) / range;
+        let normalized = if range.is_finite() {
+            (value - min) / range
+        } else {
+            let half_range = (max * 0.5) - (min * 0.5);
+            if half_range <= 0.0 || !half_range.is_finite() {
+                return 4;
+            }
+            ((value * 0.5) - (min * 0.5)) / half_range
+        };
+        if !normalized.is_finite() {
+            return 0;
+        }
         let clamped = normalized.clamp(0.0, 1.0);
         // Map 0.0 -> 0, 1.0 -> 8
         (clamped * 8.0).round() as usize
@@ -396,7 +415,9 @@ impl Widget for Sparkline<'_> {
         let display_count = (area.width as usize).min(self.data.len());
 
         for (i, &value) in self.data.iter().take(display_count).enumerate() {
-            let x = area.x + i as u16;
+            let Some(x) = area.x.checked_add(i as u16) else {
+                break;
+            };
             let y = area.y;
 
             if x >= area.right() {
@@ -420,8 +441,17 @@ impl Widget for Sparkline<'_> {
 
                 // Override fg with gradient if configured
                 if let Some((low_color, high_color)) = self.gradient {
-                    let t = if range > 0.0 {
+                    let t = if !value.is_finite() {
+                        0.0
+                    } else if range > 0.0 && range.is_finite() {
                         (value - min) / range
+                    } else if range > 0.0 {
+                        let half_range = (max * 0.5) - (min * 0.5);
+                        if half_range > 0.0 && half_range.is_finite() {
+                            ((value * 0.5) - (min * 0.5)) / half_range
+                        } else {
+                            0.5
+                        }
                     } else {
                         0.5
                     };
@@ -606,6 +636,47 @@ mod tests {
         let s = sparkline.render_to_string();
         // Infinities should be clamped
         assert_eq!(s.chars().count(), 3);
+    }
+
+    #[test]
+    fn infinity_samples_ignored_for_auto_bounds_and_extremes() {
+        let data = [f64::NEG_INFINITY, 10.0, 20.0, f64::INFINITY];
+        // Extremes must select finite samples only (index 1 = 10.0, index 2 = 20.0).
+        assert_eq!(Sparkline::extreme_indices(&data), Some((1, 2)));
+        assert_eq!(
+            Sparkline::extreme_indices(&[f64::NEG_INFINITY, f64::INFINITY]),
+            None
+        );
+
+        let sparkline = Sparkline::new(&data)
+            .with_min_marker('L', Style::default())
+            .with_max_marker('H', Style::default());
+        let chars: Vec<char> = sparkline.render_to_string().chars().collect();
+        assert_eq!(chars, vec![' ', 'L', 'H', ' ']);
+
+        // Without markers, 10.0 maps to bottom bar and 20.0 maps to top bar
+        // instead of collapsing to auto-bounds (0.0, 1.0).
+        let plain: Vec<char> =
+            Sparkline::new(&[f64::NEG_INFINITY, 10.0, 15.0, 20.0, f64::INFINITY])
+                .render_to_string()
+                .chars()
+                .collect();
+        assert_eq!(plain[0], ' ');
+        assert_eq!(plain[1], ' ');
+        assert_eq!(plain[2], '▄');
+        assert_eq!(plain[3], '█');
+        assert_eq!(plain[4], ' ');
+    }
+
+    #[test]
+    fn extreme_finite_range_does_not_overflow_to_nan() {
+        let data = [-1e308, 0.0, 1e308];
+        let chars: Vec<char> = Sparkline::new(&data)
+            .baseline(f64::NEG_INFINITY)
+            .render_to_string()
+            .chars()
+            .collect();
+        assert_eq!(chars, vec![' ', '▄', '█']);
     }
 
     // --- Rendering tests ---

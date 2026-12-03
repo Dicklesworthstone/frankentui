@@ -193,7 +193,7 @@ impl Widget for Rule<'_> {
             }
             Some("") => self.fill_rule_char(&mut frame.buffer, y, area.x, area.right()),
             Some(title) => {
-                let title_width = display_width(title) as u16;
+                let title_width = u16::try_from(display_width(title)).unwrap_or(u16::MAX);
 
                 // Need at least 1 char of padding on each side of the title,
                 // plus the title itself. If the area is too narrow, just draw
@@ -270,7 +270,7 @@ impl MeasurableWidget for Rule<'_> {
 
         let preferred_width = if let Some(title) = self.title {
             // Title + padding (1 space on each side) + at least 2 rule chars
-            let title_width = display_width(title) as u16;
+            let title_width = u16::try_from(display_width(title)).unwrap_or(u16::MAX);
             title_width.saturating_add(4) // title + 2 spaces + 2 rule chars minimum
         } else {
             1 // Just a single rule char is fine
@@ -789,5 +789,13 @@ mod tests {
         let a = rule.measure(Size::new(100, 50));
         let b = rule.measure(Size::new(100, 50));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn measure_saturates_past_u16_title_width() {
+        let huge = "X".repeat(usize::from(u16::MAX) + 1);
+        let rule = Rule::new().title(&huge);
+        let c = rule.measure(Size::MAX);
+        assert_eq!(c.preferred, Size::new(u16::MAX, 1));
     }
 }

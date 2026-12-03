@@ -120,7 +120,10 @@ impl FormField {
     }
 
     /// Create a number field with bounds.
+    ///
+    /// If `min > max`, the bounds are swapped so construction never panics.
     pub fn number_bounded(label: impl Into<String>, value: i64, min: i64, max: i64) -> Self {
+        let (min, max) = if min <= max { (min, max) } else { (max, min) };
         Self::Number {
             label: label.into(),
             value: value.clamp(min, max),
@@ -3731,5 +3734,26 @@ mod tests {
         assert!(buttons[0].state.selected && buttons[0].state.focused);
         assert_eq!(buttons[1].name.as_deref(), Some("Keep"));
         assert!(!buttons[1].state.selected && !buttons[1].state.focused);
+    }
+
+    #[test]
+    fn number_bounded_handles_swapped_bounds_without_panic() {
+        let field = FormField::number_bounded("Port", 100, 50, 10);
+        match field {
+            FormField::Number {
+                label,
+                value,
+                min,
+                max,
+                step,
+            } => {
+                assert_eq!(label, "Port");
+                assert_eq!(value, 50);
+                assert_eq!(min, Some(10));
+                assert_eq!(max, Some(50));
+                assert_eq!(step, 1);
+            }
+            _ => panic!("expected FormField::Number"),
+        }
     }
 }
