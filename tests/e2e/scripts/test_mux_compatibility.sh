@@ -272,8 +272,9 @@ sync_output_baseline() {
     log_test_start "sync_output_baseline"
     emit_env
 
-    TERM="xterm-256color" \
-    TERM_PROGRAM="WezTerm" \
+    TERM="xterm-kitty" \
+    TERM_PROGRAM="kitty" \
+    KITTY_WINDOW_ID="1" \
     COLORTERM="truecolor" \
     PTY_COLS=80 \
     PTY_ROWS=24 \
@@ -299,7 +300,7 @@ sync_output_disabled_in_tmux() {
 
     TMUX="/tmp/tmux-test" \
     TERM="screen-256color" \
-    TERM_PROGRAM="WezTerm" \
+    TERM_PROGRAM="kitty" \
     COLORTERM="truecolor" \
     PTY_COLS=80 \
     PTY_ROWS=24 \
@@ -381,6 +382,8 @@ scroll_region_baseline() {
     emit_env
 
     TERM="xterm-256color" \
+    COLORTERM="truecolor" \
+    PTY_ANSWER_CPR=1 \
     PTY_COLS=80 \
     PTY_ROWS=24 \
     FTUI_HARNESS_SCREEN_MODE=inline \
@@ -660,6 +663,14 @@ passthrough_wrap_zellij_not_needed() {
 # =============================================================================
 # Main
 # =============================================================================
+
+# Clear inherited host terminal/mux markers (`WEZTERM_*`, `TMUX*`, `STY`,
+# `ZELLIJ*`, `TERM=dumb`, etc.) so each case controls its own profile.
+unset NO_COLOR FTUI_TEST_PROFILE FTUI_SYNC_OUTPUT FTUI_SCROLL_REGION \
+    TMUX TMUX_PANE STY ZELLIJ ZELLIJ_SESSION_NAME \
+    WEZTERM_UNIX_SOCKET WEZTERM_PANE WEZTERM_EXECUTABLE \
+    KITTY_WINDOW_ID WT_SESSION TERM_PROGRAM TERM_PROGRAM_VERSION \
+    LC_TERMINAL LC_TERMINAL_VERSION
 
 emit_jsonl "suite_start" "{\"total_cases\":${#ALL_CASES[@]}}"
 

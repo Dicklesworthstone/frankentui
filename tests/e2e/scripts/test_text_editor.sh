@@ -435,12 +435,19 @@ editor_clipboard_roundtrip() {
 
     # Separate Esc from the next key so it cannot become an Alt chord. The
     # parent PTY supplies a terminal reply; no real system clipboard is touched.
-    TERM=xterm-kitty TERM_PROGRAM=kitty \
-    FTUI_TEXTEDITOR_DIAGNOSTICS=true FTUI_TEXTEDITOR_DETERMINISTIC=true \
-    FTUI_DEMO_EXIT_AFTER_MS=3000 PTY_TIMEOUT=6 \
-    PTY_SEND_AFTER_OUTPUT='Advanced Text Editor' \
-    PTY_SEND_SEQUENCE='[{"delay_ms":300,"text":"\u001b"},{"delay_ms":600,"text":"y"},{"delay_ms":900,"text":"p"},{"delay_ms":1200,"text":"\u001b]52;c;YWJj\u0007"},{"delay_ms":1800,"text":"q"}]' \
-        pty_run "$output_file" "$DEMO_BIN" --screen="$TEXT_EDITOR_SCREEN" || return 1
+    # Clear inherited host mux/identity markers so OSC 52 is not suppressed.
+    (
+        unset NO_COLOR FTUI_TEST_PROFILE FTUI_OSC52_CLIPBOARD TMUX TMUX_PANE STY \
+            ZELLIJ ZELLIJ_SESSION_NAME WEZTERM_UNIX_SOCKET WEZTERM_PANE \
+            WEZTERM_EXECUTABLE KITTY_WINDOW_ID WT_SESSION TERM_PROGRAM_VERSION \
+            LC_TERMINAL LC_TERMINAL_VERSION
+        TERM=xterm-kitty TERM_PROGRAM=kitty COLORTERM=truecolor \
+        FTUI_TEXTEDITOR_DIAGNOSTICS=true FTUI_TEXTEDITOR_DETERMINISTIC=true \
+        FTUI_DEMO_EXIT_AFTER_MS=3000 PTY_TIMEOUT=6 \
+        PTY_SEND_AFTER_OUTPUT='Advanced Text Editor' \
+        PTY_SEND_SEQUENCE='[{"delay_ms":300,"text":"\u001b"},{"delay_ms":600,"text":"y"},{"delay_ms":900,"text":"p"},{"delay_ms":1200,"text":"\u001b]52;c;YWJj\u0007"},{"delay_ms":1800,"text":"q"}]' \
+            pty_run "$output_file" "$DEMO_BIN" --screen="$TEXT_EDITOR_SCREEN"
+    ) || return 1
 
     "$E2E_PYTHON" - "$output_file" "$LOG_FILE" <<'PY'
 import base64
@@ -483,11 +490,17 @@ PY
 
     # There is no automatic successful exit: the normal-mode q must work
     # after rejection. PTY timeout is a failure, not a substitute for q.
-    TERM=xterm-kitty TERM_PROGRAM=kitty \
-    FTUI_TEXTEDITOR_DIAGNOSTICS=true FTUI_TEXTEDITOR_DETERMINISTIC=true \
-    FTUI_DEMO_EXIT_AFTER_MS=0 PTY_TIMEOUT=8 \
-    PTY_SEND_AFTER_OUTPUT='Advanced Text Editor' PTY_SEND_SEQUENCE="$sequence" \
-        pty_run "$output_file" "$DEMO_BIN" --screen="$TEXT_EDITOR_SCREEN" || return 1
+    (
+        unset NO_COLOR FTUI_TEST_PROFILE FTUI_OSC52_CLIPBOARD TMUX TMUX_PANE STY \
+            ZELLIJ ZELLIJ_SESSION_NAME WEZTERM_UNIX_SOCKET WEZTERM_PANE \
+            WEZTERM_EXECUTABLE KITTY_WINDOW_ID WT_SESSION TERM_PROGRAM_VERSION \
+            LC_TERMINAL LC_TERMINAL_VERSION
+        TERM=xterm-kitty TERM_PROGRAM=kitty COLORTERM=truecolor \
+        FTUI_TEXTEDITOR_DIAGNOSTICS=true FTUI_TEXTEDITOR_DETERMINISTIC=true \
+        FTUI_DEMO_EXIT_AFTER_MS=0 PTY_TIMEOUT=8 \
+        PTY_SEND_AFTER_OUTPUT='Advanced Text Editor' PTY_SEND_SEQUENCE="$sequence" \
+            pty_run "$output_file" "$DEMO_BIN" --screen="$TEXT_EDITOR_SCREEN"
+    ) || return 1
 
     "$E2E_PYTHON" - "$output_file" "$LOG_FILE" <<'PY'
 import json

@@ -158,8 +158,20 @@ run_golden_case() {
         )
     fi
 
-    # Run harness
-    env "${pty_env[@]}" pty_run "$output_file" "$E2E_HARNESS_BIN"
+    # Run harness: `pty_run` is a shell function, so export env vars in a
+    # subshell rather than invoking it through `env` (which only executes binaries).
+    local pty_ok=1
+    if ! (
+        unset NO_COLOR FTUI_TEST_PROFILE TMUX TMUX_PANE STY ZELLIJ ZELLIJ_SESSION_NAME \
+            WEZTERM_UNIX_SOCKET WEZTERM_PANE WEZTERM_EXECUTABLE KITTY_WINDOW_ID \
+            WT_SESSION TERM_PROGRAM TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION
+        export TERM=xterm-256color COLORTERM=truecolor
+        export "${pty_env[@]}"
+        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    ); then
+        log_error "PTY execution failed for golden_$name"
+        pty_ok=0
+    fi
 
     local end_ms
     end_ms="$(e2e_now_ms)"
@@ -180,9 +192,13 @@ run_golden_case() {
 
     local checksums_json="\"sha256:$checksum\""
 
-    # Verify against golden checksums if they exist
+    # Verify capture succeeded and matches golden checksums if they exist
     local outcome="pass"
-    if [[ -f "$checksum_file" && "$BLESS" != "1" ]]; then
+    if [[ "$pty_ok" -ne 1 || ! -s "$output_file" ]]; then
+        log_error "Missing or empty PTY capture for $name"
+        outcome="fail"
+    fi
+    if [[ "$outcome" == "pass" && -f "$checksum_file" && "$BLESS" != "1" ]]; then
         local expected_checksum
         expected_checksum="$(grep -v '^#' "$checksum_file" | head -1 | tr -d ' \n')"
         if [[ -n "$expected_checksum" && "$expected_checksum" != "sha256:$checksum" ]]; then

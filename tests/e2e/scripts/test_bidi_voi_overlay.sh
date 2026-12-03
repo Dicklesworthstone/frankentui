@@ -490,6 +490,9 @@ run_identity_case() {
     local exit_code=0
 
     (
+        unset NO_COLOR FTUI_TEST_PROFILE STY ZELLIJ ZELLIJ_SESSION_NAME \
+            WEZTERM_UNIX_SOCKET WEZTERM_PANE WEZTERM_EXECUTABLE WT_SESSION \
+            TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION
         case "$ident" in
             kitty)
                 export TERM=xterm-kitty KITTY_WINDOW_ID=1 TERM_PROGRAM=kitty COLORTERM=truecolor

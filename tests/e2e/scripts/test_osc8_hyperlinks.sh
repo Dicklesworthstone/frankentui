@@ -60,6 +60,16 @@ run_case() {
     return 1
 }
 
+# Exercise hyperlink output with an explicit bare-terminal identity. Ambient
+# TERM=dumb, NO_COLOR, or multiplexer markers deliberately suppress OSC 8.
+osc8_pty_run() (
+    unset NO_COLOR FTUI_TEST_PROFILE TMUX TMUX_PANE STY ZELLIJ ZELLIJ_SESSION_NAME \
+        WEZTERM_UNIX_SOCKET WEZTERM_PANE WEZTERM_EXECUTABLE KITTY_WINDOW_ID \
+        WT_SESSION TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION
+    export TERM=xterm-256color TERM_PROGRAM=iTerm.app COLORTERM=truecolor
+    pty_run "$@"
+)
+
 # Test: OSC 8 open sequences are emitted for hyperlinks
 # The harness should emit OSC 8 open sequences when rendering links from markup.
 osc8_open_sequence() {
@@ -69,12 +79,11 @@ osc8_open_sequence() {
     log_test_start "osc8_open_sequence"
 
     FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    FTUI_HARNESS_LOG_LINES=5 \
     FTUI_HARNESS_LOG_FILE="$FIXTURE_FILE" \
     FTUI_HARNESS_LOG_MARKUP=1 \
     FTUI_HARNESS_SUPPRESS_WELCOME=1 \
     PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+        osc8_pty_run "$output_file" "$E2E_HARNESS_BIN" || return 1
 
     # OSC 8 open sequence: ESC ] 8 ; ; URL (BEL or ST terminator)
     # Should contain at least one OSC 8 open with URL
@@ -96,12 +105,11 @@ osc8_close_sequence() {
     log_test_start "osc8_close_sequence"
 
     FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    FTUI_HARNESS_LOG_LINES=5 \
     FTUI_HARNESS_LOG_FILE="$FIXTURE_FILE" \
     FTUI_HARNESS_LOG_MARKUP=1 \
     FTUI_HARNESS_SUPPRESS_WELCOME=1 \
     PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+        osc8_pty_run "$output_file" "$E2E_HARNESS_BIN" || return 1
 
     # OSC 8 close sequence: ESC ] 8 ; ; (empty URL) followed by BEL or ST
     # This closes any active hyperlink
@@ -123,16 +131,15 @@ osc8_multiple_links() {
     log_test_start "osc8_multiple_links"
 
     FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    FTUI_HARNESS_LOG_LINES=5 \
     FTUI_HARNESS_LOG_FILE="$FIXTURE_FILE" \
     FTUI_HARNESS_LOG_MARKUP=1 \
     FTUI_HARNESS_SUPPRESS_WELCOME=1 \
     PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+        osc8_pty_run "$output_file" "$E2E_HARNESS_BIN" || return 1
 
     # Count distinct URLs in OSC 8 sequences
     local url_count
-    url_count=$(grep -a -o -E $'\x1b]8;;https://[^\x07\x1b]+' "$output_file" 2>/dev/null | sort -u | wc -l | tr -d ' ')
+    url_count=$({ grep -a -o -E $'\x1b]8;;https://[^\x07\x1b]+' "$output_file" 2>/dev/null || true; } | sort -u | wc -l | tr -d ' ')
 
     if [[ "$url_count" -ge 2 ]]; then
         log_debug "Found $url_count distinct OSC 8 URLs"
@@ -152,22 +159,16 @@ osc8_reset_after_frame() {
     log_test_start "osc8_reset_after_frame"
 
     FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    FTUI_HARNESS_LOG_LINES=5 \
     FTUI_HARNESS_LOG_FILE="$FIXTURE_FILE" \
     FTUI_HARNESS_LOG_MARKUP=1 \
     FTUI_HARNESS_SUPPRESS_WELCOME=1 \
     PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+        osc8_pty_run "$output_file" "$E2E_HARNESS_BIN" || return 1
 
     # Count opens and closes - closes should be >= opens (link transitions + frame end)
     local open_count close_count
-    open_count=$(grep -a -c -F $'\x1b]8;;https://' "$output_file" 2>/dev/null || echo "0")
-    close_count=$(grep -a -c -E $'\x1b]8;;[\x07\x1b]' "$output_file" 2>/dev/null || echo "0")
-
-    # Remove the URL matches from close count (they also match the pattern partially)
-    # Actually, the close pattern matches empty URL only, so this should be fine
-    # But we need to exclude the URL opens from the close count
-    close_count=$(grep -a -o -E $'\x1b]8;;[\x07\x1b\\\\]' "$output_file" 2>/dev/null | wc -l | tr -d ' ')
+    open_count=$({ grep -a -o -F $'\x1b]8;;https://' "$output_file" 2>/dev/null || true; } | wc -l | tr -d ' ')
+    close_count=$({ grep -a -o -E $'\x1b]8;;[\x07\x1b\\\\]' "$output_file" 2>/dev/null || true; } | wc -l | tr -d ' ')
 
     log_debug "OSC 8 opens: $open_count, closes: $close_count"
 

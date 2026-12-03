@@ -73,22 +73,33 @@ assert_no_scroll_region() {
     return 0
 }
 
+mux_clean_env() {
+    unset NO_COLOR FTUI_TEST_PROFILE TMUX TMUX_PANE STY ZELLIJ ZELLIJ_SESSION_NAME \
+        WEZTERM_UNIX_SOCKET WEZTERM_PANE WEZTERM_EXECUTABLE KITTY_WINDOW_ID \
+        WT_SESSION TERM_PROGRAM TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION 2>/dev/null || true
+}
+
 mux_baseline_scroll_region() {
     LOG_FILE="$E2E_LOG_DIR/mux_baseline_scroll_region.log"
     local output_file="$E2E_LOG_DIR/mux_baseline_scroll_region.pty"
 
     log_test_start "mux_baseline_scroll_region"
 
-    TERM="xterm-256color" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=inline \
-    FTUI_HARNESS_UI_HEIGHT=6 \
-    FTUI_HARNESS_LOG_LINES=5 \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    (
+        mux_clean_env
+        TERM="xterm-256color" \
+        COLORTERM="truecolor" \
+        PTY_ANSWER_CPR=1 \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=inline \
+        FTUI_HARNESS_UI_HEIGHT=6 \
+        FTUI_HARNESS_LOG_LINES=5 \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=1200 \
+        PTY_TIMEOUT=4 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    )
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')
@@ -104,17 +115,20 @@ mux_tmux_disables_scroll_region() {
 
     log_test_start "mux_tmux_disables_scroll_region"
 
-    TMUX="/tmp/tmux-test" \
-    TERM="screen-256color" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=inline \
-    FTUI_HARNESS_UI_HEIGHT=6 \
-    FTUI_HARNESS_LOG_LINES=5 \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    (
+        mux_clean_env
+        TMUX="/tmp/tmux-test" \
+        TERM="screen-256color" \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=inline \
+        FTUI_HARNESS_UI_HEIGHT=6 \
+        FTUI_HARNESS_LOG_LINES=5 \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=1200 \
+        PTY_TIMEOUT=4 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    )
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')
@@ -130,17 +144,20 @@ mux_screen_disables_scroll_region() {
 
     log_test_start "mux_screen_disables_scroll_region"
 
-    STY="screen" \
-    TERM="screen" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=inline \
-    FTUI_HARNESS_UI_HEIGHT=6 \
-    FTUI_HARNESS_LOG_LINES=5 \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    (
+        mux_clean_env
+        STY="screen" \
+        TERM="screen" \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=inline \
+        FTUI_HARNESS_UI_HEIGHT=6 \
+        FTUI_HARNESS_LOG_LINES=5 \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=1200 \
+        PTY_TIMEOUT=4 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    )
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')
@@ -156,17 +173,20 @@ mux_zellij_disables_scroll_region() {
 
     log_test_start "mux_zellij_disables_scroll_region"
 
-    ZELLIJ="1" \
-    TERM="xterm-256color" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=inline \
-    FTUI_HARNESS_UI_HEIGHT=6 \
-    FTUI_HARNESS_LOG_LINES=5 \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    (
+        mux_clean_env
+        ZELLIJ="1" \
+        TERM="xterm-256color" \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=inline \
+        FTUI_HARNESS_UI_HEIGHT=6 \
+        FTUI_HARNESS_LOG_LINES=5 \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=1200 \
+        PTY_TIMEOUT=4 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    )
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')

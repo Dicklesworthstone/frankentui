@@ -178,6 +178,17 @@ input_multi_keystrokes() {
 
 # Note: Crossterm does not surface CSI-u key events in PTY tests, so these
 # cases validate kitty protocol enable/disable output and stability instead.
+# Isolate a clean Kitty terminal profile inside a subshell so inherited host
+# markers (`TERM=dumb`, `TMUX`, `WEZTERM_*`) cannot suppress kitty capability
+# detection.
+kitty_pty_run() (
+    unset NO_COLOR FTUI_TEST_PROFILE TMUX TMUX_PANE STY ZELLIJ ZELLIJ_SESSION_NAME \
+        WEZTERM_UNIX_SOCKET WEZTERM_PANE WEZTERM_EXECUTABLE WT_SESSION \
+        TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION
+    export TERM=xterm-kitty KITTY_WINDOW_ID=1 TERM_PROGRAM=kitty COLORTERM=truecolor
+    pty_run "$@"
+)
+
 input_kitty_keyboard_basic() {
     LOG_FILE="$E2E_LOG_DIR/input_kitty_keyboard_basic.log"
     local output_file="$E2E_LOG_DIR/input_kitty_keyboard_basic.pty"
@@ -192,7 +203,7 @@ input_kitty_keyboard_basic() {
     FTUI_HARNESS_EXIT_AFTER_MS=2000 \
     FTUI_HARNESS_ENABLE_KITTY_KEYBOARD=true \
     PTY_TIMEOUT=5 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN" || return 1
+        kitty_pty_run "$output_file" "$E2E_HARNESS_BIN" || return 1
 
     "$E2E_PYTHON" - "$output_file" <<'PY' || return 1
 import sys
@@ -219,7 +230,7 @@ input_kitty_keyboard_kinds_mods() {
     FTUI_HARNESS_EXIT_AFTER_MS=3000 \
     FTUI_HARNESS_ENABLE_KITTY_KEYBOARD=true \
     PTY_TIMEOUT=5 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN" || return 1
+        kitty_pty_run "$output_file" "$E2E_HARNESS_BIN" || return 1
 
     "$E2E_PYTHON" - "$output_file" <<'PY' || return 1
 import sys

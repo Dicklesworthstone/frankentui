@@ -53,14 +53,29 @@ jsonl_log() {
     shift 2
     local ts
     ts="$("${E2E_PYTHON:-python3}" -c 'from datetime import datetime; print(datetime.now().astimezone().isoformat(timespec="seconds"))')" || return 2
-    printf '{"ts":"%s","event":"%s","test":"%s"' "$ts" "$event" "$test_name"
-    while [[ $# -gt 0 ]]; do
-        local key="$1"
-        local val="$2"
-        shift 2
-        printf ',%s' "$(jq -n --arg k "$key" --arg v "$val" '{($k):$v}' | sed 's/[{}]//g')"
-    done
-    printf '}\n' >> "$E2E_JSONL_LOG"
+    {
+        printf '{"ts":"%s","event":"%s","test":"%s"' "$ts" "$event" "$test_name"
+        while [[ $# -gt 0 ]]; do
+            local key="$1"
+            local val="$2"
+            shift 2
+            local pair
+            pair="$(jq -cn --arg k "$key" --arg v "$val" '{($k):$v}')"
+            pair="${pair#\{}"
+            pair="${pair%\}}"
+            printf ',%s' "$pair"
+        done
+        printf '}\n'
+    } >> "$E2E_JSONL_LOG"
+}
+
+# Isolate each case from inherited host terminal/mux markers (`WEZTERM_*`,
+# `TMUX*`, `STY`, `ZELLIJ*`, `TERM=dumb`, etc.).
+sync_clean_env() {
+    unset NO_COLOR FTUI_TEST_PROFILE FTUI_SYNC_OUTPUT TMUX TMUX_PANE STY \
+        ZELLIJ ZELLIJ_SESSION_NAME WEZTERM_UNIX_SOCKET WEZTERM_PANE \
+        WEZTERM_EXECUTABLE KITTY_WINDOW_ID WT_SESSION TERM_PROGRAM \
+        TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION
 }
 
 run_case() {
@@ -137,23 +152,29 @@ assert_balanced_sync() {
     return 0
 }
 
-# Test: Modern terminal (WezTerm-like) emits sync-output sequences
+# Test: Modern terminal (Kitty) emits sync-output sequences
 sync_output_modern_terminal_emits_sequences() {
     LOG_FILE="$E2E_LOG_DIR/sync_output_modern_terminal.log"
     local output_file="$E2E_LOG_DIR/sync_output_modern_terminal.pty"
 
     log_test_start "sync_output_modern_terminal_emits_sequences"
 
-    # Simulate WezTerm environment
-    TERM_PROGRAM="WezTerm" \
-    TERM="xterm-256color" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=altscreen \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    # Simulate Kitty environment (in SYNC_OUTPUT_TERMINALS; WezTerm is
+    # conservatively excluded from DEC 2026 in terminal_capabilities.rs).
+    (
+        sync_clean_env
+        TERM_PROGRAM="kitty" \
+        KITTY_WINDOW_ID="1" \
+        TERM="xterm-kitty" \
+        COLORTERM="truecolor" \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=altscreen \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=1200 \
+        PTY_TIMEOUT=4 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    ) || return 1
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')
@@ -170,16 +191,19 @@ sync_output_tmux_disabled() {
 
     log_test_start "sync_output_tmux_disabled"
 
-    TMUX="/tmp/tmux-test" \
-    TERM_PROGRAM="WezTerm" \
-    TERM="screen-256color" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=altscreen \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    (
+        sync_clean_env
+        TMUX="/tmp/tmux-test" \
+        TERM_PROGRAM="kitty" \
+        TERM="screen-256color" \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=altscreen \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=1200 \
+        PTY_TIMEOUT=4 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    ) || return 1
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')
@@ -196,16 +220,19 @@ sync_output_screen_disabled() {
 
     log_test_start "sync_output_screen_disabled"
 
-    STY="screen" \
-    TERM_PROGRAM="WezTerm" \
-    TERM="screen" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=altscreen \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    (
+        sync_clean_env
+        STY="screen" \
+        TERM_PROGRAM="kitty" \
+        TERM="screen" \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=altscreen \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=1200 \
+        PTY_TIMEOUT=4 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    ) || return 1
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')
@@ -222,16 +249,19 @@ sync_output_zellij_disabled() {
 
     log_test_start "sync_output_zellij_disabled"
 
-    ZELLIJ="1" \
-    TERM_PROGRAM="WezTerm" \
-    TERM="xterm-256color" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=altscreen \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    (
+        sync_clean_env
+        ZELLIJ="1" \
+        TERM_PROGRAM="kitty" \
+        TERM="xterm-256color" \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=altscreen \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=1200 \
+        PTY_TIMEOUT=4 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    ) || return 1
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')
@@ -248,15 +278,20 @@ sync_output_balanced_open_close() {
 
     log_test_start "sync_output_balanced_open_close"
 
-    TERM_PROGRAM="WezTerm" \
-    TERM="xterm-256color" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=altscreen \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=2500 \
-    PTY_TIMEOUT=5 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    (
+        sync_clean_env
+        TERM_PROGRAM="kitty" \
+        KITTY_WINDOW_ID="1" \
+        TERM="xterm-kitty" \
+        COLORTERM="truecolor" \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=altscreen \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=2500 \
+        PTY_TIMEOUT=5 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    ) || return 1
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')
@@ -273,14 +308,17 @@ sync_output_dumb_terminal_disabled() {
 
     log_test_start "sync_output_dumb_terminal_disabled"
 
-    TERM="dumb" \
-    PTY_COLS=80 \
-    PTY_ROWS=24 \
-    FTUI_HARNESS_SCREEN_MODE=altscreen \
-    FTUI_HARNESS_SUPPRESS_WELCOME=1 \
-    FTUI_HARNESS_EXIT_AFTER_MS=1200 \
-    PTY_TIMEOUT=4 \
-        pty_run "$output_file" "$E2E_HARNESS_BIN"
+    (
+        sync_clean_env
+        TERM="dumb" \
+        PTY_COLS=80 \
+        PTY_ROWS=24 \
+        FTUI_HARNESS_SCREEN_MODE=altscreen \
+        FTUI_HARNESS_SUPPRESS_WELCOME=1 \
+        FTUI_HARNESS_EXIT_AFTER_MS=1200 \
+        PTY_TIMEOUT=4 \
+            pty_run "$output_file" "$E2E_HARNESS_BIN"
+    ) || return 1
 
     local size
     size=$(wc -c < "$output_file" | tr -d ' ')

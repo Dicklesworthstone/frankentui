@@ -278,25 +278,70 @@ generate_storm_events() {
     '
 }
 
-# Check for ghosting artifacts (stale content after shrink)
+# Check for ghosting artifacts (rows addressed outside the final terminal height)
 check_ghosting() {
     local output_file="$1"
     local expected_height="$2"
 
-    # Look for content below expected height boundary
-    # This is a heuristic - ghosting shows as non-empty lines past the expected region
-    local ghost_count=0
-
-    if [[ -f "$output_file" ]] && command -v strings >/dev/null 2>&1; then
-        # Count significant lines in output
-        local line_count
-        line_count=$(strings "$output_file" | wc -l)
-        if [[ "$line_count" -gt $((expected_height + 5)) ]]; then
-            ghost_count=$((line_count - expected_height - 5))
-        fi
+    if [[ ! -s "$output_file" ]]; then
+        echo 1
+        return 0
     fi
 
-    echo "$ghost_count"
+    "$E2E_PYTHON" - "$output_file" "$expected_height" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+expected_height = int(sys.argv[2])
+data = open(path, "rb").read()
+
+# Inspect the last substantial synchronized frame (the settled post-storm draw).
+frames = re.findall(rb"\x1b\[\?2026h(.*?)\x1b\[\?2026l", data, re.S)
+if not frames:
+    print(1)
+    sys.exit(0)
+
+# Pick the final frame that actually rendered content (falls back to last frame).
+target = frames[-1]
+for frame in reversed(frames):
+    if len(frame) > 100:
+        target = frame
+        break
+
+out_of_bounds = set()
+addressed_rows = set()
+
+# Bottom-anchored relative rows: ESC[9999;<col>H optionally followed by ESC[<n>A
+for m in re.finditer(rb"\x1b\[9999;\d+H(?:\x1b\[(\d*)A)?", target):
+    up_raw = m.group(1)
+    if up_raw is None:
+        up = 0
+    elif up_raw == b"":
+        up = 1
+    else:
+        up = int(up_raw)
+    if up >= expected_height:
+        out_of_bounds.add(("bottom", up))
+    else:
+        addressed_rows.add(expected_height - up)
+
+# Absolute CUP rows (excluding bottom-anchor sentinels 999 / 9999)
+for m in re.finditer(rb"\x1b\[(\d+);(\d+)H", target):
+    row = int(m.group(1))
+    if row in (999, 9999):
+        continue
+    if row < 1 or row > expected_height:
+        out_of_bounds.add(("abs", row))
+    else:
+        addressed_rows.add(row)
+
+ghost_count = len(out_of_bounds)
+if len(addressed_rows) > expected_height:
+    ghost_count += len(addressed_rows) - expected_height
+
+print(ghost_count)
+PY
 }
 
 # Check for tearing artifacts (incomplete escape sequences)
@@ -308,11 +353,12 @@ check_tearing() {
         # Look for incomplete CSI sequences (ESC [ without terminator)
         # This indicates a partial write that got interrupted
         if command -v grep >/dev/null 2>&1; then
-            # Count ESC sequences that don't have a proper terminator nearby
+            # Count CSI openers vs properly terminated ECMA-48 CSI sequences
+            # (including private-mode prefixes `?`, `>`, `<`, `=` and all final bytes 0x40..0x7E).
             local esc_count
-            esc_count=$(grep -aoP '\x1b\[' "$output_file" 2>/dev/null | wc -l || echo 0)
+            esc_count=$({ grep -aoP '\x1b\[' "$output_file" 2>/dev/null || true; } | wc -l | tr -d ' ')
             local complete_count
-            complete_count=$(grep -aoP '\x1b\[[0-9;]*[A-Za-z]' "$output_file" 2>/dev/null | wc -l || echo 0)
+            complete_count=$({ grep -aoP '\x1b\[[0-9;:?<>=]*[\x20-\x2f]*[\x40-\x7e]' "$output_file" 2>/dev/null || true; } | wc -l | tr -d ' ')
             if [[ "$esc_count" -gt "$complete_count" ]]; then
                 tear_count=$((esc_count - complete_count))
             fi
@@ -400,11 +446,20 @@ run_storm_scenario() {
     # Use extended PTY runner with storm support.
     # `run_storm_pty` is a shell function, so export env vars in a subshell
     # rather than invoking it through `env` (which only runs external commands).
+    # Isolate a clean modern terminal profile so ambient mux/dumb markers do
+    # not suppress DEC 2026 sync-output framing during flicker analysis.
+    local pty_ok=1
     if ! (
+        unset NO_COLOR FTUI_TEST_PROFILE FTUI_SYNC_OUTPUT TMUX TMUX_PANE STY \
+            ZELLIJ ZELLIJ_SESSION_NAME WEZTERM_UNIX_SOCKET WEZTERM_PANE \
+            WEZTERM_EXECUTABLE KITTY_WINDOW_ID WT_SESSION TERM_PROGRAM \
+            TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION
+        export TERM=xterm-kitty TERM_PROGRAM=kitty KITTY_WINDOW_ID=1 COLORTERM=truecolor
         export "${pty_env[@]}"
         run_storm_pty "$output_file" "$E2E_HARNESS_BIN"
     ); then
         log_error "PTY execution failed for storm_$pattern"
+        pty_ok=0
     fi
 
     local end_ms
@@ -442,6 +497,9 @@ run_storm_scenario() {
 
     # Artifact checks
     local outcome="pass"
+    if [[ "$pty_ok" -ne 1 || ! -s "$output_file" ]]; then
+        outcome="fail"
+    fi
 
     # Check for ghosting
     local ghost_count
@@ -567,6 +625,19 @@ except Exception:
 start = time.monotonic()
 deadline = start + timeout
 
+def _preexec_setup_controlling_tty() -> None:
+    try:
+        os.setsid()
+    except Exception:
+        pass
+    try:
+        import fcntl
+        import termios
+
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    except Exception:
+        pass
+
 proc = subprocess.Popen(
     cmd,
     stdin=slave_fd,
@@ -574,7 +645,8 @@ proc = subprocess.Popen(
     stderr=slave_fd,
     close_fds=True,
     env=os.environ.copy(),
-    start_new_session=True,
+    start_new_session=False,
+    preexec_fn=_preexec_setup_controlling_tty,
 )
 slave_fd_open = slave_fd
 

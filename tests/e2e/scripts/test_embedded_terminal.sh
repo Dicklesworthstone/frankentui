@@ -72,14 +72,20 @@ jsonl_log() {
     shift 2
     local ts
     ts="$(date -Iseconds)"
-    printf '{\"ts\":\"%s\",\"event\":\"%s\",\"test\":\"%s\"' "$ts" "$event" "$test_name"
-    while [[ $# -gt 0 ]]; do
-        local key="$1"
-        local val="$2"
-        shift 2
-        printf ',%s' "$(jq -n --arg k "$key" --arg v "$val" '{($k):$v}' | sed 's/[{}]//g')"
-    done
-    printf '}\n' >> "$E2E_JSONL_LOG"
+    {
+        printf '{"ts":"%s","event":"%s","test":"%s"' "$ts" "$event" "$test_name"
+        while [[ $# -gt 0 ]]; do
+            local key="$1"
+            local val="$2"
+            shift 2
+            local pair
+            pair="$(jq -cn --arg k "$key" --arg v "$val" '{($k):$v}')"
+            pair="${pair#\{}"
+            pair="${pair%\}}"
+            printf ',%s' "$pair"
+        done
+        printf '}\n'
+    } >> "$E2E_JSONL_LOG"
 }
 
 skip_case() {

@@ -99,6 +99,13 @@ PY
 
 # Run the playground with a timed input sequence; sets CANONICAL to the final
 # screen text. $1 case name, $2 PTY_SEND_SEQUENCE JSON.
+# Isolate a clean modern terminal profile so inherited host markers
+# (`TERM=dumb`, `WEZTERM_*`, `TMUX*`, etc.) cannot suppress mouse mode tracking.
+unset NO_COLOR FTUI_TEST_PROFILE TMUX TMUX_PANE STY ZELLIJ ZELLIJ_SESSION_NAME \
+    WEZTERM_UNIX_SOCKET WEZTERM_PANE WEZTERM_EXECUTABLE KITTY_WINDOW_ID \
+    WT_SESSION TERM_PROGRAM TERM_PROGRAM_VERSION LC_TERMINAL LC_TERMINAL_VERSION
+export TERM=xterm-256color COLORTERM=truecolor
+
 run_playground() {
     local name="$1" sequence="$2" exit_ms="${3:-3500}"
     local output_file="$E2E_LOG_DIR/${name}.pty"

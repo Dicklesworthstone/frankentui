@@ -516,7 +516,7 @@ try:
                         readiness_tail = b""
                     else:
                         readiness_tail = readiness[-(len(send_after_output) - 1):] if len(send_after_output) > 1 else b""
-                if os.environ.get("PTY_ANSWER_CPR") == "1" and b"\x1b[6n" in chunk:
+                if os.environ.get("PTY_ANSWER_CPR") == "1" and b"\x1b[6n" in (bytes(captured[-3:]) + chunk):
                     import re
                     cpr_row = max(1, rows - 3)
                     m = re.findall(rb"\x1b\[1;([0-9]+)r", bytes(captured[-256:]) + chunk)
