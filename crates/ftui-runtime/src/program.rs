@@ -71,6 +71,7 @@ use crate::voi_sampling::{VoiConfig, VoiSampler};
 use crate::{BucketKey, ConformalConfig, ConformalPrediction, ConformalPredictor, ConformalStatus};
 #[cfg(feature = "asupersync-executor")]
 use asupersync::runtime::{BlockingTaskHandle, Runtime as AsupersyncRuntime, RuntimeBuilder};
+use ftui_a11y::preferences::AccessibilityPreferences;
 use ftui_a11y::tree::{A11yTree, A11yTreeBuilder, ScreenReaderAnnouncement, ScreenReaderPolicy};
 use ftui_backend::{BackendEventSource, BackendFeatures, BackendPresenter};
 use ftui_core::event::{
@@ -3340,6 +3341,11 @@ pub struct ProgramConfig {
     /// local announcements. `None` (the default) collects nothing and adds
     /// no per-frame work.
     pub accessibility: Option<ScreenReaderPolicy>,
+    /// Host accessibility preferences (reduced motion, high contrast, forced
+    /// colors). When `reduced_motion` is enabled, motion-like live-region
+    /// announcements are coalesced and assertive live updates are downgraded
+    /// to polite via [`ftui_a11y::MotionProfile::filter_announcements`].
+    pub a11y_preferences: AccessibilityPreferences,
     /// Include announcement text in the explicitly configured evidence sink.
     ///
     /// Defaults to `false`: evidence rows contain `"text": null`. Enable only
@@ -3438,6 +3444,7 @@ impl Default for ProgramConfig {
             inline_auto_remeasure: None,
             gestures: None,
             accessibility: None,
+            a11y_preferences: AccessibilityPreferences::none(),
             accessibility_evidence_text: false,
             widget_refresh: WidgetRefreshConfig::default(),
             effect_queue: EffectQueueConfig::default(),
@@ -3535,6 +3542,14 @@ impl ProgramConfig {
     #[must_use]
     pub fn with_accessibility_evidence_text(mut self, include_text: bool) -> Self {
         self.accessibility_evidence_text = include_text;
+        self
+    }
+
+    /// Configure host accessibility preferences (reduced motion, high contrast,
+    /// forced colors). See [`Self::a11y_preferences`].
+    #[must_use]
+    pub fn with_a11y_preferences(mut self, preferences: AccessibilityPreferences) -> Self {
+        self.a11y_preferences = preferences;
         self
     }
 
@@ -5599,6 +5614,8 @@ pub struct Program<
     event_coalescer: Option<ftui_core::event_coalescer::EventCoalescer>,
     /// Screen-reader policy when `ProgramConfig::accessibility` is set.
     a11y_policy: Option<ScreenReaderPolicy>,
+    /// Host accessibility preferences (reduced motion, high contrast, forced colors).
+    a11y_preferences: AccessibilityPreferences,
     /// Explicit content capture policy for accessibility evidence only.
     a11y_evidence_text: bool,
     /// Accessibility tree built from the last rendered frame.
@@ -5878,6 +5895,7 @@ impl<M: Model> Program<M, CrosstermEventSource, TerminalPresenter<Stdout>> {
             tick_count: 0,
             widget_signals: Vec::new(),
             a11y_policy: config.accessibility,
+            a11y_preferences: config.a11y_preferences,
             a11y_evidence_text: config.accessibility_evidence_text,
             a11y_tree: None,
             a11y_order: Vec::new(),
@@ -6097,6 +6115,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             tick_count: 0,
             widget_signals: Vec::new(),
             a11y_policy: config.accessibility,
+            a11y_preferences: config.a11y_preferences,
             a11y_evidence_text: config.accessibility_evidence_text,
             a11y_tree: None,
             a11y_order: Vec::new(),
@@ -8490,7 +8509,11 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             .take()
             .unwrap_or_else(|| A11yTreeBuilder::new().build());
         let diff = tree.diff(&previous);
-        let announcements = diff.screen_reader_announcements(&tree, policy);
+        let raw_announcements = diff.screen_reader_announcements(&tree, policy);
+        let announcements = self
+            .a11y_preferences
+            .motion_profile()
+            .filter_announcements(&raw_announcements);
 
         if !diff.is_empty() {
             tracing::debug!(
@@ -8614,6 +8637,18 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
     #[must_use]
     pub fn accessibility_announcements(&self) -> &[ScreenReaderAnnouncement] {
         &self.a11y_announcements
+    }
+
+    /// Update host accessibility preferences at runtime (reduced motion, high
+    /// contrast, forced colors).
+    pub fn set_a11y_preferences(&mut self, preferences: AccessibilityPreferences) {
+        self.a11y_preferences = preferences;
+    }
+
+    /// Active host accessibility preferences.
+    #[must_use]
+    pub const fn a11y_preferences(&self) -> AccessibilityPreferences {
+        self.a11y_preferences
     }
 
     /// Indented, one-node-per-line dump of the last accessibility tree in
@@ -13932,6 +13967,7 @@ mod tests {
             tick_count: 0,
             widget_signals: Vec::new(),
             a11y_policy: config.accessibility,
+            a11y_preferences: config.a11y_preferences,
             a11y_evidence_text: config.accessibility_evidence_text,
             a11y_tree: None,
             a11y_order: Vec::new(),
@@ -23107,5 +23143,51 @@ mod tests {
             "fairness guard yield must return true so main loop renders queued input feedback"
         );
         assert!(program.resize_coalescer.has_pending());
+    }
+
+    #[test]
+    fn program_a11y_preferences_reduced_motion_downgrades_assertive_live_updates() {
+        use ftui_a11y::node::{A11yNodeInfo, A11yRole, LiveRegion};
+
+        struct LiveModel;
+
+        impl Model for LiveModel {
+            type Message = TestMsg;
+
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                Cmd::none()
+            }
+
+            fn view(&self, frame: &mut Frame) {
+                frame.push_a11y(
+                    A11yNodeInfo::new(
+                        1,
+                        A11yRole::Label,
+                        ftui_core::geometry::Rect::new(0, 0, 12, 1),
+                    )
+                    .with_name("Uploading 42%")
+                    .with_live_region(LiveRegion::Assertive),
+                );
+            }
+        }
+
+        let config = ProgramConfig::default()
+            .with_accessibility(ScreenReaderPolicy::default())
+            .with_a11y_preferences(AccessibilityPreferences {
+                reduced_motion: true,
+                high_contrast: false,
+                forced_colors: false,
+            });
+        let mut program = headless_program_with_config(LiveModel, config);
+        assert!(program.a11y_preferences().reduced_motion);
+
+        program.render_frame().expect("render_frame");
+        let announcements = program.accessibility_announcements();
+        assert_eq!(announcements.len(), 1);
+        assert_eq!(
+            announcements[0].urgency,
+            LiveRegion::Polite,
+            "reduced_motion preference must downgrade assertive live-region announcements to polite"
+        );
     }
 }

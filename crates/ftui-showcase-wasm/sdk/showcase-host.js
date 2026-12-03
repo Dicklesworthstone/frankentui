@@ -18,8 +18,8 @@ export const STYLE_FLAGS = Object.freeze({
   UNDERLINE: 1 << 3,
   BLINK: 1 << 4,
   INVERSE: 1 << 5,
-  HIDDEN: 1 << 6,
-  STRIKETHROUGH: 1 << 7,
+  STRIKETHROUGH: 1 << 6,
+  HIDDEN: 1 << 7,
 });
 
 export const STYLE_CLASSES = Object.freeze([
@@ -29,8 +29,8 @@ export const STYLE_CLASSES = Object.freeze([
   [STYLE_FLAGS.UNDERLINE, "ftui-underline"],
   [STYLE_FLAGS.BLINK, "ftui-blink"],
   [STYLE_FLAGS.INVERSE, "ftui-inverse"],
-  [STYLE_FLAGS.HIDDEN, "ftui-hidden"],
   [STYLE_FLAGS.STRIKETHROUGH, "ftui-strikethrough"],
+  [STYLE_FLAGS.HIDDEN, "ftui-hidden"],
 ]);
 
 /**

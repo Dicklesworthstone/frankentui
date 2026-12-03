@@ -460,6 +460,11 @@ impl WebPresenter {
         &mut self.links
     }
 
+    /// Mutably access both the grapheme pool and link registry simultaneously.
+    pub fn pool_and_links_mut(&mut self) -> (&mut GraphemePool, &mut LinkRegistry) {
+        (&mut self.pool, &mut self.links)
+    }
+
     /// Current width of the presenter.
     #[must_use]
     pub const fn width(&self) -> u16 {

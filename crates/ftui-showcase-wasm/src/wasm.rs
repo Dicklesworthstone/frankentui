@@ -599,6 +599,41 @@ impl ShowcaseRunner {
         self.inner.set_accessibility_enabled(enabled);
     }
 
+    /// Update host accessibility preferences from browser media queries
+    /// (`prefers-reduced-motion`, `prefers-contrast: more`, `forced-colors: active`).
+    #[wasm_bindgen(js_name = setAccessibilityPreferences)]
+    pub fn set_accessibility_preferences(
+        &mut self,
+        reduced_motion: bool,
+        high_contrast: bool,
+        forced_colors: bool,
+    ) {
+        self.inner
+            .set_accessibility_preferences(reduced_motion, high_contrast, forced_colors);
+    }
+
+    /// Drain pending clipboard requests emitted by the showcase model.
+    ///
+    /// Returns `Array<{ kind: "set", text: string } | { kind: "get" }>`.
+    #[wasm_bindgen(js_name = takeClipboardRequests)]
+    pub fn take_clipboard_requests(&mut self) -> Array {
+        let arr = Array::new();
+        for request in self.inner.take_clipboard_requests() {
+            let obj = Object::new();
+            match request {
+                ftui_web::step_program::ClipboardRequest::Set(text) => {
+                    set_js(&obj, "kind", JsValue::from_str("set"));
+                    set_js(&obj, "text", JsValue::from_str(&text));
+                }
+                ftui_web::step_program::ClipboardRequest::Get => {
+                    set_js(&obj, "kind", JsValue::from_str("get"));
+                }
+            }
+            arr.push(&obj.into());
+        }
+        arr
+    }
+
     /// Read the bounded mirror and drain the latest frame's announcements.
     ///
     /// Returns schema-v1 JSON with lossless string frame/node IDs. Read after

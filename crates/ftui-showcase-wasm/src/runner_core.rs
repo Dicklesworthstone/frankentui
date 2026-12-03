@@ -206,6 +206,31 @@ impl RunnerCore {
             .set_accessibility_policy(enabled.then(Default::default));
     }
 
+    /// Update host accessibility preferences from browser media-query flags
+    /// (`prefers-reduced-motion`, `prefers-contrast: more`, `forced-colors: active`).
+    pub fn set_accessibility_preferences(
+        &mut self,
+        reduced_motion: bool,
+        high_contrast: bool,
+        forced_colors: bool,
+    ) {
+        self.inner.set_a11y_preferences(
+            ftui_web::step_program::AccessibilityPreferences::from_media_queries(
+                reduced_motion,
+                high_contrast,
+                forced_colors,
+            ),
+        );
+    }
+
+    /// Active host accessibility preferences.
+    #[must_use]
+    pub const fn accessibility_preferences(
+        &self,
+    ) -> ftui_web::step_program::AccessibilityPreferences {
+        self.inner.a11y_preferences()
+    }
+
     /// Export the latest bounded text mirror and drain that frame's speech.
     ///
     /// This is the local text-bridge channel, not telemetry or a full native
@@ -1019,9 +1044,11 @@ impl RunnerCore {
                 self.clear_transient_pane_interaction_state();
             }
             PaneDragResizeEffect::Canceled { .. } => {
-                if self.rollback_active_gesture_mutations() {
-                    self.clear_transient_pane_interaction_state();
-                }
+                // Capture has already ended in the state machine; always clear
+                // transient interaction state even if timeline rollback fails so
+                // future drags are never permanently locked out.
+                let _ = self.rollback_active_gesture_mutations();
+                self.clear_transient_pane_interaction_state();
             }
             PaneDragResizeEffect::Noop { .. }
             | PaneDragResizeEffect::Armed { .. }
@@ -2240,5 +2267,76 @@ mod tests {
             target.state,
             ftui_demo_showcase::pane_interaction::PaneSplitterVisualState::Idle
         ));
+    }
+
+    #[test]
+    fn canceled_pane_gesture_clears_transient_state_even_when_rollback_fails() {
+        let mut runner = RunnerCore::new(100, 32);
+        runner.init();
+
+        let splitters = runner.pane_splitter_primitives();
+        let (x, y) = splitters
+            .iter()
+            .find_map(|splitter| {
+                let x = splitter
+                    .rail_rect
+                    .x
+                    .saturating_add(splitter.rail_rect.width / 2);
+                let y = splitter
+                    .rail_rect
+                    .y
+                    .saturating_add(splitter.rail_rect.height / 2);
+                let pointer = PanePointerPosition::new(i32::from(x), i32::from(y));
+                runner
+                    .pointer_down_context_at(pointer)
+                    .filter(|context| matches!(context.mode, PaneGestureMode::Resize(_)))
+                    .map(|_| (x, y))
+            })
+            .expect("expected splitter center to resolve a resize context");
+
+        let down = runner.pane_pointer_down_at(
+            55,
+            PanePointerButton::Primary,
+            i32::from(x),
+            i32::from(y),
+            PaneModifierSnapshot::default(),
+        );
+        assert!(down.accepted());
+        assert!(runner.active_gesture.is_some());
+
+        // Force rollback_active_gesture_mutations() to fail with an out-of-range cursor.
+        runner.gesture_timeline_cursor_start = Some(usize::MAX);
+        let canceled = runner.pane_pointer_cancel(Some(55));
+        assert!(canceled.accepted());
+        assert!(
+            runner.active_gesture.is_none(),
+            "Canceled gesture must clear active_gesture even when rollback fails"
+        );
+        assert!(runner.gesture_timeline_cursor_start.is_none());
+        assert_eq!(runner.preview_state, PanePreviewState::default());
+
+        // Subsequent drag must still be accepted cleanly.
+        let retry = runner.pane_pointer_down_at(
+            56,
+            PanePointerButton::Primary,
+            i32::from(x),
+            i32::from(y),
+            PaneModifierSnapshot::default(),
+        );
+        assert!(retry.accepted());
+    }
+
+    #[test]
+    fn accessibility_preferences_update_runner_state() {
+        let mut runner = RunnerCore::new(80, 24);
+        assert_eq!(
+            runner.accessibility_preferences(),
+            ftui_web::step_program::AccessibilityPreferences::none()
+        );
+        runner.set_accessibility_preferences(true, false, true);
+        let prefs = runner.accessibility_preferences();
+        assert!(prefs.reduced_motion);
+        assert!(prefs.forced_colors);
+        assert!(prefs.contrast_profile().high_contrast);
     }
 }

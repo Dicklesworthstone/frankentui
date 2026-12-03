@@ -1352,7 +1352,8 @@ fn parse_trace_line(line: &str, line_num: usize) -> Result<TraceRecord, TracePar
             let cols = extract_u16(line, "cols").ok_or_else(|| err("missing cols"))?;
             let rows = extract_u16(line, "rows").ok_or_else(|| err("missing rows"))?;
             let profile = extract_str(line, "profile")
-                .map(|s| s.to_string())
+                .map(|s| json_unescape(s).map_err(|e| err(&e)))
+                .transpose()?
                 .unwrap_or_else(|| "modern".to_string());
             Ok(TraceRecord::Header {
                 seed,
@@ -3575,5 +3576,19 @@ mod tests {
             message: "bad field".to_string(),
         };
         assert_eq!(e.to_string(), "line 5: bad field");
+    }
+
+    #[test]
+    fn header_profile_round_trips_escaped_json_characters() {
+        let raw_profile = "web-\"strict\"\\v2\tline\nend";
+        let header = TraceRecord::Header {
+            seed: 42,
+            cols: 80,
+            rows: 24,
+            profile: raw_profile.to_string(),
+        };
+        let line = header.to_jsonl();
+        let parsed = SessionTrace::from_jsonl(&line).expect("parse header with escaped profile");
+        assert_eq!(parsed.records, vec![header]);
     }
 }

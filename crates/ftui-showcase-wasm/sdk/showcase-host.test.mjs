@@ -243,6 +243,36 @@ test("decodes_cells_and_spans", () => {
   });
 });
 
+test("style_flags_match_ftui_render_bit_positions", () => {
+  // Exact bit layout of ftui_render::cell::StyleFlags:
+  // bit 0 BOLD, bit 1 DIM, bit 2 ITALIC, bit 3 UNDERLINE,
+  // bit 4 BLINK, bit 5 REVERSE/INVERSE, bit 6 STRIKETHROUGH, bit 7 HIDDEN.
+  assert.equal(STYLE_FLAGS.BOLD, 0b0000_0001);
+  assert.equal(STYLE_FLAGS.DIM, 0b0000_0010);
+  assert.equal(STYLE_FLAGS.ITALIC, 0b0000_0100);
+  assert.equal(STYLE_FLAGS.UNDERLINE, 0b0000_1000);
+  assert.equal(STYLE_FLAGS.BLINK, 0b0001_0000);
+  assert.equal(STYLE_FLAGS.INVERSE, 0b0010_0000);
+  assert.equal(STYLE_FLAGS.STRIKETHROUGH, 0b0100_0000);
+  assert.equal(STYLE_FLAGS.HIDDEN, 0b1000_0000);
+
+  const grid = createGridState(2, 1);
+  const batch = {
+    spans: new Uint32Array([0, 2]),
+    cells: new Uint32Array([
+      0x000000ff, 0xffffffff, 0x53, 1 << 6, // STRIKETHROUGH
+      0x000000ff, 0xffffffff, 0x48, 1 << 7, // HIDDEN
+    ]),
+  };
+  applyPatchesToGrid(grid, batch);
+  assert.deepEqual(grid.cells[0].classes, ["ftui-strikethrough"]);
+  assert.deepEqual(grid.cells[1].classes, ["ftui-hidden"]);
+  logCase("style_flags_match_ftui_render_bit_positions", "pass", {
+    strikeBit: STYLE_FLAGS.STRIKETHROUGH,
+    hiddenBit: STYLE_FLAGS.HIDDEN,
+  });
+});
+
 test("encodes_key_event_per_contract", () => {
   const plainA = encodeKeyEvent({ key: "a", ctrlKey: false, repeat: false }, "down");
   assert.equal(

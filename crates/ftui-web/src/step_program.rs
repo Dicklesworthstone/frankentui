@@ -50,6 +50,7 @@
 use core::time::Duration;
 use std::sync::Arc;
 
+pub use ftui_a11y::preferences::AccessibilityPreferences;
 use ftui_a11y::tree::{
     A11yTree, A11yTreeBuilder, ScreenReaderAnnouncement, ScreenReaderAnnouncements,
     ScreenReaderMirror, ScreenReaderPolicy,
@@ -129,7 +130,6 @@ struct GeometryTransition {
 pub struct StepProgram<M: Model> {
     model: M,
     backend: WebBackend,
-    pool: GraphemePool,
     running: bool,
     initialized: bool,
     shutdown_called: bool,
@@ -150,6 +150,8 @@ pub struct StepProgram<M: Model> {
     clipboard_requests: Vec<ftui_runtime::program::ClipboardRequest>,
     /// Opt-in, local accessibility channel. No builder is allocated when off.
     accessibility: Option<ScreenReaderPolicy>,
+    /// Host accessibility preferences (reduced motion, high contrast, forced colors).
+    a11y_preferences: AccessibilityPreferences,
     a11y_tree: A11yTree,
     a11y_order: Vec<u64>,
     a11y_announcements: Vec<ScreenReaderAnnouncement>,
@@ -164,7 +166,6 @@ impl<M: Model> StepProgram<M> {
         Self {
             model,
             backend: WebBackend::new(width, height),
-            pool: GraphemePool::new(),
             running: true,
             initialized: false,
             shutdown_called: false,
@@ -182,6 +183,7 @@ impl<M: Model> StepProgram<M> {
             pending_geometry_transition: None,
             clipboard_requests: Vec::new(),
             accessibility: None,
+            a11y_preferences: AccessibilityPreferences::none(),
             a11y_tree: A11yTree::empty(),
             a11y_order: Vec::new(),
             a11y_announcements: Vec::new(),
@@ -195,17 +197,18 @@ impl<M: Model> StepProgram<M> {
         let (raw_width, raw_height) = backend.events_mut().size().unwrap_or((80, 24));
         let (width, height) = clamp_terminal_size(raw_width, raw_height);
         backend.events_mut().set_size(width, height);
+        backend.presenter_mut().resize(width, height);
+        let initial_clock = backend.clock.now_mono();
         Self {
             model,
             backend,
-            pool: GraphemePool::new(),
             running: true,
             initialized: false,
             shutdown_called: false,
             dirty: true,
             frame_idx: 0,
             tick_rate: None,
-            last_tick: Duration::ZERO,
+            last_tick: initial_clock,
             tick_count: 0,
             tick_strategy: None,
             last_active_screen_for_strategy: None,
@@ -216,6 +219,7 @@ impl<M: Model> StepProgram<M> {
             pending_geometry_transition: None,
             clipboard_requests: Vec::new(),
             accessibility: None,
+            a11y_preferences: AccessibilityPreferences::none(),
             a11y_tree: A11yTree::empty(),
             a11y_order: Vec::new(),
             a11y_announcements: Vec::new(),
@@ -262,6 +266,25 @@ impl<M: Model> StepProgram<M> {
     pub fn with_accessibility(mut self, policy: ScreenReaderPolicy) -> Self {
         self.set_accessibility_policy(Some(policy));
         self
+    }
+
+    /// Configure host accessibility preferences (reduced motion, high contrast,
+    /// forced colors).
+    #[must_use]
+    pub fn with_a11y_preferences(mut self, preferences: AccessibilityPreferences) -> Self {
+        self.a11y_preferences = preferences;
+        self
+    }
+
+    /// Update host accessibility preferences at runtime.
+    pub fn set_a11y_preferences(&mut self, preferences: AccessibilityPreferences) {
+        self.a11y_preferences = preferences;
+    }
+
+    /// Active host accessibility preferences.
+    #[must_use]
+    pub const fn a11y_preferences(&self) -> AccessibilityPreferences {
+        self.a11y_preferences
     }
 
     /// Enable, update, or disable accessibility collection at runtime.
@@ -589,11 +612,11 @@ impl<M: Model> StepProgram<M> {
             // execute to completion (matching native `Program::shutdown_once`).
             self.running = true;
             self.execute_cmd(shutdown_cmd);
+            if let Some(ref mut strategy) = self.tick_strategy {
+                strategy.shutdown();
+            }
         }
         self.running = false;
-        if let Some(ref mut strategy) = self.tick_strategy {
-            strategy.shutdown();
-        }
     }
 
     /// Read the captured outputs without consuming them.
@@ -648,7 +671,7 @@ impl<M: Model> StepProgram<M> {
 
     /// Access the grapheme pool (needed for deterministic checksumming).
     pub fn pool(&self) -> &GraphemePool {
-        &self.pool
+        self.backend.presenter().pool()
     }
 
     // --- Private helpers ---
@@ -682,11 +705,17 @@ impl<M: Model> StepProgram<M> {
         self.last_active_screen_for_strategy = Some(current_active);
     }
 
-    fn handle_event(&mut self, event: Event) {
-        if let Event::Resize { width, height } = &event {
+    fn handle_event(&mut self, mut event: Event) {
+        if let Event::Resize { width, height } = &mut event {
+            let (clamped_width, clamped_height) = clamp_terminal_size(*width, *height);
+            *width = clamped_width;
+            *height = clamped_height;
             let (prev_width, prev_height) = (self.width, self.height);
-            self.width = *width;
-            self.height = *height;
+            self.width = clamped_width;
+            self.height = clamped_height;
+            self.backend
+                .presenter_mut()
+                .resize(clamped_width, clamped_height);
             // Invalidate diff baseline for every resize signal.
             // Host-side fit/DPR/zoom transitions can require a repaint boundary
             // even when cols/rows remain numerically unchanged.
@@ -694,8 +723,8 @@ impl<M: Model> StepProgram<M> {
             self.pending_geometry_transition = Some(GeometryTransition {
                 from_cols: prev_width,
                 from_rows: prev_height,
-                to_cols: *width,
-                to_rows: *height,
+                to_cols: clamped_width,
+                to_rows: clamped_height,
             });
         }
         let msg = M::Message::from(event);
@@ -732,9 +761,22 @@ impl<M: Model> StepProgram<M> {
             self.dbl_buf.as_mut().unwrap().current_mut(),
             Buffer::new(1, 1),
         );
+        // Retain link IDs still referenced by the previous diff baseline (no-op
+        // for unmanaged registries; bounds slot reuse for managed registries).
+        if full_repaint {
+            self.backend.presenter_mut().links_mut().begin_frame(&[]);
+        } else {
+            let prev = self.dbl_buf.as_ref().unwrap().previous();
+            self.backend
+                .presenter_mut()
+                .links_mut()
+                .begin_frame(&[prev]);
+        }
         let mut a11y_builder = self.accessibility.map(|_| A11yTreeBuilder::new());
         let (rendered_buffer, a11y_order) = {
-            let mut frame = Frame::from_buffer(render_buf, &mut self.pool);
+            let (pool, links) = self.backend.presenter_mut().pool_and_links_mut();
+            let mut frame = Frame::from_buffer(render_buf, pool);
+            frame.set_links(links);
             if let Some(builder) = a11y_builder.as_mut() {
                 frame.set_a11y(builder);
             }
@@ -770,17 +812,26 @@ impl<M: Model> StepProgram<M> {
         self.frame_idx += 1;
 
         // Periodic grapheme-pool GC. Destructure to satisfy the borrow
-        // checker: pool and dbl_buf are disjoint fields.
+        // checker: backend and dbl_buf are disjoint fields.
         if self.frame_idx.is_multiple_of(POOL_GC_INTERVAL_FRAMES) {
-            let Self { dbl_buf, pool, .. } = self;
+            let Self {
+                dbl_buf, backend, ..
+            } = self;
             let dbl = dbl_buf.as_ref().unwrap();
-            pool.gc(&[dbl.current(), dbl.previous()]);
+            backend
+                .presenter_mut()
+                .pool_mut()
+                .gc(&[dbl.current(), dbl.previous()]);
         }
 
         if let (Some(tree), Some(policy)) = (a11y_tree, self.accessibility) {
             let diff = tree.diff(&self.a11y_tree);
             let changed = !diff.is_empty();
-            let batch = diff.screen_reader_announcements(&tree, policy);
+            let raw_batch = diff.screen_reader_announcements(&tree, policy);
+            let batch = self
+                .a11y_preferences
+                .motion_profile()
+                .filter_announcements(&raw_batch);
             self.a11y_tree = tree;
             self.a11y_order = a11y_order;
             self.a11y_announcements = batch.announcements;
@@ -880,6 +931,7 @@ impl<M: Model> StepProgram<M> {
             }
             Cmd::Tick(duration) => {
                 self.tick_rate = Some(duration);
+                self.last_tick = self.backend.clock.now_mono();
             }
             Cmd::Log { text, mode } => {
                 let text = ftui_render::sanitize::sanitize_with(&text, mode);
@@ -2025,5 +2077,232 @@ mod tests {
         );
         prog.shutdown();
         assert_eq!(prog.model().shutdown_calls, 1);
+    }
+
+    #[test]
+    fn presenter_pool_links_and_dimensions_are_wired_through_step_program() {
+        struct LinkAndGraphemeModel {
+            registered_id: std::cell::Cell<u32>,
+        }
+
+        impl Model for LinkAndGraphemeModel {
+            type Message = Event;
+
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                Cmd::none()
+            }
+
+            fn view(&self, frame: &mut Frame) {
+                let id = frame.register_link("https://frankentui.dev");
+                self.registered_id.set(id);
+                let gid = frame.intern_with_width("👨‍👩‍👧‍👦", 2);
+                frame.buffer.set_raw(
+                    0,
+                    0,
+                    Cell::new(ftui_render::cell::CellContent::from_grapheme(gid)).with_attrs(
+                        ftui_render::cell::CellAttrs::new(
+                            ftui_render::cell::StyleFlags::empty(),
+                            id,
+                        ),
+                    ),
+                );
+            }
+        }
+
+        // Start with mismatched backend presenter/event sizes to verify with_backend syncs them.
+        let mut backend = WebBackend::new(80, 24);
+        backend.events_mut().set_size(12, 4);
+        let mut prog = StepProgram::with_backend(
+            LinkAndGraphemeModel {
+                registered_id: std::cell::Cell::new(0),
+            },
+            backend,
+        );
+        assert_eq!(prog.backend().presenter().width(), 12);
+        assert_eq!(prog.backend().presenter().height(), 4);
+
+        prog.init().unwrap();
+        let link_id = prog.model().registered_id.get();
+        assert_ne!(
+            link_id, 0,
+            "Frame::register_link must bind to WebPresenter::links"
+        );
+        assert_eq!(
+            prog.backend().presenter().links().get(link_id),
+            Some("https://frankentui.dev")
+        );
+        // The interned grapheme lives in WebPresenter's pool and matches StepProgram::pool().
+        let cell = prog
+            .outputs()
+            .last_buffer
+            .as_ref()
+            .unwrap()
+            .get(0, 0)
+            .unwrap();
+        let gid = cell.content.grapheme_id().expect("grapheme cell");
+        assert_eq!(prog.pool().get(gid), Some("👨‍👩‍👧‍👦"));
+        assert_eq!(prog.backend().presenter().pool().get(gid), Some("👨‍👩‍👧‍👦"));
+        // Encoded patch attrs also carry the non-zero link_id in bits 8..31.
+        let patch_cell = &prog.outputs().last_patches[0].cells[0];
+        assert_eq!(patch_cell.attrs >> 8, link_id);
+
+        // Resizing updates WebPresenter's recorded dimensions too.
+        prog.resize(30, 9).unwrap();
+        prog.step().unwrap();
+        assert_eq!(prog.backend().presenter().width(), 30);
+        assert_eq!(prog.backend().presenter().height(), 9);
+    }
+
+    #[test]
+    fn cmd_tick_enabled_mid_session_waits_full_interval() {
+        struct LateTickModel {
+            ticks: u32,
+        }
+
+        impl Model for LateTickModel {
+            type Message = Event;
+
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                match msg {
+                    Event::Key(k) if k.code == KeyCode::Char('t') => {
+                        Cmd::tick(Duration::from_millis(100))
+                    }
+                    Event::Tick => {
+                        self.ticks += 1;
+                        Cmd::none()
+                    }
+                    _ => Cmd::none(),
+                }
+            }
+
+            fn view(&self, _frame: &mut Frame) {}
+        }
+
+        let mut prog = StepProgram::new(LateTickModel { ticks: 0 }, 20, 5);
+        prog.init().unwrap();
+
+        // Advance time well past 100ms before ticks are ever enabled.
+        prog.advance_time(Duration::from_millis(500));
+        prog.push_event(Event::Key(KeyEvent::new(KeyCode::Char('t'))))
+            .unwrap();
+        prog.step().unwrap();
+        assert_eq!(
+            prog.model().ticks,
+            0,
+            "enabling Cmd::Tick at t=500ms must not fire an immediate retroactive tick"
+        );
+
+        // 50ms later is still before the first 100ms tick interval.
+        prog.advance_time(Duration::from_millis(50));
+        prog.step().unwrap();
+        assert_eq!(prog.model().ticks, 0);
+
+        // Another 50ms reaches t=600ms (100ms after enabling) and fires once.
+        prog.advance_time(Duration::from_millis(50));
+        prog.step().unwrap();
+        assert_eq!(prog.model().ticks, 1);
+    }
+
+    #[test]
+    fn shutdown_calls_tick_strategy_shutdown_at_most_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStrategy {
+            shutdowns: Arc<AtomicUsize>,
+        }
+
+        impl TickStrategy for CountingStrategy {
+            fn should_tick(
+                &mut self,
+                _screen_id: &str,
+                _tick_count: u64,
+                _active_screen: &str,
+            ) -> TickDecision {
+                TickDecision::Skip
+            }
+
+            fn shutdown(&mut self) {
+                self.shutdowns.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn name(&self) -> &str {
+                "Counting"
+            }
+        }
+
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let mut prog =
+            StepProgram::new(new_counter(0), 20, 5).with_tick_strategy(CountingStrategy {
+                shutdowns: Arc::clone(&shutdowns),
+            });
+        prog.init().unwrap();
+        prog.execute_cmd(Cmd::quit());
+        assert_eq!(shutdowns.load(Ordering::Relaxed), 1);
+
+        // Second explicit shutdown (e.g. host destroy) must not re-invoke strategy.shutdown().
+        prog.shutdown();
+        prog.shutdown();
+        assert_eq!(shutdowns.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a11y_preferences_reduced_motion_downgrades_assertive_live_updates() {
+        use ftui_a11y::node::{A11yNodeInfo, A11yRole, LiveRegion};
+        use ftui_core::geometry::Rect;
+
+        struct LiveStatusModel {
+            status: String,
+        }
+
+        impl Model for LiveStatusModel {
+            type Message = Event;
+
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                if let Event::Key(k) = msg
+                    && k.code == KeyCode::Char('u')
+                {
+                    self.status = "99%".to_string();
+                }
+                Cmd::none()
+            }
+
+            fn view(&self, frame: &mut Frame) {
+                frame.push_a11y(
+                    A11yNodeInfo::new(1, A11yRole::Label, Rect::new(0, 0, 10, 1))
+                        .with_name(self.status.clone())
+                        .with_live_region(LiveRegion::Assertive),
+                );
+            }
+        }
+
+        let mut prog = StepProgram::new(
+            LiveStatusModel {
+                status: "10%".to_string(),
+            },
+            20,
+            5,
+        )
+        .with_accessibility(ScreenReaderPolicy::default())
+        .with_a11y_preferences(AccessibilityPreferences {
+            reduced_motion: true,
+            high_contrast: false,
+            forced_colors: false,
+        });
+        assert!(prog.a11y_preferences().reduced_motion);
+        prog.init().unwrap();
+        let init_batch = prog.take_accessibility_announcements();
+        assert_eq!(init_batch.announcements.len(), 1);
+        assert_eq!(
+            init_batch.announcements[0].urgency,
+            LiveRegion::Polite,
+            "reduced_motion must downgrade assertive live-region announcements to polite"
+        );
+
+        prog.push_event(Event::Key(KeyEvent::new(KeyCode::Char('u'))))
+            .unwrap();
+        prog.step().unwrap();
+        let update_batch = prog.take_accessibility_announcements();
+        assert_eq!(update_batch.announcements.len(), 1);
+        assert_eq!(update_batch.announcements[0].urgency, LiveRegion::Polite);
     }
 }
