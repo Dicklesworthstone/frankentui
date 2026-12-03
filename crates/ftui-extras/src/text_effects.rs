@@ -4538,7 +4538,9 @@ impl StyledText {
             if color.r() == 0 && color.g() == 0 && color.b() == 0 && has_fade_effect {
                 continue;
             }
-            rendered_any = true;
+            if !matches!(content.as_char(), Some(ch) if ch.is_whitespace()) {
+                rendered_any = true;
+            }
 
             // Calculate final position with offset
             let (final_x, final_y) = if has_position_effects {
@@ -11544,6 +11546,9 @@ mod preset_tests {
         let hidden = StyledText::new("Invisible")
             .effect(TextEffect::FadeIn { progress: 0.0 })
             .base_color(PackedRgba::rgb(255, 255, 255));
+        let untyped = StyledText::new("NotTypedYet")
+            .effect(TextEffect::Typewriter { visible_chars: 0.0 })
+            .base_color(PackedRgba::rgb(255, 255, 255));
         let multi = StyledMultiLine::new(vec!["Line One".to_string(), "Line Two".to_string()]);
 
         let mut pool = GraphemePool::new();
@@ -11552,6 +11557,7 @@ mod preset_tests {
         frame.set_a11y(&mut builder);
         single.render(Rect::new(0, 0, 20, 1), &mut frame);
         hidden.render(Rect::new(0, 2, 20, 1), &mut frame);
+        untyped.render(Rect::new(0, 3, 20, 1), &mut frame);
         multi.render(Rect::new(0, 4, 20, 2), &mut frame);
         frame.finish_a11y();
         let tree = builder.build();
@@ -11563,6 +11569,12 @@ mod preset_tests {
         assert!(
             !tree.nodes().any(|n| n.name.as_deref() == Some("Invisible")),
             "fully faded-out StyledText must not emit a ghost label"
+        );
+        assert!(
+            !tree
+                .nodes()
+                .any(|n| n.name.as_deref() == Some("NotTypedYet")),
+            "Typewriter with 0 visible chars must not emit a ghost label"
         );
         assert!(
             tree.nodes().any(

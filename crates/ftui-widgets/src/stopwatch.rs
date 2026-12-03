@@ -198,7 +198,11 @@ impl StatefulWidget for Stopwatch<'_> {
                     value_text: Some(formatted),
                     ..ftui_a11y::node::A11yState::default()
                 };
-                let name = self.label.filter(|s| !s.is_empty()).unwrap_or("Stopwatch");
+                let name = self
+                    .label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Stopwatch");
                 let node = ftui_a11y::node::A11yNodeInfo::new(
                     ftui_a11y::node::A11yNodeInfo::stable_id_for(
                         ftui_a11y::node::A11yRole::Label,

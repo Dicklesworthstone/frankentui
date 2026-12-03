@@ -417,10 +417,13 @@ impl<'a> Tabs<'a> {
                     ftui_a11y::node::A11yRole::TabPanel,
                     bounds,
                 );
-                if let Some(tab) = self.tabs.get(active_tab)
-                    && !tab.title().is_empty()
+                if let Some(title) = self
+                    .tabs
+                    .get(active_tab)
+                    .map(|t| t.title().trim())
+                    .filter(|s| !s.is_empty())
                 {
-                    panel = panel.with_name(tab.title());
+                    panel = panel.with_name(title);
                 }
                 frame.with_a11y_scope(panel, |frame| render_content(panel_area, frame));
                 return;

@@ -213,7 +213,11 @@ impl StatefulWidget for Timer<'_> {
                     value_text: Some(value_text),
                     ..ftui_a11y::node::A11yState::default()
                 };
-                let name = self.label.filter(|s| !s.is_empty()).unwrap_or("Timer");
+                let name = self
+                    .label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Timer");
                 let mut node = ftui_a11y::node::A11yNodeInfo::new(
                     ftui_a11y::node::A11yNodeInfo::stable_id_for(
                         ftui_a11y::node::A11yRole::Label,

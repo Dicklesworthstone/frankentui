@@ -112,7 +112,7 @@ impl Widget for Badge<'_> {
         x = draw_text_span(frame, x, y, self.label, style, max_x);
         let _ = Self::render_spaces(frame, x, y, self.pad_right, style, max_x);
 
-        if frame.a11y_enabled() && !self.label.is_empty() {
+        if frame.a11y_enabled() && !self.label.trim().is_empty() {
             let row = Rect::new(area.x, area.y, area.width, 1);
             let bounds = row.intersection(&frame.buffer.current_scissor());
             if !bounds.is_empty() {
@@ -134,7 +134,8 @@ impl ftui_a11y::Accessible for Badge<'_> {
     fn accessibility_nodes(&self, area: Rect) -> Vec<ftui_a11y::node::A11yNodeInfo> {
         use ftui_a11y::node::{A11yNodeInfo, A11yRole};
 
-        if area.is_empty() || self.label.is_empty() {
+        let label = self.label.trim();
+        if area.is_empty() || label.is_empty() {
             return Vec::new();
         }
         vec![
@@ -143,7 +144,7 @@ impl ftui_a11y::Accessible for Badge<'_> {
                 A11yRole::Label,
                 area,
             )
-            .with_name(self.label),
+            .with_name(label),
         ]
     }
 }

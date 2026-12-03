@@ -443,10 +443,10 @@ impl<W: Widget> Widget for Panel<'_, W> {
                     ftui_a11y::node::A11yRole::Group,
                     bounds,
                 );
-                if let Some(title) = self.title.filter(|s| !s.is_empty()) {
+                if let Some(title) = self.title.map(str::trim).filter(|s| !s.is_empty()) {
                     container = container.with_name(title);
                 }
-                if let Some(subtitle) = self.subtitle.filter(|s| !s.is_empty()) {
+                if let Some(subtitle) = self.subtitle.map(str::trim).filter(|s| !s.is_empty()) {
                     container = container.with_description(subtitle);
                 }
                 if content_area.is_empty() {
@@ -486,10 +486,10 @@ impl<W> ftui_a11y::Accessible for Panel<'_, W> {
             A11yRole::Group,
             area,
         );
-        if let Some(title) = self.title.filter(|s| !s.is_empty()) {
+        if let Some(title) = self.title.map(str::trim).filter(|s| !s.is_empty()) {
             node = node.with_name(title);
         }
-        if let Some(subtitle) = self.subtitle.filter(|s| !s.is_empty()) {
+        if let Some(subtitle) = self.subtitle.map(str::trim).filter(|s| !s.is_empty()) {
             node = node.with_description(subtitle);
         }
         vec![node]

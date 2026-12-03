@@ -2326,6 +2326,7 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                     let desc = self
                         .accessible_description
                         .as_deref()
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map_or_else(|| "0 items".to_string(), str::to_string);
                     let root = ftui_a11y::node::A11yNodeInfo::new(
@@ -2335,6 +2336,7 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                     )
                     .with_name(
                         self.accessible_name
+                            .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .unwrap_or("VirtualizedList"),
                     )
@@ -2422,6 +2424,7 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                 let desc = self
                     .accessible_description
                     .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| format!("{total_items} items"), str::to_string);
                 let root = ftui_a11y::node::A11yNodeInfo::new(
@@ -2431,6 +2434,7 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                 )
                 .with_name(
                     self.accessible_name
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("VirtualizedList"),
                 )
@@ -2517,6 +2521,7 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                     let logical_idx = self.items[idx].accessible_index(idx);
                     let label = self.items[idx]
                         .accessible_label()
+                        .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("Item {}", logical_idx + 1));
                     let mut item_node = ftui_a11y::node::A11yNodeInfo::new(
@@ -2708,6 +2713,7 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
                 let desc = self
                     .accessible_description
                     .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| format!("{total_items} items"), str::to_string);
                 let root = ftui_a11y::node::A11yNodeInfo::new(
@@ -2717,6 +2723,7 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
                 )
                 .with_name(
                     self.accessible_name
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("VirtualizedList"),
                 )
@@ -2753,6 +2760,7 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
                     let logical_idx = self.items[idx].accessible_index(idx);
                     let label = self.items[idx]
                         .accessible_label()
+                        .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("Item {}", logical_idx + 1));
                     let mut item_node = ftui_a11y::node::A11yNodeInfo::new(
