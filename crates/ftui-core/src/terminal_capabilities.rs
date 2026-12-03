@@ -1129,7 +1129,7 @@ impl TerminalCapabilities {
                 }));
 
         // OSC 8 hyperlinks detection
-        let osc8_hyperlinks = !env.no_color && !is_dumb && is_modern_terminal;
+        let osc8_hyperlinks = !env.no_color && !is_dumb && (is_modern_terminal || is_kitty);
 
         // Scroll region support (broadly available except dumb)
         let scroll_region = !is_dumb;
@@ -3157,6 +3157,28 @@ mod tests {
         for h in readers {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn kitty_window_id_enables_osc8_hyperlinks_without_term_program() {
+        let env = DetectInputs {
+            no_color: false,
+            term: "xterm-256color".to_string(),
+            term_program: String::new(),
+            lc_terminal: String::new(),
+            colorterm: String::new(),
+            in_tmux: false,
+            in_screen: false,
+            in_zellij: false,
+            wezterm_unix_socket: false,
+            wezterm_pane: false,
+            wezterm_executable: false,
+            kitty_window_id: true,
+            wt_session: false,
+        };
+        let caps = TerminalCapabilities::detect_from_inputs(&env);
+        assert!(caps.osc8_hyperlinks);
+        assert!(caps.use_hyperlinks());
     }
 }
 

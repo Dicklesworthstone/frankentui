@@ -447,11 +447,8 @@ pub fn sgr_bg_256<W: Write>(w: &mut W, index: u8) -> io::Result<()> {
 ///
 /// Uses codes 30-37 for normal colors, 90-97 for bright colors.
 pub fn sgr_fg_16<W: Write>(w: &mut W, index: u8) -> io::Result<()> {
-    let code = if index < 8 {
-        30 + index
-    } else {
-        90 + index - 8
-    };
+    let idx = index.min(15);
+    let code = if idx < 8 { 30 + idx } else { 90 + (idx - 8) };
     write!(w, "\x1b[{code}m")
 }
 
@@ -459,11 +456,8 @@ pub fn sgr_fg_16<W: Write>(w: &mut W, index: u8) -> io::Result<()> {
 ///
 /// Uses codes 40-47 for normal colors, 100-107 for bright colors.
 pub fn sgr_bg_16<W: Write>(w: &mut W, index: u8) -> io::Result<()> {
-    let code = if index < 8 {
-        40 + index
-    } else {
-        100 + index - 8
-    };
+    let idx = index.min(15);
+    let code = if idx < 8 { 40 + idx } else { 100 + (idx - 8) };
     write!(w, "\x1b[{code}m")
 }
 
@@ -1845,5 +1839,15 @@ mod tests {
                 "sequence {i} should start with ESC, got {seq:?}"
             );
         }
+    }
+
+    #[test]
+    fn sgr_16_clamps_out_of_range_indices_without_overflow() {
+        assert_eq!(to_bytes(|w| sgr_fg_16(w, 15)), b"\x1b[97m");
+        assert_eq!(to_bytes(|w| sgr_fg_16(w, 200)), b"\x1b[97m");
+        assert_eq!(to_bytes(|w| sgr_fg_16(w, u8::MAX)), b"\x1b[97m");
+        assert_eq!(to_bytes(|w| sgr_bg_16(w, 15)), b"\x1b[107m");
+        assert_eq!(to_bytes(|w| sgr_bg_16(w, 160)), b"\x1b[107m");
+        assert_eq!(to_bytes(|w| sgr_bg_16(w, u8::MAX)), b"\x1b[107m");
     }
 }

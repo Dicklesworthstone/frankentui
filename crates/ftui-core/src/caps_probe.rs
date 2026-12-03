@@ -324,11 +324,25 @@ pub const SCROLL_REGION_SELF_TEST_RESTORE: &[u8] = b"\x1b[?6l\x1b[r\x1b8\x1b[?25
 /// Parse a CPR reply (`ESC [ row ; col R`) into `(row, col)`.
 #[must_use]
 pub fn parse_cpr_response(response: &[u8]) -> Option<(u16, u16)> {
-    let text = std::str::from_utf8(response).ok()?;
-    let start = text.find("\x1b[")? + 2;
-    let end = text[start..].find('R')? + start;
-    let (row, col) = text[start..end].split_once(';')?;
-    Some((row.trim().parse().ok()?, col.trim().parse().ok()?))
+    let mut offset = 0;
+    while let Some(rel) = find_subsequence(&response[offset..], b"\x1b[") {
+        let start = offset + rel + 2;
+        let tail = &response[start..];
+        let param_len = tail
+            .iter()
+            .take_while(|&&b| b.is_ascii_digit() || b == b';')
+            .count();
+        if tail.get(param_len) == Some(&b'R')
+            && let Ok(params) = std::str::from_utf8(&tail[..param_len])
+            && let Some((row, col)) = params.split_once(';')
+            && !col.contains(';')
+            && let (Ok(r), Ok(c)) = (row.parse::<u16>(), col.parse::<u16>())
+        {
+            return Some((r, c));
+        }
+        offset = start;
+    }
+    None
 }
 
 /// Judge a CPR reply from [`scroll_region_self_test_query`] for a terminal
@@ -478,24 +492,52 @@ fn probe_da1(timeout: Duration) -> Option<Vec<u32>> {
     parse_da1_response(&response)
 }
 
+/// Parse all DA1 responses in a byte buffer into attribute code lists.
+fn parse_all_da1_responses(bytes: &[u8]) -> Vec<Vec<u32>> {
+    // Expected: ESC [ ? Ps ; Ps ; ... c
+    let mut results = Vec::new();
+    let mut offset = 0;
+    while let Some(rel) = find_subsequence(&bytes[offset..], b"\x1b[?") {
+        let start = offset + rel + 3;
+        let tail = &bytes[start..];
+        let param_len = tail
+            .iter()
+            .take_while(|&&b| b.is_ascii_digit() || b == b';')
+            .count();
+        if tail.get(param_len) == Some(&b'c') && param_len > 0 {
+            let params = &tail[..param_len];
+            let mut attrs = Vec::new();
+            let mut valid = true;
+            for chunk in params.split(|&b| b == b';') {
+                if chunk.is_empty() {
+                    valid = false;
+                    break;
+                }
+                match std::str::from_utf8(chunk)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    Some(v) => attrs.push(v),
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid && !attrs.is_empty() {
+                results.push(attrs);
+                offset = start + param_len + 1;
+                continue;
+            }
+        }
+        offset = start;
+    }
+    results
+}
+
 /// Parse a DA1 response into a list of attribute codes.
 fn parse_da1_response(bytes: &[u8]) -> Option<Vec<u32>> {
-    // Expected: ESC [ ? Ps ; Ps ; ... c
-    let start = find_subsequence(bytes, b"\x1b[?")?;
-    let payload = &bytes[start + 3..];
-
-    let end = payload.iter().position(|&b| b == b'c')?;
-    let params = &payload[..end];
-
-    let attrs: Vec<u32> = params
-        .split(|&b| b == b';')
-        .filter_map(|chunk| {
-            let s = std::str::from_utf8(chunk).ok()?;
-            s.trim().parse().ok()
-        })
-        .collect();
-
-    if attrs.is_empty() { None } else { Some(attrs) }
+    parse_all_da1_responses(bytes).into_iter().next()
 }
 
 // --- DA2: Secondary Device Attributes ---
@@ -522,27 +564,52 @@ fn probe_da2(timeout: Duration) -> Option<(u32, u32)> {
     parse_da2_response(&response)
 }
 
+/// Parse all DA2 responses in a byte buffer into `(terminal_type, version)` pairs.
+fn parse_all_da2_responses(bytes: &[u8]) -> Vec<(u32, u32)> {
+    // Expected: ESC [ > Pp ; Pv ; Pc c
+    let mut results = Vec::new();
+    let mut offset = 0;
+    while let Some(rel) = find_subsequence(&bytes[offset..], b"\x1b[>") {
+        let start = offset + rel + 3;
+        let tail = &bytes[start..];
+        let param_len = tail
+            .iter()
+            .take_while(|&&b| b.is_ascii_digit() || b == b';')
+            .count();
+        if tail.get(param_len) == Some(&b'c') && param_len > 0 {
+            let params = &tail[..param_len];
+            let mut parts = Vec::new();
+            let mut valid = true;
+            for chunk in params.split(|&b| b == b';') {
+                if chunk.is_empty() {
+                    valid = false;
+                    break;
+                }
+                match std::str::from_utf8(chunk)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    Some(v) => parts.push(v),
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid && parts.len() >= 2 {
+                results.push((parts[0], parts[1]));
+                offset = start + param_len + 1;
+                continue;
+            }
+        }
+        offset = start;
+    }
+    results
+}
+
 /// Parse a DA2 response into (terminal_type, version).
 fn parse_da2_response(bytes: &[u8]) -> Option<(u32, u32)> {
-    // Expected: ESC [ > Pp ; Pv ; Pc c
-    let start = find_subsequence(bytes, b"\x1b[>")?;
-    let payload = &bytes[start + 3..];
-
-    let end = payload.iter().position(|&b| b == b'c')?;
-    let params = &payload[..end];
-
-    let parts: Vec<u32> = params
-        .split(|&b| b == b';')
-        .filter_map(|chunk| {
-            let s = std::str::from_utf8(chunk).ok()?;
-            s.trim().parse().ok()
-        })
-        .collect();
-
-    match parts.len() {
-        0 | 1 => None,
-        _ => Some((parts[0], parts[1])),
-    }
+    parse_all_da2_responses(bytes).into_iter().next()
 }
 
 /// Map DA2 terminal type ID to a human-readable name.
@@ -763,10 +830,20 @@ fn read_probe_reply<R: std::io::Read>(
                     stash_probe_leftover(&buf);
                     buf.clear();
                 }
+                if Instant::now() >= deadline {
+                    stash_probe_leftover(&buf);
+                    return None;
+                }
             }
             Ok(0) => {
                 stash_probe_leftover(&buf);
                 return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    stash_probe_leftover(&buf);
+                    return None;
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
@@ -829,10 +906,10 @@ fn is_response_complete(buf: &[u8]) -> bool {
         return false;
     }
 
-    // CSI response: ESC [ ... <alphabetic>
+    // CSI response: ESC [ ... <ECMA-48 final byte 0x40..=0x7E>
     if buf[0] == 0x1b && buf[1] == b'[' {
         let last = buf[buf.len() - 1];
-        return last.is_ascii_alphabetic();
+        return (0x40..=0x7e).contains(&last);
     }
 
     // OSC response: ESC ] ... BEL  or  ESC ] ... ESC \
@@ -1046,20 +1123,20 @@ impl CapabilityProber {
     /// This should be called with bytes received from the terminal.
     /// Multiple responses in a single buffer are supported.
     pub fn process_response(&mut self, response: &[u8]) {
-        // Check for DECRPM (mode status report): ESC [ ? <mode> ; <status> $ y
-        if let Some((mode, status)) = parse_decrpm_response(response) {
+        // Check for all DECRPM (mode status reports): ESC [ ? <mode> ; <status> $ y
+        for (mode, status) in parse_all_decrpm_responses(response) {
             self.handle_mode_report(mode, status);
         }
 
-        // Check DA1 for Sixel (attribute 4)
-        if let Some(attrs) = parse_da1_response(response)
-            && attrs.contains(&4)
-        {
-            self.confirm(ProbeableCapability::Sixel);
+        // Check all DA1 replies for Sixel (attribute 4)
+        for attrs in parse_all_da1_responses(response) {
+            if attrs.contains(&4) {
+                self.confirm(ProbeableCapability::Sixel);
+            }
         }
 
-        // Check DA2 for terminal identification → infer capabilities
-        if let Some((term_type, _version)) = parse_da2_response(response) {
+        // Check all DA2 replies for terminal identification → infer capabilities
+        for (term_type, _version) in parse_all_da2_responses(response) {
             self.infer_from_terminal_type(term_type);
         }
     }
@@ -1171,9 +1248,15 @@ impl CapabilityProber {
             2004 => {
                 // Bracketed paste — informational, not tracked as ProbeableCapability.
             }
-            1004 if status == 1 || status == 2 || status == 3 || status == 4 => {
-                // Focus events
-                self.confirm(ProbeableCapability::FocusEvents);
+            1004 => {
+                // Focus events: share the exact same DECRPM status mapping as
+                // mode 2026 so status 4 ("permanently reset") and status 0
+                // ("not recognized") deny rather than falsely confirming.
+                match decrpm_status_supported(status) {
+                    Some(true) => self.confirm(ProbeableCapability::FocusEvents),
+                    Some(false) => self.deny(ProbeableCapability::FocusEvents),
+                    None => {}
+                }
             }
             _ => {}
         }
@@ -1227,28 +1310,36 @@ pub fn decrpm_query(mode: u32) -> Vec<u8> {
 /// - 4: permanently reset
 ///
 /// Returns `(mode, status)` or `None` on parse failure.
+/// Parse all DECRPM responses (`ESC [ ? <mode> ; <status> $ y`) in a buffer.
+fn parse_all_decrpm_responses(response: &[u8]) -> Vec<(u32, u32)> {
+    let mut results = Vec::new();
+    let mut offset = 0;
+    while let Some(rel) = find_subsequence(&response[offset..], b"\x1b[?") {
+        let start = offset + rel + 3;
+        let tail = &response[start..];
+        let param_len = tail
+            .iter()
+            .take_while(|&&b| b.is_ascii_digit() || b == b';')
+            .count();
+        if tail.get(param_len) == Some(&b'$')
+            && tail.get(param_len + 1) == Some(&b'y')
+            && let Ok(params) = std::str::from_utf8(&tail[..param_len])
+            && let Some((mode_str, status_str)) = params.split_once(';')
+            && !status_str.contains(';')
+            && let (Ok(mode), Ok(status)) = (mode_str.parse::<u32>(), status_str.parse::<u32>())
+        {
+            results.push((mode, status));
+            offset = start + param_len + 2;
+            continue;
+        }
+        offset = start;
+    }
+    results
+}
+
 #[must_use]
 pub fn parse_decrpm_response(response: &[u8]) -> Option<(u32, u32)> {
-    // Find CSI ? ... $ y pattern
-    let start = find_subsequence(response, b"\x1b[?")?;
-    let payload = &response[start + 3..];
-
-    // Find terminator: $ y
-    let dollar_pos = payload.iter().position(|&b| b == b'$')?;
-    if dollar_pos + 1 >= payload.len() || payload[dollar_pos + 1] != b'y' {
-        return None;
-    }
-
-    let params = &payload[..dollar_pos];
-    let parts: Vec<&[u8]> = params.split(|&b| b == b';').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-
-    let mode: u32 = std::str::from_utf8(parts[0]).ok()?.trim().parse().ok()?;
-    let status: u32 = std::str::from_utf8(parts[1]).ok()?.trim().parse().ok()?;
-
-    Some((mode, status))
+    parse_all_decrpm_responses(response).into_iter().next()
 }
 
 /// Return the probe query bytes for a given capability.
@@ -4210,5 +4301,95 @@ mod recorded_harness_tests {
             tc.probability(),
             fixture.capture_context()
         );
+    }
+
+    #[test]
+    fn multi_response_buffers_do_not_cross_contaminate_parsers() {
+        // DA1 followed by DECRPM 2026 must still parse DECRPM 2026.
+        assert_eq!(
+            parse_decrpm_response(b"\x1b[?62;1;22c\x1b[?2026;2$y"),
+            Some((2026, 2))
+        );
+        // DECRPM mode 4 followed by DA1 without Sixel must NOT falsely report Sixel (4).
+        assert_eq!(
+            parse_da1_response(b"\x1b[?4;0$y\x1b[?62;1;22c"),
+            Some(vec![62, 1, 22])
+        );
+        // DECRPM 2026 followed by DA1 with Sixel (4) must retain Sixel.
+        assert_eq!(
+            parse_da1_response(b"\x1b[?2026;2$y\x1b[?4;22c"),
+            Some(vec![4, 22])
+        );
+        // DA1 followed by CPR must still parse CPR.
+        assert_eq!(parse_cpr_response(b"\x1b[?62;22c\x1b[10;1R"), Some((10, 1)));
+
+        // Multiple DECRPM responses in one buffer must all be processed.
+        let mut prober = CapabilityProber::new(Duration::from_millis(200));
+        prober.process_response(b"\x1b[?1004;1$y\x1b[?2026;2$y");
+        assert!(prober.is_confirmed(ProbeableCapability::FocusEvents));
+        assert!(prober.is_confirmed(ProbeableCapability::SynchronizedOutput));
+    }
+
+    #[test]
+    fn decrpm_focus_events_status_4_and_0_deny_instead_of_confirming() {
+        let mut prober_perm_reset = CapabilityProber::new(Duration::from_millis(200));
+        prober_perm_reset.process_response(b"\x1b[?1004;4$y");
+        assert!(!prober_perm_reset.is_confirmed(ProbeableCapability::FocusEvents));
+        assert!(prober_perm_reset.is_denied(ProbeableCapability::FocusEvents));
+
+        let mut prober_unknown = CapabilityProber::new(Duration::from_millis(200));
+        prober_unknown.process_response(b"\x1b[?1004;0$y");
+        assert!(!prober_unknown.is_confirmed(ProbeableCapability::FocusEvents));
+        assert!(prober_unknown.is_denied(ProbeableCapability::FocusEvents));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_probe_reply_enforces_timeout_and_retries_eintr() {
+        struct ContinuousNoise;
+        impl std::io::Read for ContinuousNoise {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf[0] = b'a';
+                Ok(1)
+            }
+        }
+
+        let start = Instant::now();
+        let res = read_probe_reply(&mut ContinuousNoise, Duration::from_millis(20), |_| true);
+        assert!(res.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "read_probe_reply hung under continuous non-reply input"
+        );
+        let _ = take_probe_leftover_input();
+
+        struct EintrThenReply {
+            eintr_left: usize,
+            reply: std::io::Cursor<Vec<u8>>,
+        }
+        impl std::io::Read for EintrThenReply {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.eintr_left > 0 {
+                    self.eintr_left -= 1;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "EINTR",
+                    ));
+                }
+                self.reply.read(buf)
+            }
+        }
+
+        let mut reader = EintrThenReply {
+            eintr_left: 3,
+            reply: std::io::Cursor::new(b"\x1b[?2026;2$y".to_vec()),
+        };
+        let reply = read_probe_reply(&mut reader, Duration::from_millis(200), |bytes| {
+            parse_decrpm_response(bytes).is_some()
+        });
+        assert_eq!(reply.as_deref(), Some(&b"\x1b[?2026;2$y"[..]));
+
+        // Non-alpha CSI final bytes (e.g. Delete `ESC[3~`) terminate cleanly.
+        assert!(is_response_complete(b"\x1b[3~"));
     }
 }

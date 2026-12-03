@@ -156,7 +156,9 @@ fn wait_for_shutdown_ack() -> bool {
         .unwrap_or_else(std::time::Instant::now);
 
     loop {
-        if crate::shutdown_signal::pending_termination_signal().is_none() {
+        if EXPLICIT_TEARDOWN_STARTED.load(Ordering::SeqCst)
+            || crate::shutdown_signal::pending_termination_signal().is_none()
+        {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -1103,11 +1105,12 @@ impl TerminalSession {
     ///
     /// Returns an error if raw mode or a feature cannot be re-enabled.
     pub fn resume(&mut self) -> io::Result<()> {
-        let Some(features) = self.suspended.take() else {
+        let Some(features) = self.suspended else {
             return Ok(());
         };
         let _output_guard = terminal_output_lock();
         crossterm::terminal::enable_raw_mode()?;
+        self.suspended = None;
         let caps = TerminalCapabilities::with_overrides();
         let mut stdout = io::stdout();
         if features.alternate_screen {
@@ -1149,11 +1152,15 @@ impl TerminalSession {
         #[cfg(unix)]
         EXPLICIT_TEARDOWN_STARTED.store(true, Ordering::SeqCst);
 
-        // Serialize against the render path (bd-kdn7n item 2).
-        let _output_guard = terminal_output_lock();
-
+        // Stop and join the signal watcher BEFORE acquiring terminal_output_lock():
+        // if a termination signal is already in flight, the signal thread calls
+        // best_effort_cleanup() -> terminal_output_lock(), so holding that lock
+        // across SignalGuard::drop's thread.join() would AB-BA deadlock.
         #[cfg(unix)]
         let _ = self.signal_guard.take();
+
+        // Serialize against the render path (bd-kdn7n item 2).
+        let _output_guard = terminal_output_lock();
 
         if self.headless {
             self.alternate_screen_enabled = false;
@@ -2685,6 +2692,38 @@ mod tests {
 
             crate::shutdown_signal::clear_pending_termination_signal();
             assert_eq!(crate::shutdown_signal::pending_termination_signal(), None);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_shutdown_ack_observes_explicit_teardown_inside_loop() {
+        crate::shutdown_signal::with_test_signal_serialization(|| {
+            crate::shutdown_signal::clear_pending_termination_signal();
+            EXPLICIT_TEARDOWN_STARTED.store(false, Ordering::SeqCst);
+            crate::shutdown_signal::record_pending_termination_signal(15);
+
+            let setter = std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(25));
+                EXPLICIT_TEARDOWN_STARTED.store(true, Ordering::SeqCst);
+            });
+
+            let start = std::time::Instant::now();
+            let acked = wait_for_shutdown_ack();
+            let elapsed = start.elapsed();
+            setter.join().unwrap();
+
+            EXPLICIT_TEARDOWN_STARTED.store(false, Ordering::SeqCst);
+            crate::shutdown_signal::clear_pending_termination_signal();
+
+            assert!(
+                acked,
+                "wait_for_shutdown_ack must observe explicit teardown"
+            );
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "wait_for_shutdown_ack should not block for full 2s grace window (took {elapsed:?})"
+            );
         });
     }
 }

@@ -1556,17 +1556,17 @@ impl Buffer {
         }
 
         self.cells.fill(Cell::default());
-        let step = width as u16;
+        let width_usize = usize::from(self.width);
         for y in 0..self.height {
-            let row_start = y as usize * self.width as usize;
-            let mut x = 0u16;
-            while x.saturating_add(step) <= self.width {
-                let head_idx = row_start + x as usize;
+            let row_start = y as usize * width_usize;
+            let mut x = 0usize;
+            while x + width <= width_usize {
+                let head_idx = row_start + x;
                 self.cells[head_idx] = cell;
-                for off in 1..step {
-                    self.cells[head_idx + off as usize] = Cell::CONTINUATION;
+                for off in 1..width {
+                    self.cells[head_idx + off] = Cell::CONTINUATION;
                 }
-                x = x.saturating_add(step);
+                x += width;
             }
         }
         self.mark_all_dirty();
@@ -1678,7 +1678,11 @@ impl Buffer {
     /// Values are clamped to `[0.0, 1.0]`.
     #[inline]
     pub fn push_opacity(&mut self, opacity: f32) {
-        let clamped = opacity.clamp(0.0, 1.0);
+        let clamped = if opacity.is_nan() {
+            1.0
+        } else {
+            opacity.clamp(0.0, 1.0)
+        };
         let current = self.current_opacity();
         self.opacity_stack.push(current * clamped);
     }
@@ -1753,7 +1757,7 @@ impl Buffer {
                     }
 
                     let width = cell.content.width();
-                    let target_right = target_x.saturating_add(width as u16);
+                    let target_right = usize::from(target_x) + width;
 
                     // Check for clipping.
                     // 1. Source clipping: tail extends beyond the source copy region.
@@ -1763,9 +1767,12 @@ impl Buffer {
                     //    the left). Both halves matter: `set` rejects wide writes
                     //    atomically, so without the left check the in-clip tail
                     //    cell would silently keep its stale content.
-                    let src_clipped = width > 1 && dx.saturating_add(width as u16) > src_rect.width;
-                    let dst_clipped = target_right > clip.right()
-                        || (width > 1 && target_x < clip.left() && target_right > clip.left());
+                    let src_clipped =
+                        width > 1 && usize::from(dx) + width > usize::from(src_rect.width);
+                    let dst_clipped = target_right > usize::from(clip.right())
+                        || (width > 1
+                            && target_x < clip.left()
+                            && target_right > usize::from(clip.left()));
 
                     if src_clipped || dst_clipped {
                         // Write default cells to all valid positions in the span to ensure
@@ -1773,9 +1780,10 @@ impl Buffer {
                         // so we must write single-width default cells individually.
                         // (`set` clips each single-width write to the scissor, so
                         // starting at the head position is safe on the left edge.)
-                        let valid_width = (clip.right().saturating_sub(target_x)).min(width as u16);
+                        let valid_width =
+                            usize::from(clip.right().saturating_sub(target_x)).min(width);
                         for i in 0..valid_width {
-                            self.set(target_x + i, target_y, Cell::default());
+                            self.set(target_x + i as u16, target_y, Cell::default());
                         }
                     } else {
                         self.set(target_x, target_y, *cell);
@@ -2026,6 +2034,8 @@ impl AdaptiveDoubleBuffer {
     /// Initial capacity is set with growth headroom applied.
     /// Dimensions are clamped to a minimum of 1x1.
     pub fn new(width: u16, height: u16) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
         let (cap_w, cap_h) = Self::compute_capacity(width, height);
         Self {
             inner: DoubleBuffer::new(cap_w, cap_h),
@@ -2145,6 +2155,8 @@ impl AdaptiveDoubleBuffer {
     /// - O(1) when new size fits within existing capacity.
     /// - O(width × height) when reallocation is required.
     pub fn resize(&mut self, width: u16, height: u16) -> bool {
+        let width = width.max(1);
+        let height = height.max(1);
         // No change in logical dimensions
         if width == self.logical_width && height == self.logical_height {
             return false;
@@ -5103,5 +5115,49 @@ mod tests {
             spare = prev;
             prev = cur;
         }
+    }
+
+    #[test]
+    fn clear_with_wide_char_at_u16_max_width_does_not_panic_or_loop() {
+        let mut buf = Buffer::new(u16::MAX, 1);
+        buf.clear_with(Cell::from_char('中'));
+        assert_eq!(buf.get(0, 0).unwrap().content.as_char(), Some('中'));
+        assert!(buf.get(1, 0).unwrap().is_continuation());
+        assert_eq!(buf.get(65532, 0).unwrap().content.as_char(), Some('中'));
+        assert!(buf.get(65533, 0).unwrap().is_continuation());
+        // Last odd column cannot hold a width-2 glyph and stays default.
+        assert!(buf.get(65534, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn push_opacity_nan_does_not_poison_stack() {
+        let mut buf = Buffer::new(4, 1);
+        buf.push_opacity(f32::NAN);
+        assert!(!buf.current_opacity().is_nan());
+        assert!((0.0..=1.0).contains(&buf.current_opacity()));
+    }
+
+    #[test]
+    fn copy_from_wide_char_clipped_at_u16_max_clears_stale_destination() {
+        let mut src = Buffer::new(2, 1);
+        src.set(0, 0, Cell::from_char('中'));
+        let mut dst = Buffer::new(u16::MAX, 1);
+        dst.set(65534, 0, Cell::from_char('X'));
+        dst.copy_from(&src, Rect::new(0, 0, 2, 1), 65534, 0);
+        assert_eq!(dst.get(65534, 0).copied(), Some(Cell::default()));
+    }
+
+    #[test]
+    fn adaptive_double_buffer_clamps_zero_dimensions_to_one() {
+        let mut adb = AdaptiveDoubleBuffer::new(0, 0);
+        assert_eq!(adb.width(), 1);
+        assert_eq!(adb.height(), 1);
+        assert!(adb.capacity_width() >= 1);
+        assert!(adb.capacity_height() >= 1);
+        assert!(!adb.resize(0, 0));
+        assert!(adb.resize(10, 5));
+        assert!(adb.resize(0, 0));
+        assert_eq!(adb.width(), 1);
+        assert_eq!(adb.height(), 1);
     }
 }

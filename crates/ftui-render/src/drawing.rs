@@ -370,6 +370,9 @@ impl Draw for Buffer {
             for x in clipped.x..clipped.right() {
                 let idx = self.index_unchecked(x, y);
                 let cell = self.cell_mut_unchecked(idx);
+                if cell.is_continuation() {
+                    continue;
+                }
 
                 if let Some(fg_color) = fg {
                     if opacity < 1.0 {
@@ -382,7 +385,7 @@ impl Draw for Buffer {
                     if opacity < 1.0 {
                         cell.bg = bg_color.with_opacity(opacity).over(cell.bg);
                     } else {
-                        cell.bg = bg_color;
+                        cell.bg = bg_color.over(cell.bg);
                     }
                 }
             }
@@ -1257,5 +1260,23 @@ mod tests {
         let end = buf.print_text(0, 0, "X", Cell::from_char(' '));
         assert_eq!(end, 1);
         assert_eq!(char_at(&buf, 0, 0), Some('X'));
+    }
+
+    #[test]
+    fn paint_area_preserves_continuation_cells_and_composites_translucent_bg() {
+        let mut buf = Buffer::new(4, 1);
+        buf.set(0, 0, Cell::from_char('中').with_bg(PackedRgba::BLUE));
+        buf.set(2, 0, Cell::from_char('A').with_bg(PackedRgba::BLUE));
+
+        let semi_red = PackedRgba::rgba(255, 0, 0, 128);
+        buf.paint_area(Rect::new(0, 0, 4, 1), None, Some(semi_red));
+
+        // Continuation cell at (1, 0) must remain completely untouched/neutral.
+        assert_eq!(buf.get(1, 0).copied(), Some(Cell::CONTINUATION));
+
+        // Translucent bg at opacity == 1.0 must composite over existing BLUE.
+        let expected_bg = semi_red.over(PackedRgba::BLUE);
+        assert_eq!(buf.get(2, 0).unwrap().bg, expected_bg);
+        assert_ne!(buf.get(2, 0).unwrap().bg, semi_red);
     }
 }

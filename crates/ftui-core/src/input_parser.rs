@@ -786,24 +786,56 @@ impl InputParser {
 
         // Arrow keys and other CSI sequences
         match final_byte {
-            b'A' => Some(Event::Key(self.key_with_modifiers(KeyCode::Up, params))),
-            b'B' => Some(Event::Key(self.key_with_modifiers(KeyCode::Down, params))),
-            b'C' => Some(Event::Key(self.key_with_modifiers(KeyCode::Right, params))),
-            b'D' => Some(Event::Key(self.key_with_modifiers(KeyCode::Left, params))),
-            b'H' => Some(Event::Key(self.key_with_modifiers(KeyCode::Home, params))),
-            b'F' => Some(Event::Key(self.key_with_modifiers(KeyCode::End, params))),
-            b'P' => Some(Event::Key(self.key_with_modifiers(KeyCode::F(1), params))),
-            b'Q' => Some(Event::Key(self.key_with_modifiers(KeyCode::F(2), params))),
-            b'R' => Some(Event::Key(self.key_with_modifiers(KeyCode::F(3), params))),
-            b'S' => Some(Event::Key(self.key_with_modifiers(KeyCode::F(4), params))),
-            b'Z' => Some(Event::Key(
-                self.key_with_modifiers(KeyCode::BackTab, params),
-            )),
+            b'A' | b'B' | b'C' | b'D' | b'H' | b'F' | b'P' | b'Q' | b'R' | b'S' | b'Z' => {
+                if !Self::is_valid_csi_key_params(params) {
+                    return None;
+                }
+                let code = match final_byte {
+                    b'A' => KeyCode::Up,
+                    b'B' => KeyCode::Down,
+                    b'C' => KeyCode::Right,
+                    b'D' => KeyCode::Left,
+                    b'H' => KeyCode::Home,
+                    b'F' => KeyCode::End,
+                    b'P' => KeyCode::F(1),
+                    b'Q' => KeyCode::F(2),
+                    b'R' => KeyCode::F(3),
+                    b'S' => KeyCode::F(4),
+                    b'Z' => KeyCode::BackTab,
+                    _ => unreachable!(),
+                };
+                Some(Event::Key(self.key_with_modifiers(code, params)))
+            }
             b'~' => self.parse_csi_tilde(params),
             b'u' => self.parse_kitty_keyboard(params),
             b't' => self.parse_xtwinops(params),
             _ => None,
         }
+    }
+
+    /// Validate CSI parameter bytes for functional/navigation key sequences
+    /// (`A`..`D`, `H`, `F`, `P`..`S`, `Z`).
+    ///
+    /// Rejects private/intermediate prefixes (e.g. XTSMGRAPHICS `CSI ? 1;0;256 S`,
+    /// DECXCPR `CSI ? 24;5 R`) and non-`1` first parameters (e.g. CPR `CSI 24;10 R`)
+    /// so terminal replies are never misdecoded as `F3`/`F4`/arrow keypresses.
+    fn is_valid_csi_key_params(params: &[u8]) -> bool {
+        if params.is_empty() {
+            return true;
+        }
+        if !params
+            .iter()
+            .all(|&b| b.is_ascii_digit() || b == b';' || b == b':')
+        {
+            return false;
+        }
+        let mut parts = params.split(|&b| b == b';');
+        let first = parts.next().unwrap_or(&[]);
+        if !first.is_empty() && first != b"1" {
+            return false;
+        }
+        let _second = parts.next();
+        parts.next().is_none()
     }
 
     /// Parse XTWINOPS replies ending in `t` (`CSI 6 ; height ; width t` cell size in pixels).
@@ -1315,6 +1347,14 @@ impl InputParser {
             return None;
         }
 
+        // Robustness: Abort on C0 control characters (except BEL) so malformed
+        // ESC ] followed by Enter/Ctrl-C never swallows subsequent input.
+        if byte < 0x20 && byte != 0x07 {
+            self.state = ParserState::Ground;
+            self.buffer.clear();
+            return self.process_ground(byte);
+        }
+
         self.buffer.push(byte);
 
         match byte {
@@ -1716,6 +1756,13 @@ impl InputParser {
                         2 => MouseEventKind::ScrollLeft,
                         _ => MouseEventKind::ScrollRight,
                     }
+                } else if cb & 32 != 0 {
+                    // Motion/drag event (bit 5 set; ?1002h / ?1003h)
+                    if (cb & 3) == 3 {
+                        MouseEventKind::Moved
+                    } else {
+                        MouseEventKind::Drag(button)
+                    }
                 } else if (cb & 3) == 3 {
                     // Release event
                     MouseEventKind::Up(MouseButton::Left)
@@ -1738,21 +1785,29 @@ impl InputParser {
 
     /// Process bytes while in paste mode.
     fn process_paste_byte(&mut self, byte: u8) -> Option<Event> {
-        const END_SEQ: &[u8] = b"\x1b[201~";
+        const END_SEQ_7BIT: &[u8] = b"\x1b[201~";
+        const END_SEQ_8BIT: &[u8] = b"\x9b201~";
 
         // Logic:
         // 1. If we have room in paste_buffer, push it.
         // 2. If we are full, push to self.buffer (used as a tail tracker) to detect END_SEQ.
-        // 3. Always check if the effective stream ends with END_SEQ.
+        // 3. Always check if the effective stream ends with 7-bit or 8-bit END_SEQ.
 
         if self.paste_buffer.len() < MAX_PASTE_LEN {
             self.paste_buffer.push(byte);
 
-            // Check for end sequence in paste_buffer
-            if self.paste_buffer.ends_with(END_SEQ) {
+            // Check for end sequence in paste_buffer (7-bit ESC[201~ or 8-bit C1 0x9B 201~)
+            let end_len = if self.paste_buffer.ends_with(END_SEQ_7BIT) {
+                Some(END_SEQ_7BIT.len())
+            } else if self.paste_buffer.ends_with(END_SEQ_8BIT) {
+                Some(END_SEQ_8BIT.len())
+            } else {
+                None
+            };
+            if let Some(end_len) = end_len {
                 self.in_paste = false;
                 // Remove the end sequence from content
-                let content_len = self.paste_buffer.len() - END_SEQ.len();
+                let content_len = self.paste_buffer.len() - end_len;
                 let content =
                     String::from_utf8_lossy(&self.paste_buffer[..content_len]).into_owned();
                 self.paste_buffer.clear();
@@ -1764,7 +1819,7 @@ impl InputParser {
             // Use self.buffer as a sliding window for the tail.
 
             self.buffer.push(byte);
-            if self.buffer.len() > END_SEQ.len() {
+            if self.buffer.len() > END_SEQ_7BIT.len() {
                 self.buffer.remove(0);
             }
 
@@ -1792,14 +1847,20 @@ impl InputParser {
                         .copy_from_slice(&self.paste_buffer[start..(remaining + start)]);
                 }
 
-                if last_bytes == END_SEQ {
+                let matched_len = if last_bytes == END_SEQ_7BIT {
+                    Some(END_SEQ_7BIT.len())
+                } else if &last_bytes[1..] == END_SEQ_8BIT {
+                    Some(END_SEQ_8BIT.len())
+                } else {
+                    None
+                };
+                if let Some(matched_len) = matched_len {
                     self.in_paste = false;
 
                     // We found the end sequence.
-                    // The content is `paste_buffer` MINUS the part of END_SEQ that was in it.
-                    // `remaining` bytes of END_SEQ were in paste_buffer.
-
-                    let content_len = paste_len - remaining;
+                    // Strip only the bytes of the end sequence that landed inside paste_buffer.
+                    let in_paste = matched_len.saturating_sub(tail_len);
+                    let content_len = paste_len.saturating_sub(in_paste);
                     let content =
                         String::from_utf8_lossy(&self.paste_buffer[..content_len]).into_owned();
 
@@ -3954,6 +4015,73 @@ mod proptest_fuzz {
         // Follow with a clean key — must not take pathological time.
         let events = parser.parse(b"a");
         let _ = events; // primarily asserting no hang/panic
+    }
+
+    #[test]
+    fn x10_mouse_decodes_drag_and_motion_bits() {
+        let mut parser = InputParser::new();
+        parser.set_expect_x10_mouse(true);
+
+        // cb = 32 (motion bit + button 0) -> Drag(Left)
+        let drag = parser.parse(&[0x1B, b'[', b'M', 32 + 32, 33, 33]);
+        assert_eq!(
+            drag,
+            vec![Event::Mouse(MouseEvent::new(
+                MouseEventKind::Drag(MouseButton::Left),
+                0,
+                0
+            ))]
+        );
+
+        // cb = 35 (motion bit + no button) -> Moved
+        let moved = parser.parse(&[0x1B, b'[', b'M', 35 + 32, 34, 35]);
+        assert_eq!(
+            moved,
+            vec![Event::Mouse(MouseEvent::new(MouseEventKind::Moved, 1, 2))]
+        );
+    }
+
+    #[test]
+    fn csi_terminal_replies_not_misdecoded_as_function_keys() {
+        let mut parser = InputParser::new();
+
+        // CPR reply `CSI 24;10 R` must not decode as F3.
+        assert!(parser.parse(b"\x1b[24;10R").is_empty());
+        // DECXCPR `CSI ? 24;5 R` must not decode as F3.
+        assert!(parser.parse(b"\x1b[?24;5R").is_empty());
+        // XTSMGRAPHICS `CSI ? 1;0;256 S` must not decode as F4.
+        assert!(parser.parse(b"\x1b[?1;0;256S").is_empty());
+
+        // Real modified F3 (`CSI 1;2 R` = Shift+F3) still works.
+        assert_eq!(
+            parser.parse(b"\x1b[1;2R"),
+            vec![Event::Key(
+                KeyEvent::new(KeyCode::F(3)).with_modifiers(Modifiers::SHIFT)
+            )]
+        );
+    }
+
+    #[test]
+    fn osc_first_byte_c0_aborts_and_8bit_paste_terminates() {
+        let mut parser = InputParser::new();
+
+        // C0 immediately after ESC ] must abort OSC and reprocess Enter + "hello".
+        let events = parser.parse(b"\x1b]\rhello");
+        assert!(
+            matches!(events.first(), Some(Event::Key(k)) if k.code == KeyCode::Enter),
+            "expected Enter after aborted OSC, got {events:?}"
+        );
+        assert_eq!(events.len(), 6, "expected Enter + 5 chars, got {events:?}");
+
+        // 8-bit C1 bracketed paste start (`0x9B 200~`) must terminate on `0x9B 201~`.
+        let paste_and_key = parser.parse(b"\x9b200~hi\x9b201~a");
+        assert_eq!(
+            paste_and_key,
+            vec![
+                Event::Paste(PasteEvent::bracketed("hi")),
+                Event::Key(KeyEvent::new(KeyCode::Char('a'))),
+            ]
+        );
     }
 
     /// Oversized CSI sequence triggers DoS protection without panic.

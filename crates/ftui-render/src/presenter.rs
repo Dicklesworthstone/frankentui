@@ -487,7 +487,10 @@ impl<W: Write> Presenter<W> {
     /// All subsequent render operations will add this offset to row coordinates.
     /// Useful for inline mode where the UI starts at a specific row.
     pub fn set_viewport_offset_y(&mut self, offset: u16) {
-        self.viewport_offset_y = offset;
+        if self.viewport_offset_y != offset {
+            self.viewport_offset_y = offset;
+            self.cursor_y = None;
+        }
     }
 
     /// Address rows from the terminal's last row instead of its first.
@@ -498,7 +501,10 @@ impl<W: Write> Presenter<W> {
     /// rows even if the terminal's height changed after the caller last
     /// learned it. `None` restores [`Self::set_viewport_offset_y`] addressing.
     pub fn set_viewport_bottom(&mut self, rows: Option<u16>) {
-        self.viewport_bottom = rows;
+        if self.viewport_bottom != rows {
+            self.viewport_bottom = rows;
+            self.cursor_y = None;
+        }
     }
 
     /// Absolute move to viewport row `y`, column `x` (0-indexed).
@@ -745,7 +751,7 @@ impl<W: Write> Presenter<W> {
             let width = cell.content.width();
             let should_repair_invalid_tail =
                 cell.content.as_char().is_some() || (cell.content.is_grapheme() && width == 2);
-            if width > 1 && should_repair_invalid_tail {
+            if width > 1 {
                 for off in 1..width {
                     let tx = idx + off;
                     if tx >= row.len() {
@@ -757,11 +763,15 @@ impl<W: Write> Presenter<W> {
                         }
                         continue;
                     }
-                    // Orphan detected: repair with a space.
-                    self.move_cursor_optimal(tx as u16, y)?;
-                    self.emit_orphan_continuation_space(tx as u16, links)?;
-                    if tx <= end {
-                        advance = advance.max(off + 1);
+                    if should_repair_invalid_tail {
+                        // Orphan detected: repair with a space.
+                        self.move_cursor_optimal(tx as u16, y)?;
+                        self.emit_orphan_continuation_space(tx as u16, links)?;
+                        if tx <= end {
+                            advance = advance.max(off + 1);
+                        }
+                    } else {
+                        break;
                     }
                 }
             }
@@ -1304,7 +1314,10 @@ impl<W: Write> Presenter<W> {
                     && let Some(text) = pool.get(grapheme_id)
                 {
                     let safe = sanitize(text);
-                    if !safe.is_empty() && display_width(safe.as_ref()) == raw_width {
+                    if !safe.is_empty()
+                        && !safe.chars().any(char::is_control)
+                        && display_width(safe.as_ref()) == raw_width
+                    {
                         return self.writer.write_all(safe.as_bytes());
                     }
                 }
@@ -1430,7 +1443,7 @@ impl<W: Write> Presenter<W> {
         // positioning must be absolute — recording relative row 0 here would
         // alias physical row `viewport_offset_y` and corrupt scrollback via a
         // same-row CHA/CUF move.
-        self.cursor_y = if self.viewport_offset_y == 0 {
+        self.cursor_y = if self.viewport_offset_y == 0 && self.viewport_bottom.is_none() {
             Some(0)
         } else {
             None
@@ -5477,5 +5490,65 @@ mod proptests {
             "trailing uncolored spaces must not be emitted: {text:?}"
         );
         assert_eq!(el_rows, vec![(0, 5), (1, 0), (2, 3)]);
+    }
+
+    #[test]
+    fn interned_control_grapheme_is_never_emitted_raw() {
+        let mut pool = GraphemePool::new();
+        let id = pool.intern("\r\n", 2);
+        let mut buf = Buffer::new(6, 1);
+        buf.set(0, 0, Cell::from_char('A'));
+        buf.set(1, 0, Cell::new(crate::cell::CellContent::from_grapheme(id)));
+        buf.set(3, 0, Cell::from_char('B'));
+
+        let diff = BufferDiff::full(6, 1);
+        let mut presenter = test_presenter();
+        presenter
+            .present_with_pool(&buf, &diff, Some(&pool), None)
+            .unwrap();
+        let out = presenter.into_inner().unwrap();
+        assert!(
+            !out.windows(2).any(|w| w == b"\r\n") && !out.contains(&b'\r') && !out.contains(&b'\n'),
+            "raw CR/LF leaked into terminal stream: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn width_3_grapheme_at_right_edge_preserves_continuation_cells() {
+        let mut pool = GraphemePool::new();
+        let id = pool.intern("ABC", 3);
+        let mut buf = Buffer::new(10, 1);
+        buf.set(7, 0, Cell::new(crate::cell::CellContent::from_grapheme(id)));
+
+        let diff = BufferDiff::full(10, 1);
+        let mut presenter = test_presenter();
+        presenter
+            .present_with_pool(&buf, &diff, Some(&pool), None)
+            .unwrap();
+        let out = presenter.into_inner().unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("ABC"), "expected ABC in {text:?}");
+        // Must NOT reposition back to col 9 (1-based) to overwrite continuation cells with spaces.
+        assert!(
+            !text.contains("\x1b[1;9H"),
+            "continuation cells of width-3 grapheme were overwritten: {text:?}"
+        );
+    }
+
+    #[test]
+    fn clear_screen_and_viewport_changes_invalidate_cursor_y() {
+        let mut presenter = test_presenter();
+        presenter.set_viewport_bottom(Some(6));
+        presenter.clear_screen().unwrap();
+        assert_eq!(presenter.cursor_y, None);
+
+        presenter.cursor_y = Some(0);
+        presenter.set_viewport_offset_y(4);
+        assert_eq!(presenter.cursor_y, None);
+
+        presenter.cursor_y = Some(0);
+        presenter.set_viewport_bottom(None);
+        assert_eq!(presenter.cursor_y, None);
     }
 }
