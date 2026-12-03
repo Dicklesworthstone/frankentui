@@ -287,11 +287,12 @@ fn archived_visual_bundle_relocates_and_executes_real_comparator() {
     }
     let relocated = temp.path().join("relocated archive with spaces");
     fs::rename(&original, &relocated).expect("relocate actual artifacts");
-    let binary = std::env::var("CARGO_BIN_EXE_doctor_frankentui")
+    let binary_storage = std::env::var("CARGO_BIN_EXE_doctor_frankentui")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_doctor_frankentui").to_string());
+    let binary = binary_storage.as_str();
     let output = Command::new("bash")
         .arg(relocated.join("replay.sh"))
-        .env("DOCTOR_FRANKENTUI_BIN", &binary)
+        .env("DOCTOR_FRANKENTUI_BIN", binary)
         .current_dir(temp.path())
         .output()
         .expect("execute generated replay");
