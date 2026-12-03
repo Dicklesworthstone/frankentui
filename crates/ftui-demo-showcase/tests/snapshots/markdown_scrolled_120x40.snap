@@ -31,9 +31,9 @@
 │                                       │ │                                       │ │                                  │
 │  pub fn choose(costs: &[f64; 3]) ->   │ │                                       │ │                                  │
 │Strategy {                             │ │                                       │ │                                  │
-│      let (idx, _) = costs.iter().     │ │                                       │ │                                  │
-│enumerate().min_by(|a, b| a.1.         │ │                                       │ │                                  │
-│total_cmp(b.1)).unwrap();              │ │  [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]│ │                                  │
+│      let (idx, _) =                   │ │                                       │ │                                  │
+│costs.iter().enumerate().min_by(|a, b| │ │                                       │ │                                  │
+│a.1.total_cmp(b.1)).unwrap();          │ │  [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]│ │                                  │
 │      match idx { 0 => Strategy::Full, │ │  Detection: 0 indicators | Uncertain  │ │                                  │
 │1 => Strategy::DirtyRows, _ =>         │ │  Confidence: 0% | Chars: 0/2955       │ │                                  │
 │Strategy::Redraw }                     │ │  Space: play/pause | r: restart | f: t│ │                                  │

@@ -26,6 +26,7 @@ use ftui_core::event::Event;
 use ftui_render::buffer::Buffer;
 use ftui_render::frame::Frame;
 use ftui_render::grapheme_pool::GraphemePool;
+use ftui_render::link_registry::LinkRegistry;
 use ftui_render::sanitize::{SanitizeMode, sanitize_with};
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,6 +97,8 @@ pub struct ProgramSimulator<M: Model> {
     model: M,
     /// Grapheme pool for frame creation.
     pool: GraphemePool,
+    /// OSC 8 hyperlink registry bound to captured frames.
+    links: LinkRegistry,
     /// Captured frame buffers.
     frames: Vec<Buffer>,
     /// Record of all executed commands.
@@ -139,6 +142,7 @@ impl<M: Model> ProgramSimulator<M> {
         Self {
             model,
             pool: GraphemePool::new(),
+            links: LinkRegistry::new(),
             frames: Vec::new(),
             command_log: Vec::new(),
             running: true,
@@ -470,6 +474,7 @@ impl<M: Model> ProgramSimulator<M> {
     /// result. Returns a reference to the captured buffer.
     pub fn capture_frame(&mut self, width: u16, height: u16) -> &Buffer {
         let mut frame = Frame::new(width, height, &mut self.pool);
+        frame.set_links(&mut self.links);
         self.model.view(&mut frame);
         self.frames.push(frame.buffer);
         self.frames.last().expect("frame just pushed")
@@ -506,6 +511,12 @@ impl<M: Model> ProgramSimulator<M> {
     #[inline]
     pub fn pool(&self) -> &GraphemePool {
         &self.pool
+    }
+
+    /// Access the simulator OSC 8 hyperlink registry bound to captured frames.
+    #[inline]
+    pub fn links(&self) -> &LinkRegistry {
+        &self.links
     }
 
     /// Check if the simulated program is still running.
@@ -2405,5 +2416,36 @@ mod tests {
             .filter_map(|x| buf_after.get(x, 0)?.content.as_char())
             .collect();
         assert_eq!(row_after, "W=120xH=32");
+    }
+
+    #[test]
+    fn simulator_capture_frame_binds_link_registry() {
+        use ftui_render::cell::{Cell, CellAttrs, StyleFlags};
+
+        struct LinkModel;
+        impl Model for LinkModel {
+            type Message = Event;
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                Cmd::none()
+            }
+            fn view(&self, frame: &mut Frame) {
+                let id = frame.register_link("https://frankentui.dev");
+                frame.buffer.set_raw(
+                    0,
+                    0,
+                    Cell::from_char('L').with_attrs(CellAttrs::new(StyleFlags::empty(), id)),
+                );
+            }
+        }
+
+        let mut sim = ProgramSimulator::new(LinkModel);
+        sim.init();
+        let buf = sim.capture_frame(20, 5);
+        let link_id = buf.get(0, 0).expect("cell (0,0)").attrs.link_id();
+        assert_ne!(
+            link_id, 0,
+            "ProgramSimulator must attach LinkRegistry to Frame"
+        );
+        assert_eq!(sim.links().get(link_id), Some("https://frankentui.dev"));
     }
 }

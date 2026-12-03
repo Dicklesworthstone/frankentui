@@ -13,10 +13,10 @@
 ││Click → Visual│  [View] Toggle Debug Overlay  Show or hide t…│formance      ││
 │╰──────────────│  [Input] Toggle Mouse Capture  Enable or dis…│──────────────╯│
 │╭Text FX · 2-Up│  [View] Toggle Performance HUD  Show or hide…│treaming… 0%─╮ │
-││Sample 1 of 3 │  [View] Toggle Explainability Cockpit  Show …│             │ │
-││1 · None · S1 ╰──────────────────────────────────────────────╯             │ │
-││2 · FadeIn · S2  ⋮│                             ⋮│                         │ │
-││                 ││                             ││                         │ │
+││Sample 1 of 3 │  [View] Toggle Widget Bounds Overlay  Show o…│             │ │
+││1 · None · S1 │  [View] Toggle Explainability Cockpit  Show …│             │ │
+││2 · FadeIn · S│  [View] Toggle Sinkhorn Morph Transitions    │             │ │
+││              ╰──────────────────────────────────────────────╯             │ │
 ││drag panes in das││Click → Action Timeline      ││Click → Markdown         │ │
 │╰─────────────────│╰─────────────────────────────│╰─────────────────────────╯ │
 │g:charts c:code e:fx m:md | drag bottom dividers: resize | 1-9:screens | t:the│

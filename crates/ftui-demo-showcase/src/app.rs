@@ -10078,8 +10078,8 @@ mod tests {
     #[test]
     fn palette_has_actions_for_all_screens() {
         let app = AppModel::new();
-        // One action per screen + 7 global commands (quit, help, theme, debug, perf_hud, evidence_ledger, toggle_mouse_capture)
-        let expected = screens::screen_registry().len() + 7;
+        // One action per screen + 9 global commands (quit, help, theme, debug, widget_bounds, sinkhorn_morph, perf_hud, evidence_ledger, toggle_mouse_capture)
+        let expected = screens::screen_registry().len() + 9;
         assert_eq!(app.command_palette.action_count(), expected);
     }
 
@@ -10102,7 +10102,7 @@ mod tests {
             .iter()
             .filter(|meta| meta.category == screens::ScreenCategory::Tour)
             .count();
-        assert_eq!(app.command_palette.action_count(), tour_count + 7);
+        assert_eq!(app.command_palette.action_count(), tour_count + 9);
 
         let ctrl_0 = Event::Key(KeyEvent {
             code: KeyCode::Char('0'),
@@ -10113,7 +10113,7 @@ mod tests {
         assert_eq!(app.palette_category_filter, None);
         assert_eq!(
             app.command_palette.action_count(),
-            screens::screen_registry().len() + 7
+            screens::screen_registry().len() + 9
         );
     }
 
@@ -10146,13 +10146,13 @@ mod tests {
         });
         app.update(AppMsg::from(ctrl_shift_f.clone()));
         assert!(app.palette_favorites_only);
-        assert_eq!(app.command_palette.action_count(), 1 + 7);
+        assert_eq!(app.command_palette.action_count(), 1 + 9);
 
         app.update(AppMsg::from(ctrl_shift_f));
         assert!(!app.palette_favorites_only);
         assert_eq!(
             app.command_palette.action_count(),
-            screens::screen_registry().len() + 7
+            screens::screen_registry().len() + 9
         );
     }
 
@@ -10415,8 +10415,8 @@ mod tests {
     fn palette_includes_perf_hud_action() {
         let app = AppModel::new();
         // The palette should have the perf HUD action registered.
-        // 7 global commands: quit, help, theme, debug, perf_hud, evidence_ledger, toggle_mouse_capture.
-        let expected = screens::screen_registry().len() + 7;
+        // 9 global commands: quit, help, theme, debug, widget_bounds, sinkhorn_morph, perf_hud, evidence_ledger, toggle_mouse_capture.
+        let expected = screens::screen_registry().len() + 9;
         assert_eq!(app.command_palette.action_count(), expected);
     }
 

@@ -3483,11 +3483,11 @@ mod tests {
         );
         assert_eq!(
             lab.pane_intelligence_mode,
-            PaneLayoutIntelligenceMode::Compact,
-            "focus requests are best-effort and should preserve the prior mode when no new ops apply"
+            PaneLayoutIntelligenceMode::Focus,
+            "right-click cycling from Compact should return to Focus mode cleanly"
         );
         assert!(
-            lab.pane_timeline.timeline().entries.len() >= 3,
+            lab.pane_timeline.timeline().entries.len() >= 4,
             "successful mode transitions should record timeline entries"
         );
     }
@@ -4242,8 +4242,8 @@ mod tests {
         lab.update(&press(KeyCode::Char('f')));
         assert_eq!(
             lab.pane_intelligence_mode,
-            PaneLayoutIntelligenceMode::Compact,
-            "focus is only committed when it emits new operations"
+            PaneLayoutIntelligenceMode::Focus,
+            "focus shortcut should apply from Compact by targeting the surviving sibling"
         );
         assert!(
             lab.pane_workspace_generation > 0,

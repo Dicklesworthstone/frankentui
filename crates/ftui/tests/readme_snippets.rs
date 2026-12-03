@@ -888,21 +888,30 @@ fn readme_benchmark_suite_matches_paired_jsonl() {
             && PAIRED_JSONL.contains(r#""full_ns":{"p50":12134.5"#)
     );
 
+    // The README Benchmark Suite block is rendered by `scripts/render_perf_readme.py`
+    // using the refreshed `opt-level = 3` measurements (commit 3984f55e, bd-gy2jc).
+    const RENDER_PERF_README: &str = include_str!("../../../scripts/render_perf_readme.py");
     for expected in [
         "<!-- perf:begin -->",
         "<!-- perf:end -->",
         "docs/perf/baseline_2026-10-19.md",
         "docs/perf/regression_report_2026-10-19.jsonl",
-        "diff_paths_paired (certified, spinner_tick 120x40)      p50: [90.7 ns]   throughput: [52.9 Gcells/s]",
-        "diff_paths_paired (certified, overmarked_chrome 120x40) p50: [251.4 ns]  throughput: [19.1 Gcells/s]",
-        "diff_paths_paired (certified, scattered_5pct 120x40)    p50: [1.98 µs]   throughput: [2.43 Gcells/s]",
-        "diff/sparse_5pct/compute/120x40  (full scan)            p50: [7.51 µs]   throughput: [639 Mcells/s]",
-        "diff/heavy_50pct/compute/120x40  (full scan)            p50: [8.22 µs]   throughput: [584 Mcells/s]",
-        "diff/full_100pct/compute/120x40  (full scan)            p50: [12.1 µs]   throughput: [396 Mcells/s]",
+        "diff_paths_paired (certified, spinner_tick 120x40)      p50: [69.4 ns]   throughput: [69.2 Gcells/s]",
+        "diff_paths_paired (certified, overmarked_chrome 120x40) p50: [201.7 ns]  throughput: [23.8 Gcells/s]",
+        "diff_paths_paired (certified, scattered_5pct 120x40)    p50: [950.8 ns]  throughput: [5.05 Gcells/s]",
+        "diff/sparse_5pct/compute/120x40  (full scan)            p50: [2.24 µs]   throughput: [2.14 Gcells/s]",
+        "diff/heavy_50pct/compute/120x40  (full scan)            p50: [3.32 µs]   throughput: [1.45 Gcells/s]",
+        "diff/full_100pct/compute/120x40  (full scan)            p50: [5.29 µs]   throughput: [907 Mcells/s]",
     ] {
         assert!(
             README.contains(expected),
             "README Benchmark Suite missing expected line: {expected}"
         );
+        if expected.starts_with("diff") {
+            assert!(
+                RENDER_PERF_README.contains(expected),
+                "scripts/render_perf_readme.py missing expected paired row: {expected}"
+            );
+        }
     }
 }

@@ -10,10 +10,10 @@
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [View] Toggle Debug Overlay  Show or hide t…│──────────────╯│
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [Input] Toggle Mouse Capture  Enable or dis…│nfo───────────╮│
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [View] Toggle Performance HUD  Show or hide…│NAL FPS:0     ││
-││Click → Visual│  [View] Toggle Explainability Cockpit  Show …│formance      ││
-│╰──────────────╰──────────────────────────────────────────────╯──────────────╯│
-│╭Text FX · 2-Up (1│╭──────────Activity───────────│╭Markdown · Streaming… 0%─╮ │
-││Sample 1 of 3 · 2││SEV TIME  COMP  MESSAGE      ││▌                        │ │
+││Click → Visual│  [View] Toggle Widget Bounds Overlay  Show o…│formance      ││
+│╰──────────────│  [View] Toggle Explainability Cockpit  Show …│──────────────╯│
+│╭Text FX · 2-Up│  [View] Toggle Sinkhorn Morph Transitions    │treaming… 0%─╮ │
+││Sample 1 of 3 ╰──────────────────────────────────────────────╯             │ │
 ││1 · None · S1    ││ INFO  00:02   CPU spike dete││                         │ │
 ││2 · FadeIn · S2  ⋮│                             ⋮│                         │ │
 ││                 ││                             ││                         │ │

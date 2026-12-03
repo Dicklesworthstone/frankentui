@@ -797,6 +797,10 @@ fn read_probe_reply<R: std::io::Read>(
     let mut byte = [0u8; 1];
 
     loop {
+        if Instant::now() >= deadline {
+            stash_probe_leftover(&buf);
+            return None;
+        }
         match reader.read(&mut byte) {
             Ok(1) => {
                 buf.push(byte[0]);
