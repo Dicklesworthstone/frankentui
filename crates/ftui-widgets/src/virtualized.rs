@@ -43,6 +43,7 @@ use crate::scrollbar::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use crate::{StatefulWidget, clear_text_area};
 use ftui_core::geometry::Rect;
 pub use ftui_core::voi::{BetaPosterior, beta_voi};
+#[cfg(test)]
 use ftui_render::cell::Cell;
 use ftui_render::frame::{Frame, RemeasureRequest};
 use ftui_style::Style;
@@ -1652,6 +1653,9 @@ pub struct VirtualizedListState {
     scroll_velocity: f32,
     /// Drag anchor for scrollbar thumb (offset from thumb top).
     scrollbar_drag_anchor: Option<usize>,
+    /// Cached scrollbar track geometry from the last render so dragging outside
+    /// the 1-column track still computes accurate scroll positions.
+    scrollbar_track_layout: Option<crate::scrollbar::TrackLayout>,
     /// Optional persistence ID for state saving/restoration.
     persistence_id: Option<String>,
     /// Row heights measured while rendering in [`ListHeightMode::Variable`]
@@ -1681,6 +1685,7 @@ impl VirtualizedListState {
             follow_mode: false,
             scroll_velocity: 0.0,
             scrollbar_drag_anchor: None,
+            scrollbar_track_layout: None,
             persistence_id: None,
             heights: None,
             remeasure_policy: None,
@@ -1900,7 +1905,13 @@ impl VirtualizedListState {
         if total_items == 0 {
             return;
         }
-        let max_offset = if self.visible_count > 0 {
+        // In variable-height mode, `visible_count` reflects items fitting at the
+        // current scroll position, not at the tail of the list (e.g. short items
+        // near the top and tall items near the bottom), so allow scrolling up to
+        // `total_items - 1` and let render clamp to the exact final screenful.
+        let max_offset = if self.heights.is_some() {
+            total_items.saturating_sub(1)
+        } else if self.visible_count > 0 {
             total_items.saturating_sub(self.visible_count)
         } else {
             total_items.saturating_sub(1)
@@ -2074,8 +2085,12 @@ impl VirtualizedListState {
                 usize::MAX,
             );
             scrollbar_state.drag_anchor = self.scrollbar_drag_anchor;
+            scrollbar_state.track_layout = self.scrollbar_track_layout;
             let result = scrollbar_state.handle_mouse(event, hit, scrollbar_hit_id);
             self.scrollbar_drag_anchor = scrollbar_state.drag_anchor;
+            if result == crate::mouse::MouseResult::Ignored {
+                return result;
+            }
 
             // Rows below the first screenful may still be estimates, so the
             // end of the track means the end of the list (render clamps it
@@ -2103,19 +2118,23 @@ impl VirtualizedListState {
             return result;
         }
 
-        // Construct temporary scrollbar state
-        let items_per_viewport = viewport_height.div_ceil(fixed_item_height.max(1)) as usize;
+        // Construct temporary scrollbar state using fully-visible items so
+        // max_pos matches render's max_offset (total_items - fully_visible).
+        let fully_visible_items = (viewport_height / fixed_item_height.max(1)).max(1) as usize;
         let mut scrollbar_state =
-            ScrollbarState::new(total_items, self.scroll_offset, items_per_viewport);
+            ScrollbarState::new(total_items, self.scroll_offset, fully_visible_items);
 
-        // Restore drag anchor
+        // Restore drag anchor and cached track geometry
         scrollbar_state.drag_anchor = self.scrollbar_drag_anchor;
+        scrollbar_state.track_layout = self.scrollbar_track_layout;
 
         let result = scrollbar_state.handle_mouse(event, hit, scrollbar_hit_id);
 
         // Sync back
-        self.scroll_offset = scrollbar_state.position;
         self.scrollbar_drag_anchor = scrollbar_state.drag_anchor;
+        if result != crate::mouse::MouseResult::Ignored {
+            self.scroll_offset = scrollbar_state.position;
+        }
 
         if result == crate::mouse::MouseResult::Scrolled {
             self.follow_mode = false;
@@ -2542,16 +2561,20 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
             let scrollbar_area = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
 
             let mut scrollbar_state =
-                ScrollbarState::new(total_items, state.scroll_offset, items_per_viewport);
+                ScrollbarState::new(total_items, state.scroll_offset, fully_visible_items.max(1));
 
-            // Sync drag anchor from persistent state to transient scrollbar state
+            // Sync drag anchor and track geometry with persistent state
             scrollbar_state.drag_anchor = state.scrollbar_drag_anchor;
+            scrollbar_state.track_layout = state.scrollbar_track_layout;
 
             let mut scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
             if let Some(id) = self.hit_id {
                 scrollbar = scrollbar.hit_id(id);
             }
             scrollbar.render(scrollbar_area, frame, &mut scrollbar_state);
+            state.scrollbar_track_layout = scrollbar_state.track_layout;
+        } else {
+            state.scrollbar_track_layout = None;
         }
     }
 }
@@ -2786,11 +2809,15 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
                 usize::MAX,
             );
             scrollbar_state.drag_anchor = state.scrollbar_drag_anchor;
+            scrollbar_state.track_layout = state.scrollbar_track_layout;
             let mut scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
             if let Some(id) = self.hit_id {
                 scrollbar = scrollbar.hit_id(id);
             }
             scrollbar.render(scrollbar_area, frame, &mut scrollbar_state);
+            state.scrollbar_track_layout = scrollbar_state.track_layout;
+        } else {
+            state.scrollbar_track_layout = None;
         }
 
         let widget_id = self.hit_id.map_or_else(
@@ -2811,39 +2838,35 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
 
 impl RenderItem for String {
     fn render(&self, area: Rect, frame: &mut Frame, _selected: bool, skip_rows: u16) {
-        if area.is_empty() {
+        if area.is_empty() || skip_rows > 0 {
             return;
         }
-        let max_chars = area.width as usize;
-        // String is assumed to be single-line in this implementation, so skip_rows > 0
-        // implies the whole item is skipped. However, for robustness we check bounds.
-        // If a String *did* contain newlines and we rendered it multiline, skip_rows would apply.
-        // Here we just render the first line.
-        if skip_rows > 0 {
-            return;
-        }
-        for (i, ch) in self.chars().take(max_chars).enumerate() {
-            frame
-                .buffer
-                .set(area.x.saturating_add(i as u16), area.y, Cell::from_char(ch));
-        }
+        let first_line = self.split(['\n', '\r']).next().unwrap_or("");
+        crate::draw_text_span(
+            frame,
+            area.x,
+            area.y,
+            first_line,
+            Style::default(),
+            area.right(),
+        );
     }
 }
 
 impl RenderItem for &str {
     fn render(&self, area: Rect, frame: &mut Frame, _selected: bool, skip_rows: u16) {
-        if area.is_empty() {
+        if area.is_empty() || skip_rows > 0 {
             return;
         }
-        if skip_rows > 0 {
-            return;
-        }
-        let max_chars = area.width as usize;
-        for (i, ch) in self.chars().take(max_chars).enumerate() {
-            frame
-                .buffer
-                .set(area.x.saturating_add(i as u16), area.y, Cell::from_char(ch));
-        }
+        let first_line = self.split(['\n', '\r']).next().unwrap_or("");
+        crate::draw_text_span(
+            frame,
+            area.x,
+            area.y,
+            first_line,
+            Style::default(),
+            area.right(),
+        );
     }
 }
 
@@ -6137,5 +6160,57 @@ mod tests {
         assert!(item_nodes.iter().all(|n| n.parent == Some(root.id)));
         assert!(item_nodes[2].state.selected);
         assert!(!item_nodes[0].state.selected);
+    }
+
+    #[test]
+    fn variable_height_ignored_mouse_does_not_mutate_scroll_offset_and_scroll_reaches_tail() {
+        let mut state = VirtualizedListState::variable(1);
+        state.resize_heights(10);
+        // Short items at top (1 row), tall items at bottom (4 rows).
+        for i in 0..8 {
+            state.measure(i, 1);
+        }
+        state.measure(8, 4);
+        state.measure(9, 4);
+        state.visible_count = 6;
+        state.scroll_offset = 2;
+
+        // Unrelated mouse event outside scrollbar must be Ignored without mutating scroll_offset.
+        let hit_id = ftui_render::frame::HitId::new(77);
+        let ignored = state.handle_mouse(
+            &ftui_core::event::MouseEvent::new(ftui_core::event::MouseEventKind::Moved, 0, 0),
+            None,
+            hit_id,
+            10,
+            6,
+            1,
+        );
+        assert_eq!(ignored, crate::mouse::MouseResult::Ignored);
+        assert_eq!(state.scroll_offset, 2);
+
+        // Variable-height scroll must be able to advance past `total - visible_count` (= 4)
+        // so tall tail items remain reachable.
+        state.scroll(6, 10);
+        assert_eq!(state.scroll_offset, 8);
+    }
+
+    #[test]
+    fn render_item_for_str_handles_wide_graphemes() {
+        let items = vec!["界A"];
+        let list = VirtualizedList::new(&items).fixed_height(1);
+        let mut state = VirtualizedListState::new();
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::new(6, 1, &mut pool);
+        StatefulWidget::render(&list, Rect::new(0, 0, 6, 1), &mut frame, &mut state);
+        let wide_id = frame
+            .buffer
+            .get(0, 0)
+            .unwrap()
+            .content
+            .grapheme_id()
+            .expect("wide grapheme interned");
+        assert_eq!(frame.pool.get(wide_id), Some("界"));
+        assert!(frame.buffer.get(1, 0).unwrap().is_continuation());
+        assert_eq!(frame.buffer.get(2, 0).unwrap().content.as_char(), Some('A'));
     }
 }

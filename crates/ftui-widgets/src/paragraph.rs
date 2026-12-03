@@ -493,7 +493,8 @@ impl Widget for Paragraph<'_> {
 
         let width = text_area.width as usize;
         if let Some(wrap_mode) = self.wrap {
-            let can_use_arena_wrap = arena.is_some()
+            let can_use_arena_wrap = wrap_mode != WrapMode::Optimal
+                && arena.is_some()
                 && self.text.lines().iter().all(|line| {
                     line.spans().len() <= 1
                         && line
@@ -503,10 +504,7 @@ impl Widget for Paragraph<'_> {
                 });
 
             if let Some(arena) = arena.filter(|_| can_use_arena_wrap) {
-                let effective_mode = match wrap_mode {
-                    WrapMode::Optimal => WrapMode::Word,
-                    other => other,
-                };
+                let effective_mode = wrap_mode;
                 for line in self.text.lines() {
                     let line_width = line.width();
                     if wrap_mode == WrapMode::None || line_width <= width {
@@ -1148,14 +1146,15 @@ mod tests {
         assert_eq!(frame.buffer.get(2, 0).unwrap().content.as_char(), Some('A'));
         assert_eq!(frame.buffer.get(3, 0).unwrap().content.as_char(), Some(' '));
 
-        // Preserve the existing clipping policy: omit a partially scrolled wide
-        // grapheme, then draw the following whole graphemes at the left edge.
+        // Skip a partially scrolled wide grapheme while preserving its visible
+        // trailing column so single-span and multi-span horizontal scroll stay
+        // column-aligned.
         let content = format!("{}界AB", "x".repeat(65_534));
         let paragraph = Paragraph::new(content).scroll((0, u16::MAX));
         let mut pool = GraphemePool::new();
         let mut frame = Frame::new(4, 1, &mut pool);
         paragraph.render(Rect::new(0, 0, 4, 1), &mut frame);
-        assert_eq!(raw_row_text(&frame, 0), "AB  ");
+        assert_eq!(raw_row_text(&frame, 0), " AB ");
     }
 
     #[test]
@@ -2122,6 +2121,31 @@ mod tests {
                 raw_row_text(&frame_arena, y),
                 raw_row_text(&frame_no_arena, y),
                 "row {y} must match between arena and non-arena paragraph paths"
+            );
+        }
+    }
+
+    #[test]
+    fn paragraph_optimal_wrap_with_arena_matches_non_arena_knuth_plass_breaks() {
+        let text = "aaa bb cc ddddd";
+        let para = Paragraph::new(text).wrap(WrapMode::Optimal);
+        let area = Rect::new(0, 0, 6, 4);
+
+        let mut pool_no_arena = GraphemePool::new();
+        let mut frame_no_arena = Frame::new(6, 4, &mut pool_no_arena);
+        para.render(area, &mut frame_no_arena);
+
+        let arena = ftui_render::arena::FrameArena::new(0);
+        let mut pool_arena = GraphemePool::new();
+        let mut frame_arena = Frame::new(6, 4, &mut pool_arena);
+        frame_arena.set_arena(&arena);
+        para.render(area, &mut frame_arena);
+
+        for y in 0..4 {
+            assert_eq!(
+                raw_row_text(&frame_arena, y),
+                raw_row_text(&frame_no_arena, y),
+                "WrapMode::Optimal row {y} must match with and without FrameArena"
             );
         }
     }

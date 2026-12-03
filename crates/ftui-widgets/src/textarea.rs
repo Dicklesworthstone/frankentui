@@ -1964,6 +1964,13 @@ impl TextArea {
 
 impl Widget for TextArea {
     fn render(&self, area: Rect, frame: &mut Frame) {
+        let effective_height = if self.max_height > 0 {
+            area.height
+                .min(self.max_height.min(u16::MAX as usize) as u16)
+        } else {
+            area.height
+        };
+        let area = Rect::new(area.x, area.y, area.width, effective_height);
         if area.width < 1 || area.height < 1 {
             return;
         }
@@ -2027,7 +2034,7 @@ impl Widget for TextArea {
                 style,
                 area.right(),
             );
-            if self.focused {
+            if self.focused && text_area_x < area.right() {
                 frame.set_cursor(Some((text_area_x, area.y)));
             }
             return;
@@ -2090,7 +2097,14 @@ impl Widget for TextArea {
                         };
                         let num_str =
                             format!("{:>width$} ", line_idx + 1, width = (gutter_w - 2) as usize);
-                        draw_text_span(frame, area.x, current_y, &num_str, style, text_area_x);
+                        draw_text_span(
+                            frame,
+                            area.x,
+                            current_y,
+                            &num_str,
+                            style,
+                            text_area_x.min(area.right()),
+                        );
                     }
 
                     // Cursor line highlight
@@ -2220,7 +2234,14 @@ impl Widget for TextArea {
                     Style::default()
                 };
                 let num_str = format!("{:>width$} ", line_idx + 1, width = (gutter_w - 2) as usize);
-                draw_text_span(frame, area.x, y, &num_str, style, text_area_x);
+                draw_text_span(
+                    frame,
+                    area.x,
+                    y,
+                    &num_str,
+                    style,
+                    text_area_x.min(area.right()),
+                );
             }
 
             // Cursor line highlight
@@ -2414,7 +2435,13 @@ impl StatefulWidget for TextArea {
     type State = TextAreaState;
 
     fn render(&self, area: Rect, frame: &mut Frame, state: &mut Self::State) {
-        state.last_viewport_height = area.height;
+        let effective_height = if self.max_height > 0 {
+            area.height
+                .min(self.max_height.min(u16::MAX as usize) as u16)
+        } else {
+            area.height
+        };
+        state.last_viewport_height = effective_height;
         state.last_viewport_width = area.width;
         Widget::render(self, area, frame);
     }
@@ -4035,5 +4062,47 @@ mod tests {
                 prop_assert_eq!(style_at(&spans, byte), expected);
             }
         }
+    }
+
+    #[test]
+    fn textarea_enforces_max_height_and_clips_narrow_gutter() {
+        let ta = TextArea::new()
+            .with_text("line1\nline2\nline3\nline4")
+            .with_max_height(2);
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::new(10, 4, &mut pool);
+        // Pre-fill row 2 with sentinel 'Z' to verify max_height=2 does not touch rows >= 2.
+        frame
+            .buffer
+            .set_raw(0, 2, ftui_render::cell::Cell::from_char('Z'));
+        Widget::render(&ta, Rect::new(0, 0, 10, 4), &mut frame);
+        assert_eq!(frame.buffer.get(0, 0).unwrap().content.as_char(), Some('l'));
+        assert_eq!(frame.buffer.get(0, 1).unwrap().content.as_char(), Some('l'));
+        assert_eq!(
+            frame.buffer.get(0, 2).unwrap().content.as_char(),
+            Some('Z'),
+            "with_max_height(2) must not render or clear rows past height 2"
+        );
+
+        // Narrow area (width 1) with line numbers enabled must not spill gutter past area.right()
+        // or set an out-of-bounds cursor on placeholder.
+        let narrow = TextArea::new()
+            .with_line_numbers(true)
+            .with_placeholder("hint")
+            .with_focus(true);
+        let mut frame2 = Frame::new(6, 2, &mut pool);
+        frame2
+            .buffer
+            .set_raw(1, 0, ftui_render::cell::Cell::from_char('X'));
+        Widget::render(&narrow, Rect::new(0, 0, 1, 2), &mut frame2);
+        assert_eq!(
+            frame2.buffer.get(1, 0).unwrap().content.as_char(),
+            Some('X'),
+            "gutter must clip to area.right()"
+        );
+        assert_eq!(
+            frame2.cursor_position, None,
+            "placeholder cursor must not be placed outside narrow area"
+        );
     }
 }

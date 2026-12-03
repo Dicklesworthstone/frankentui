@@ -62,8 +62,10 @@ impl Placement {
     /// Return the opposite placement for flip logic.
     fn flip(self) -> Self {
         match self {
-            Self::Above | Self::AboveCentered => Self::Below,
-            Self::Below | Self::BelowCentered => Self::Above,
+            Self::Above => Self::Below,
+            Self::AboveCentered => Self::BelowCentered,
+            Self::Below => Self::Above,
+            Self::BelowCentered => Self::AboveCentered,
             Self::Left => Self::Right,
             Self::Right => Self::Left,
         }
@@ -738,5 +740,25 @@ mod tests {
         assert_eq!(area.x, 20);
         assert_eq!(area.width, 4);
         assert!(area.right() <= anchor.x);
+    }
+
+    #[test]
+    fn flip_preserves_horizontal_centering_for_centered_placements() {
+        assert_eq!(Placement::AboveCentered.flip(), Placement::BelowCentered);
+        assert_eq!(Placement::BelowCentered.flip(), Placement::AboveCentered);
+
+        // Anchor near top edge with AboveCentered must flip to BelowCentered and remain centered.
+        let viewport = Rect::new(0, 0, 80, 24);
+        let anchor = Rect::new(30, 1, 20, 1);
+        let popover = Popover::new(anchor, Placement::AboveCentered)
+            .width(10)
+            .max_height(5)
+            .auto_flip(true);
+        let area = popover.compute_area(viewport).unwrap();
+        assert_eq!(area.y, anchor.bottom());
+        assert_eq!(
+            area.x, 35,
+            "flipped BelowCentered popover must stay centered on anchor"
+        );
     }
 }

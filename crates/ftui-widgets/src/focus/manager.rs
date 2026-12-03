@@ -229,17 +229,20 @@ impl FocusManager {
                 let Some(current) = self.active_focus_target() else {
                     return false;
                 };
-                // Explicit edges take precedence; fall back to spatial navigation.
+                // Explicit edges take precedence when focusable and allowed by
+                // any active trap; otherwise fall back to trap-filtered spatial search.
                 let target = self
                     .graph
                     .navigate(current, dir)
-                    .or_else(|| spatial::spatial_navigate(&self.graph, current, dir));
+                    .filter(|&id| self.can_focus(id) && self.allowed_by_trap(id))
+                    .or_else(|| {
+                        spatial::spatial_navigate_filtered(&self.graph, current, dir, |id| {
+                            self.can_focus(id) && self.allowed_by_trap(id)
+                        })
+                    });
                 let Some(target) = target else {
                     return false;
                 };
-                if !self.allowed_by_trap(target) {
-                    return false;
-                }
                 self.set_focus(target)
             }
         }
@@ -2165,5 +2168,29 @@ mod tests {
         assert!(!tree.node(100).unwrap().state.focused);
         assert!(!tree.node(101).unwrap().state.focused);
         assert!(tree.node(102).unwrap().state.focused);
+    }
+
+    #[test]
+    fn spatial_navigation_respects_active_trap_and_falls_back_from_disabled_explicit_edge() {
+        let mut fm = FocusManager::new();
+        // Horizontal row: 1 (trapped), 2 (outside trap, closer), 3 (trapped, farther).
+        fm.graph_mut()
+            .insert(FocusNode::new(1, Rect::new(0, 0, 5, 1)));
+        fm.graph_mut()
+            .insert(FocusNode::new(2, Rect::new(6, 0, 5, 1)));
+        fm.graph_mut()
+            .insert(FocusNode::new(3, Rect::new(14, 0, 5, 1)));
+        // Explicit edge from 1 -> 2 (which is outside trap).
+        fm.graph_mut().connect(1, NavDirection::Right, 2);
+
+        fm.create_group(10, vec![1, 3]);
+        fm.push_trap(10);
+        fm.focus(1);
+        assert_eq!(fm.current(), Some(1));
+        assert!(
+            fm.navigate(NavDirection::Right),
+            "navigation inside trap must skip out-of-trap node 2 and land on trapped node 3"
+        );
+        assert_eq!(fm.current(), Some(3));
     }
 }

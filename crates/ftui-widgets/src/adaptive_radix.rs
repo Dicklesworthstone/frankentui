@@ -623,8 +623,11 @@ fn children_insert<V>(children: &mut Children<V>, byte: u8, child: Box<ArtNode<V
             children: ch,
             count,
         } => {
-            if *count < NODE48_MAX {
-                let idx = *count;
+            let existing = index[byte as usize];
+            if existing != u8::MAX && (existing as usize) < ch.len() {
+                ch[existing as usize] = Some(child);
+            } else if *count < NODE48_MAX {
+                let idx = ch.iter().position(Option::is_none).unwrap_or(ch.len());
                 index[byte as usize] = idx as u8;
                 if idx < ch.len() {
                     ch[idx] = Some(child);
@@ -996,5 +999,30 @@ mod tests {
         assert_eq!(art.prefix_scan("go:").len(), 4);
         // User types "f" → 5 results (all file: commands).
         assert_eq!(art.prefix_scan("f").len(), 5);
+    }
+
+    #[test]
+    fn node48_delete_then_reinsert_does_not_overwrite_live_child() {
+        let mut art = AdaptiveRadixTree::new();
+        // Insert 20 distinct 1-byte keys so root promotes to Node48 (> 16).
+        for b in 0u8..20 {
+            let key = [b'a' + b];
+            let s = std::str::from_utf8(&key).unwrap();
+            art.insert(s, b as usize);
+        }
+        // Delete key 'a' (slot 0), leaving a None hole while slot 19 is live.
+        assert_eq!(art.delete("a"), Some(0));
+        // Insert a fresh key; previously this wrote into ch[*count] == ch[19], clobbering 't'.
+        art.insert("z", 99);
+        assert_eq!(art.get("z"), Some(&99));
+        for b in 1u8..20 {
+            let key = [b'a' + b];
+            let s = std::str::from_utf8(&key).unwrap();
+            assert_eq!(
+                art.get(s),
+                Some(&(b as usize)),
+                "live key {s:?} must survive delete+insert in Node48"
+            );
+        }
     }
 }

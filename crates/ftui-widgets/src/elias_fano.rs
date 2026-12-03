@@ -93,7 +93,7 @@ impl EliasFano {
         let universe = values[n - 1];
 
         // Compute low_width: floor(log2(universe / n)), minimum 0
-        let low_width = if universe == 0 || n <= 1 {
+        let low_width = if universe == 0 {
             0
         } else {
             let ratio = universe / n as u64;
@@ -899,5 +899,16 @@ mod tests {
         let (idx, val) = result.unwrap();
         assert!(val >= target);
         assert_eq!(val, sums[idx]);
+    }
+
+    #[test]
+    fn single_large_value_encodes_without_oom_or_overflow() {
+        for value in [1u64 << 40, u64::MAX - 1, u64::MAX] {
+            let ef = EliasFano::encode(&[value]);
+            assert_eq!(ef.len(), 1);
+            assert_eq!(ef.access(0), value);
+            assert_eq!(ef.next_geq(value), Some((0, value)));
+            assert!(ef.size_in_bytes() < 256);
+        }
     }
 }

@@ -114,11 +114,11 @@ pub struct ScrollbarState {
     /// Drag anchor point (offset from thumb top) to prevent jumping.
     pub drag_anchor: Option<usize>,
     /// Cache of the track geometry for hit-testing fallback during drag.
-    track_layout: Option<TrackLayout>,
+    pub(crate) track_layout: Option<TrackLayout>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct TrackLayout {
+pub(crate) struct TrackLayout {
     rect: Rect,
     is_vertical: bool,
 }

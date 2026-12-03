@@ -542,7 +542,7 @@ impl StatefulWidget for Tabs<'_> {
             let active = idx == state.active;
             let mut tab_style = base_style;
             if deg.apply_styling() {
-                tab_style = self.style.merge(&tab.style);
+                tab_style = tab.style.merge(&self.style);
                 if active {
                     tab_style = self.active_style.merge(&tab_style);
                 }
@@ -1323,5 +1323,26 @@ mod tests {
             "expected distinct per-tab bounds, got {:?}",
             tab_nodes.iter().map(|n| n.bounds).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn per_tab_style_overrides_widget_base_style() {
+        let base_fg = ftui_render::cell::PackedRgba::rgb(10, 20, 30);
+        let tab_fg = ftui_render::cell::PackedRgba::rgb(200, 100, 50);
+        let tabs = Tabs::new(vec![
+            Tab::new("First"),
+            Tab::new("Custom").style(Style::new().fg(tab_fg)),
+        ])
+        .style(Style::new().fg(base_fg));
+        let mut state = TabsState::default();
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(30, 1, &mut pool);
+        StatefulWidget::render(&tabs, Rect::new(0, 0, 30, 1), &mut frame, &mut state);
+
+        // Locate 'C' of "Custom" and verify its fg is the per-tab override, not base_fg.
+        let custom_x = (0..30)
+            .find(|&x| frame.buffer.get(x, 0).and_then(|c| c.content.as_char()) == Some('C'))
+            .expect("Custom tab rendered");
+        assert_eq!(frame.buffer.get(custom_x, 0).unwrap().fg, tab_fg);
     }
 }

@@ -867,8 +867,11 @@ pub(crate) fn draw_text_span_scrolled(
         }
 
         if visual_pos < scroll_x {
-            // Partially scrolled out (e.g. wide char starting at scroll_x - 1)
-            // We skip the whole character because we can't render half a cell.
+            // Partially scrolled out (e.g. wide char starting at scroll_x - 1).
+            // Skip drawing the split character, but advance x past its visible
+            // trailing columns so subsequent graphemes stay column-aligned.
+            let visible_tail = next_visual_pos.saturating_sub(scroll_x);
+            x = x.saturating_add(visible_tail.min(u16::MAX as usize) as u16);
             visual_pos = next_visual_pos;
             continue;
         }
@@ -1703,5 +1706,17 @@ mod tests {
         });
         frame.finish_a11y();
         assert!(frame.take_a11y_order().is_empty());
+    }
+
+    #[test]
+    fn draw_text_span_scrolled_preserves_alignment_after_split_wide_grapheme() {
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 1, &mut pool);
+        // "界" spans visual cols 0..2, "A" is at visual col 2.
+        // Scrolling by 1 skips the split wide glyph and must place 'A' at x=1 (col 2 - 1).
+        let end_x = draw_text_span_scrolled(&mut frame, 0, 0, "界A", Style::default(), 10, 1, None);
+        assert_eq!(frame.buffer.get(0, 0).unwrap().content.as_char(), None);
+        assert_eq!(frame.buffer.get(1, 0).unwrap().content.as_char(), Some('A'));
+        assert_eq!(end_x, 2);
     }
 }

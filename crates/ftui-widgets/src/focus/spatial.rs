@@ -29,9 +29,22 @@ use ftui_core::geometry::Rect;
 /// take precedence over spatial search.
 #[must_use]
 pub fn spatial_navigate(graph: &FocusGraph, origin: FocusId, dir: NavDirection) -> Option<FocusId> {
+    spatial_navigate_filtered(graph, origin, dir, |_| true)
+}
+
+/// Find the best spatial navigation target from `origin` in `dir`, considering
+/// only candidates for which `allow(candidate_id)` returns `true`.
+#[must_use]
+pub(crate) fn spatial_navigate_filtered(
+    graph: &FocusGraph,
+    origin: FocusId,
+    dir: NavDirection,
+    mut allow: impl FnMut(FocusId) -> bool,
+) -> Option<FocusId> {
     // 1. Check explicit edge first.
     if let Some(target) = graph.navigate(origin, dir)
         && graph.get(target).is_some_and(|n| n.is_focusable)
+        && allow(target)
     {
         return Some(target);
     }
@@ -57,7 +70,7 @@ pub fn spatial_navigate(graph: &FocusGraph, origin: FocusId, dir: NavDirection) 
         let Some(candidate) = graph.get(candidate_id) else {
             continue;
         };
-        if !candidate.is_focusable {
+        if !candidate.is_focusable || !allow(candidate_id) {
             continue;
         }
 

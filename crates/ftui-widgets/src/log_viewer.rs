@@ -1048,23 +1048,88 @@ impl LogViewer {
                     1
                 } else {
                     let options = WrapOptions::new(width as usize).mode(self.wrap_mode.into());
-                    let wrapped = wrap_with_options(&content, &options);
+                    let max_x = x.saturating_add(width);
                     let mut lines_rendered = 0u16;
 
-                    for (i, part) in wrapped.into_iter().skip(skip_rows as usize).enumerate() {
-                        let line_y = y.saturating_add(i as u16);
-                        if line_y >= max_y {
-                            break;
+                    if let Some(ranges) = hl_ranges.filter(|r| !r.is_empty()) {
+                        let wrapped = wrap_with_options(&content, &options);
+                        let mut search_offset = 0usize;
+                        let mut part_spans = Vec::with_capacity(wrapped.len());
+                        for part in wrapped {
+                            let part_start = content[search_offset..]
+                                .find(part.as_str())
+                                .map_or(search_offset, |rel| search_offset + rel);
+                            let part_end = part_start + part.len();
+                            search_offset = part_end;
+                            part_spans.push((part, part_start, part_end));
                         }
-                        draw_text_span(
-                            frame,
-                            x,
-                            line_y,
-                            &part,
-                            effective_style,
-                            x.saturating_add(width),
-                        );
-                        lines_rendered += 1;
+                        for (i, (part, part_start, part_end)) in
+                            part_spans.into_iter().skip(skip_rows as usize).enumerate()
+                        {
+                            let line_y = y.saturating_add(i as u16);
+                            if line_y >= max_y {
+                                break;
+                            }
+                            let local_ranges: Vec<(usize, usize)> = ranges
+                                .iter()
+                                .filter_map(|&(s, e)| {
+                                    let clamped_s = s.max(part_start);
+                                    let clamped_e = e.min(part_end);
+                                    if clamped_s < clamped_e {
+                                        Some((clamped_s - part_start, clamped_e - part_start))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            if local_ranges.is_empty() {
+                                draw_text_span(frame, x, line_y, &part, effective_style, max_x);
+                            } else {
+                                self.draw_highlighted_line(
+                                    &part,
+                                    &local_ranges,
+                                    x,
+                                    line_y,
+                                    max_x,
+                                    frame,
+                                    effective_style,
+                                );
+                            }
+                            lines_rendered += 1;
+                        }
+                    } else if let Some(styled_line) = line {
+                        let wrapped_lines = styled_line.wrap(width as usize, self.wrap_mode.into());
+                        for (i, wrapped_line) in wrapped_lines
+                            .into_iter()
+                            .skip(skip_rows as usize)
+                            .enumerate()
+                        {
+                            let line_y = y.saturating_add(i as u16);
+                            if line_y >= max_y {
+                                break;
+                            }
+                            let fallback = wrapped_line.to_plain_text();
+                            self.draw_text_line(
+                                Some(&wrapped_line),
+                                &fallback,
+                                x,
+                                line_y,
+                                max_x,
+                                frame,
+                                effective_style,
+                            );
+                            lines_rendered += 1;
+                        }
+                    } else {
+                        let wrapped = wrap_with_options(&content, &options);
+                        for (i, part) in wrapped.into_iter().skip(skip_rows as usize).enumerate() {
+                            let line_y = y.saturating_add(i as u16);
+                            if line_y >= max_y {
+                                break;
+                            }
+                            draw_text_span(frame, x, line_y, &part, effective_style, max_x);
+                            lines_rendered += 1;
+                        }
                     }
 
                     lines_rendered.max(1)
@@ -1432,10 +1497,11 @@ impl StatefulWidget for LogViewer {
 
         // Render scroll indicator if not at bottom
         if !at_bottom && area.width >= 4 {
+            let rendered_end = last_rendered_index.map_or(start_idx, |last| last + 1);
             let lines_below = if let Some(indices) = render_indices {
-                indices.len().saturating_sub(end_idx)
+                indices.len().saturating_sub(rendered_end)
             } else {
-                total_lines.saturating_sub(end_idx)
+                total_lines.saturating_sub(rendered_end)
             };
             let indicator = format!(" {} ", lines_below);
             let indicator_len = display_width(&indicator) as u16;
@@ -2997,5 +3063,43 @@ mod tests {
         assert_eq!(state.offset_of_item(1), 1);
         assert_eq!(state.offset_of_item(2), 4);
         assert_eq!(state.offset_of_item(3), 11);
+    }
+
+    #[test]
+    fn wrapped_lines_preserve_search_highlight_and_accurate_lines_below_count() {
+        let mut log = LogViewer::new(20).wrap_mode(LogWrapMode::CharWrap);
+        log.push("0123456789MATCH_HERE");
+        log.push("second");
+        log.push("third");
+        log.push("fourth");
+        log.push("fifth");
+        log.scroll_to_top();
+        log.search("MATCH");
+
+        // Width 10, height 3: first line wraps onto rows 0..2, second line takes row 2,
+        // so 3 lines remain below (indicators render on bottom row y=2).
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 3, &mut pool);
+        let mut state = LogViewerState::default();
+        log.render(Rect::new(0, 0, 10, 3), &mut frame, &mut state);
+
+        // Search match "MATCH" sits at start of wrapped row 1 (y=1, x=0..5) and must be highlighted.
+        let m_cell = frame.buffer.get(0, 1).unwrap();
+        assert_eq!(m_cell.content.as_char(), Some('M'));
+        assert!(
+            m_cell
+                .attrs
+                .has_flag(ftui_render::cell::StyleFlags::REVERSE),
+            "wrapped search match must retain highlight style"
+        );
+
+        // Scroll indicator at bottom-right (y=2) must show " 3 " (not " 2 ").
+        let row2: String = (0..10)
+            .filter_map(|x| frame.buffer.get(x, 2)?.content.as_char())
+            .collect();
+        assert!(
+            row2.contains(" 3 "),
+            "scroll indicator must report 3 lines below wrapped viewport, got {row2:?}"
+        );
     }
 }

@@ -1401,7 +1401,7 @@ impl TextInput {
                 let w = vg.width;
                 let next_pos = pos + w;
                 if pos < scroll && scroll < next_pos {
-                    if cursor_visual <= pos + viewport_width {
+                    if cursor_visual < pos + viewport_width {
                         return pos;
                     } else {
                         return next_pos;
@@ -1424,7 +1424,7 @@ impl TextInput {
                 // Try snapping to the start of the character to keep it visible.
                 // Only allowed if the cursor remains visible on the right.
                 // Cursor visibility condition: cursor_visual < new_scroll + viewport_width
-                if cursor_visual <= pos + viewport_width {
+                if cursor_visual < pos + viewport_width {
                     return pos;
                 } else {
                     // Cannot snap left without hiding cursor. Snap right (hide the character).
@@ -1505,7 +1505,7 @@ impl Widget for TextInput {
                 Style::default()
             };
             for g in self.placeholder.graphemes(true) {
-                let w = self.grapheme_width(g);
+                let w = grapheme_width(g);
                 if w == 0 {
                     continue;
                 }
@@ -3463,5 +3463,33 @@ mod scroll_edge_tests {
             }
             assert_eq!(zw_stops.len(), 5);
         }
+    }
+
+    #[test]
+    fn snap_scroll_boundary_keeps_cursor_strictly_within_viewport() {
+        // Wide char "界" occupies columns 0..2, followed by "ab" at columns 2..4.
+        // Cursor at end (visual col 4) in viewport_width=4: snapping left to 0 would
+        // place cursor at rel_x = 4 (outside 0..4), so snap must advance to 2.
+        let input = TextInput::new().with_value("界ab");
+        assert_eq!(input.cursor_visual_pos(), 4);
+        assert_eq!(input.snap_scroll_to_grapheme_boundary(1, 4), 2);
+    }
+
+    #[test]
+    fn masked_input_placeholder_uses_unmasked_grapheme_widths() {
+        let input = TextInput::new().with_mask('*').with_placeholder("界A");
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(6, 1, &mut pool);
+        input.render(Rect::new(0, 0, 6, 1), &mut frame);
+        let wide_id = frame
+            .buffer
+            .get(0, 0)
+            .unwrap()
+            .content
+            .grapheme_id()
+            .expect("wide placeholder grapheme interned");
+        assert_eq!(frame.pool.get(wide_id), Some("界"));
+        assert!(frame.buffer.get(1, 0).unwrap().is_continuation());
+        assert_eq!(frame.buffer.get(2, 0).unwrap().content.as_char(), Some('A'));
     }
 }

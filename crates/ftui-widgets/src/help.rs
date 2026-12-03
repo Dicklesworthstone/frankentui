@@ -230,7 +230,6 @@ struct EntrySlot {
 #[derive(Debug, Clone)]
 struct EllipsisSlot {
     x: u16,
-    width: u16,
     prefix_space: bool,
 }
 
@@ -703,7 +702,6 @@ impl Help {
                 if ell_total <= space_left {
                     ellipsis = Some(EllipsisSlot {
                         x,
-                        width: ell_total as u16,
                         prefix_space: !first,
                     });
                 }
@@ -782,7 +780,10 @@ impl Help {
     }
 
     fn render_short_cached(&self, area: Rect, frame: &mut Frame, layout: &HelpLayout) {
-        if layout.entries.is_empty() || area.width == 0 || area.height == 0 {
+        if (layout.entries.is_empty() && layout.ellipsis.is_none())
+            || area.width == 0
+            || area.height == 0
+        {
             return;
         }
 
@@ -941,7 +942,9 @@ impl Help {
         };
 
         x = draw_text_span(frame, x, slot.y, &entry.key, key_style, max_x);
-        let pad = layout.max_key_width.saturating_sub(slot.key_width);
+        let pad = layout
+            .max_key_width
+            .saturating_sub(display_width(&entry.key));
         for _ in 0..pad {
             x = draw_text_span(frame, x, slot.y, " ", Style::default(), max_x);
         }
@@ -1273,19 +1276,13 @@ fn blit_cache(cache: Option<&HelpCache>, area: Rect, frame: &mut Frame) {
         return;
     };
 
-    for slot in &cache.layout.entries {
-        let src = Rect::new(slot.x, slot.y, slot.width, 1);
-        frame
-            .buffer
-            .copy_from(&cache.buffer, src, area.x + slot.x, area.y + slot.y);
-    }
-
-    if let Some(ellipsis) = &cache.layout.ellipsis {
-        let src = Rect::new(ellipsis.x, 0, ellipsis.width, 1);
-        frame
-            .buffer
-            .copy_from(&cache.buffer, src, area.x + ellipsis.x, area.y);
-    }
+    let src = Rect::new(
+        0,
+        0,
+        area.width.min(cache.buffer.width()),
+        area.height.min(cache.buffer.height()),
+    );
+    frame.buffer.copy_from(&cache.buffer, src, area.x, area.y);
 }
 
 /// Format for displaying key labels in hints.
@@ -3852,5 +3849,86 @@ mod tests {
         key.hash(&mut h1);
         key.hash(&mut h2);
         assert_eq!(h1.finish(), h2.finish());
+    }
+
+    #[test]
+    fn narrow_short_help_renders_ellipsis_when_zero_entries_fit() {
+        let help = Help::new()
+            .entry("Ctrl+Shift+P", "command palette")
+            .with_ellipsis("...");
+        let mut state = HelpRenderState::default();
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(4, 1, &mut pool);
+        StatefulWidget::render(&help, Rect::new(0, 0, 4, 1), &mut frame, &mut state);
+        let row: String = (0..4)
+            .filter_map(|x| frame.buffer.get(x, 0)?.content.as_char())
+            .collect();
+        assert!(
+            row.contains("..."),
+            "narrow short Help must render ellipsis even when no entry fits, got {row:?}"
+        );
+    }
+
+    #[test]
+    fn stateful_help_partial_update_uses_new_key_width_and_clears_stale_cells() {
+        let area = Rect::new(0, 0, 20, 2);
+        let mut state = HelpRenderState::default();
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 2, &mut pool);
+
+        let initial = Help::new()
+            .with_mode(HelpMode::Full)
+            .entry("Ctrl+K", "palette")
+            .entry("q", "quit");
+        StatefulWidget::render(&initial, area, &mut frame, &mut state);
+
+        // Shorten first entry key in-place so partial update runs without layout rebuild.
+        let updated = Help::new()
+            .with_mode(HelpMode::Full)
+            .entry("k", "palette")
+            .entry("q", "quit");
+        StatefulWidget::render(&updated, area, &mut frame, &mut state);
+
+        let row0: String = (0..20)
+            .map(|x| {
+                frame
+                    .buffer
+                    .get(x, 0)
+                    .and_then(|c| c.content.as_char())
+                    .unwrap_or(' ')
+            })
+            .collect();
+        let row1: String = (0..20)
+            .map(|x| {
+                frame
+                    .buffer
+                    .get(x, 1)
+                    .and_then(|c| c.content.as_char())
+                    .unwrap_or(' ')
+            })
+            .collect();
+        let col0 = row0.find("palette").expect("palette rendered");
+        let col1 = row1.find("quit").expect("quit rendered");
+        assert_eq!(
+            col0, col1,
+            "description column must stay aligned after in-place key shrink: row0={row0:?} row1={row1:?}"
+        );
+
+        // Removing the second entry must clear row 1 rather than leaving stale cells.
+        let shrunk = Help::new().with_mode(HelpMode::Full).entry("k", "palette");
+        StatefulWidget::render(&shrunk, area, &mut frame, &mut state);
+        let row1_after: String = (0..20)
+            .map(|x| {
+                frame
+                    .buffer
+                    .get(x, 1)
+                    .and_then(|c| c.content.as_char())
+                    .unwrap_or(' ')
+            })
+            .collect();
+        assert!(
+            row1_after.trim().is_empty(),
+            "removed entry row must be cleared, got {row1_after:?}"
+        );
     }
 }

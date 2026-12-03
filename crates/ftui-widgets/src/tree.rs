@@ -940,9 +940,7 @@ impl Widget for Tree {
                 // If root is hidden but expanded, render children as top-level nodes.
                 // We do NOT push to is_last for the root level, effectively shifting
                 // the hierarchy up by one level.
-                let child_count = root.children.len();
-                for (i, child) in root.children.iter().enumerate() {
-                    is_last.push(i == child_count - 1);
+                for child in &root.children {
                     self.render_node(
                         child,
                         0, // Children become depth 0
@@ -953,7 +951,6 @@ impl Widget for Tree {
                         deg,
                         a11y_root_id,
                     );
-                    is_last.pop();
                 }
             }
         };
@@ -2853,5 +2850,45 @@ mod tests {
         assert_eq!(nodes[2].name.as_deref(), Some("a"));
         assert!(nodes[2].state.selected);
         assert!(nodes[2].state.focused);
+    }
+
+    #[test]
+    fn hidden_root_draws_correct_branch_guides_for_children() {
+        let root = TreeNode::new("root").with_children(vec![
+            TreeNode::new("first")
+                .with_children(vec![TreeNode::new("first_a"), TreeNode::new("first_last")]),
+            TreeNode::new("second").with_children(vec![TreeNode::new("second_only")]),
+        ]);
+        let tree = Tree::new(root)
+            .with_show_root(false)
+            .with_guides(TreeGuides::Unicode);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(30, 8, &mut pool);
+        tree.render(Rect::new(0, 0, 30, 8), &mut frame);
+
+        let row_str = |y: u16| -> String {
+            (0..30)
+                .filter_map(|x| frame.buffer.get(x, y)?.content.as_char())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(row_str(0), "first");
+        assert!(
+            row_str(1).starts_with("├── first_a"),
+            "non-last child of first top-level node must use branch guide, got {:?}",
+            row_str(1)
+        );
+        assert!(
+            row_str(2).starts_with("└── first_last"),
+            "last child of first top-level node must use last guide (not parent's is_last), got {:?}",
+            row_str(2)
+        );
+        assert_eq!(row_str(3), "second");
+        assert!(
+            row_str(4).starts_with("└── second_only"),
+            "only child of second top-level node must use last guide, got {:?}",
+            row_str(4)
+        );
     }
 }

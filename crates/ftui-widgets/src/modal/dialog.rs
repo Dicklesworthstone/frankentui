@@ -433,6 +433,13 @@ impl Dialog {
                     state.input_focused = false;
                     state.focused_button = Some(idx);
                     state.pressed_button = Some(idx);
+                } else if self.config.modal_config.close_on_backdrop
+                    && let (Some((id, region, _)), Some(expected)) = (hit, self.hit_id)
+                    && id == expected
+                    && region == super::MODAL_HIT_BACKDROP
+                {
+                    state.close(DialogResult::Dismissed);
+                    return Some(DialogResult::Dismissed);
                 }
             }
 
@@ -551,7 +558,12 @@ impl Dialog {
     }
 
     fn activate_button(&self, state: &mut DialogState) -> Option<DialogResult> {
-        let idx = state.focused_button.or_else(|| {
+        let idx = if state.input_focused {
+            None
+        } else {
+            state.focused_button
+        }
+        .or_else(|| {
             // Default to primary button
             self.buttons.iter().position(|b| b.primary)
         })?;
@@ -2329,5 +2341,50 @@ mod tests {
             let _ = format!("{:?}", k);
         }
         assert_ne!(DialogKind::Alert, DialogKind::Confirm);
+    }
+
+    #[test]
+    fn backdrop_click_dismisses_dialog_when_close_on_backdrop_enabled() {
+        let hit_id = HitId::new(42);
+        let dialog = Dialog::alert("Notice", "Click outside to close").hit_id(hit_id);
+        let mut state = DialogState::new();
+        let down = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            0,
+            0,
+        ));
+        let res = dialog.handle_event(
+            &down,
+            &mut state,
+            Some((hit_id, crate::MODAL_HIT_BACKDROP, 0)),
+        );
+        assert_eq!(res, Some(DialogResult::Dismissed));
+        assert!(!state.is_open());
+
+        // When close_on_backdrop is false, backdrop click must be ignored.
+        let locked = Dialog::alert("Notice", "Locked")
+            .modal_config(ModalConfig::default().close_on_backdrop(false))
+            .hit_id(hit_id);
+        let mut state2 = DialogState::new();
+        let res2 = locked.handle_event(
+            &down,
+            &mut state2,
+            Some((hit_id, crate::MODAL_HIT_BACKDROP, 0)),
+        );
+        assert_eq!(res2, None);
+        assert!(state2.is_open());
+    }
+
+    #[test]
+    fn prompt_enter_while_input_focused_ignores_stale_focused_button() {
+        let dialog = Dialog::prompt("Name", "Enter name");
+        let mut state = DialogState::new();
+        state.input_value = "Alice".to_string();
+        // Simulate stale focused_button pointing to Cancel (index 1) while input is focused.
+        state.input_focused = true;
+        state.focused_button = Some(1);
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter));
+        let res = dialog.handle_event(&enter, &mut state, None);
+        assert_eq!(res, Some(DialogResult::Input("Alice".to_string())));
     }
 }
