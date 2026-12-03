@@ -273,6 +273,11 @@ fn wrap_paragraph(
 
         // Check if word itself exceeds width
         if word_width > options.width {
+            if is_whitespace_only {
+                // An over-wide whitespace run cannot fit on a line without
+                // emitting a phantom blank line once trimmed.
+                continue;
+            }
             if char_fallback {
                 // Break the long word into pieces
                 wrap_long_word(word, options, lines, current_line, current_width);
@@ -530,6 +535,9 @@ fn wrap_paragraph_in<'a>(
         }
 
         if word_width > options.width {
+            if is_whitespace_only {
+                continue;
+            }
             if char_fallback {
                 wrap_long_word_in(arena, word, options, lines, current_line, current_width);
             } else {
@@ -913,10 +921,7 @@ const KP_MAX_LOOKAHEAD: usize = 1024;
 /// Returns `BADNESS_INF` if the line overflows (`slack < 0`).
 /// Returns 0 for the last line (TeX convention).
 #[inline]
-fn knuth_plass_badness(slack: i64, width: usize, is_last_line: bool) -> u64 {
-    if slack < 0 {
-        return BADNESS_INF;
-    }
+fn knuth_plass_badness_slack(slack: usize, width: usize, is_last_line: bool) -> u64 {
     if is_last_line {
         return 0;
     }
@@ -926,6 +931,15 @@ fn knuth_plass_badness(slack: i64, width: usize, is_last_line: bool) -> u64 {
 
     let ratio = slack as f64 / width as f64;
     (ratio * ratio * ratio * BADNESS_SCALE as f64) as u64
+}
+
+#[cfg(test)]
+#[inline]
+fn knuth_plass_badness(slack: i64, width: usize, is_last_line: bool) -> u64 {
+    if slack < 0 {
+        return BADNESS_INF;
+    }
+    knuth_plass_badness_slack(slack as usize, width, is_last_line)
 }
 
 /// Check if a character is a breaking whitespace (candidate for wrapping).
@@ -1101,13 +1115,12 @@ pub fn wrap_optimal(text: &str, width: usize) -> KpBreakResult {
                 break;
             }
 
-            let slack = width as i64 - line_width as i64;
             let is_last = j == n;
             let badness = if line_width > width {
                 // Single word too wide — must force-break
                 PENALTY_FORCE_BREAK
             } else {
-                knuth_plass_badness(slack, width, is_last)
+                knuth_plass_badness_slack(width - line_width, width, is_last)
             };
 
             let candidate = cost[i].saturating_add(badness);
@@ -1155,12 +1168,11 @@ pub fn wrap_optimal(text: &str, width: usize) -> KpBreakResult {
 
         // Compute this line's badness for diagnostics
         let line_w = display_width(trimmed.as_str());
-        let slack = width as i64 - line_w as i64;
         let is_last = idx == break_count - 1;
-        let bad = if slack < 0 {
+        let bad = if line_w > width {
             PENALTY_FORCE_BREAK
         } else {
-            knuth_plass_badness(slack, width, is_last)
+            knuth_plass_badness_slack(width - line_w, width, is_last)
         };
 
         lines.push(trimmed);
@@ -1295,12 +1307,11 @@ fn wrap_optimal_paragraph_in<'a>(
                 break;
             }
 
-            let slack = width as i64 - line_width as i64;
             let is_last = j == n;
             let badness = if line_width > width {
                 PENALTY_FORCE_BREAK
             } else {
-                knuth_plass_badness(slack, width, is_last)
+                knuth_plass_badness_slack(width - line_width, width, is_last)
             };
 
             let candidate = cost[i].saturating_add(badness);
@@ -3442,5 +3453,50 @@ mod proptests {
                 prop_assert_eq!(in_arena_default, owned_default_slices.as_slice());
             }
         }
+    }
+
+    #[test]
+    fn wrap_optimal_handles_widths_above_i64_max_without_overflow() {
+        let huge = (i64::MAX as usize) + 1;
+        assert_eq!(
+            wrap_text("hello world", huge, WrapMode::Optimal),
+            vec!["hello world"]
+        );
+
+        let res = wrap_optimal("hello world", usize::MAX);
+        assert_eq!(res.lines, vec!["hello world"]);
+        assert_eq!(res.total_cost, 0);
+        assert_eq!(res.line_badness, vec![0]);
+
+        let arena = ftui_core::arena::FrameArena::new(4096);
+        assert_eq!(
+            wrap_text_in(&arena, "hello world", usize::MAX, WrapMode::Optimal),
+            vec!["hello world"]
+        );
+    }
+
+    #[test]
+    fn wrap_preserve_indent_drops_overwide_whitespace_without_phantom_blank_lines() {
+        let opts_word = WrapOptions::new(4)
+            .mode(WrapMode::Word)
+            .preserve_indent(true);
+        assert_eq!(
+            wrap_with_options("aaaa     bb", &opts_word),
+            vec!["aaaa", "bb"]
+        );
+
+        let opts_wordchar = WrapOptions::new(4)
+            .mode(WrapMode::WordChar)
+            .preserve_indent(true);
+        assert_eq!(
+            wrap_with_options("aaaa         bb", &opts_wordchar),
+            vec!["aaaa", "bb"]
+        );
+
+        let arena = ftui_core::arena::FrameArena::new(4096);
+        assert_eq!(
+            wrap_with_options_in(&arena, "aaaa     bb", &opts_word),
+            vec!["aaaa", "bb"]
+        );
     }
 }

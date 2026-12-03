@@ -360,10 +360,9 @@ impl Editor {
     /// Get the text of a specific line (without trailing newline).
     #[must_use]
     pub fn line_text(&self, line: usize) -> Option<String> {
-        self.rope.line(line).map(|cow| {
-            let s = cow.as_ref();
-            s.trim_end_matches('\n').trim_end_matches('\r').to_string()
-        })
+        self.rope
+            .line(line)
+            .map(|cow| crate::cursor::strip_trailing_newline(cow.as_ref()).to_string())
     }
 
     // ====================================================================
@@ -651,7 +650,7 @@ impl Editor {
         let old_pos = self.cursor;
         let line_end = nav.logical_line_end(old_pos);
 
-        if line_end == old_pos {
+        if line_end.line == old_pos.line && line_end.grapheme == old_pos.grapheme {
             // At end of line: delete the newline to join lines
             let deleted = self.delete_forward();
             self.break_undo_group();
@@ -2598,5 +2597,26 @@ mod proptests {
             ed.text(),
             "a\u{2067}مرحبا\u{2069}\u{202e}b\u{2028}c\u{2029}d\t\ne"
         );
+    }
+
+    #[test]
+    fn line_text_strips_unicode_line_terminators() {
+        let mut ed = Editor::new();
+        ed.insert_text("hello\u{2028}world\u{2029}end");
+        assert_eq!(ed.line_count(), 3);
+        assert_eq!(ed.line_text(0).as_deref(), Some("hello"));
+        assert_eq!(ed.line_text(1).as_deref(), Some("world"));
+        assert_eq!(ed.line_text(2).as_deref(), Some("end"));
+    }
+
+    #[cfg(feature = "bidi")]
+    #[test]
+    fn delete_to_end_of_line_joins_next_line_at_eol_in_visual_bidi() {
+        let mut ed = Editor::new().with_visual_bidi(true);
+        ed.insert_text("\nnext");
+        ed.move_to_document_start();
+        ed.insert_text("a אב");
+        assert!(ed.delete_to_end_of_line());
+        assert_eq!(ed.text(), "a אבnext");
     }
 }

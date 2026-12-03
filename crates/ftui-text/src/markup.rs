@@ -369,11 +369,10 @@ impl MarkupParser {
         self.current_style = entry.previous_style;
 
         // Re-apply styles from any stack entries that were above the removed
-        // entry (now shifted down to entry_idx..).
-        for remaining in &self.style_stack[entry_idx..] {
-            // Because we removed an entry below this one, we must rebuild the
-            // accumulated style chain. We use the stored style_delta to exactly
-            // replay the effect of each remaining tag.
+        // entry (now shifted down to entry_idx..) and refresh their saved
+        // `previous_style` so popping them later cannot resurrect the removed tag.
+        for remaining in &mut self.style_stack[entry_idx..] {
+            remaining.previous_style = self.current_style;
             self.current_style = self.current_style.merge(&remaining.style_delta);
         }
 
@@ -1378,5 +1377,19 @@ mod tests {
     fn markup_error_is_std_error() {
         let err: Box<dyn std::error::Error> = Box::new(MarkupError::EmptyTag { position: 0 });
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn interleaved_closing_tags_do_not_resurrect_closed_outer_style() {
+        let text = parse_markup("[fg=red][bg=blue]a[/fg]b[/bg]c").unwrap();
+        let line = &text.lines()[0];
+        assert_eq!(line.to_plain_text(), "abc");
+        let last_span = line.spans().last().expect("trailing span 'c'");
+        assert_eq!(last_span.as_str(), "c");
+        assert!(
+            last_span.style.is_none(),
+            "trailing text after closing all interleaved tags must have no style, got {:?}",
+            last_span.style
+        );
     }
 }

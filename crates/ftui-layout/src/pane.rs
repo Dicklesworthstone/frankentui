@@ -355,6 +355,7 @@ pub enum PaneInvariantCode {
     CycleDetected,
     UnreachableNode,
     NextIdNotGreaterThanExisting,
+    ZeroPaneId,
 }
 
 /// One actionable invariant finding.
@@ -839,8 +840,9 @@ impl PaneAffordanceMotion {
         } else {
             affordance_ease_out_bps(period - p, period - half)
         };
-        let span = PANE_AFFORDANCE_EMPHASIS_FULL_BPS - self.pulse_floor_bps;
-        self.pulse_floor_bps + ((u32::from(ramp) * u32::from(span)) / 10_000) as u16
+        let floor = self.pulse_floor_bps.min(PANE_AFFORDANCE_EMPHASIS_FULL_BPS);
+        let span = PANE_AFFORDANCE_EMPHASIS_FULL_BPS - floor;
+        floor + ((u32::from(ramp) * u32::from(span)) / 10_000) as u16
     }
 }
 
@@ -893,7 +895,8 @@ impl PanePressureSnapProfile {
 
     #[must_use]
     pub fn apply_to_tuning(self, base: PaneSnapTuning) -> PaneSnapTuning {
-        let scaled_step = ((u32::from(base.step_bps) * (11_000 - u32::from(self.strength_bps)))
+        let clamped_strength = self.strength_bps.min(10_000);
+        let scaled_step = ((u32::from(base.step_bps) * (11_000 - u32::from(clamped_strength)))
             / 10_000)
             .clamp(100, 10_000);
         PaneSnapTuning {
@@ -2178,8 +2181,12 @@ impl PaneCoordinateNormalizer {
                     self.rounding,
                 )?;
                 (
-                    css_x - i64::from(self.viewport_origin_css.x),
-                    css_y - i64::from(self.viewport_origin_css.y),
+                    css_x
+                        .checked_sub(i64::from(self.viewport_origin_css.x))
+                        .ok_or(PaneCoordinateNormalizationError::CoordinateOverflow)?,
+                    css_y
+                        .checked_sub(i64::from(self.viewport_origin_css.y))
+                        .ok_or(PaneCoordinateNormalizationError::CoordinateOverflow)?,
                 )
             }
             PaneInputCoordinate::Cell { position } => {
@@ -2227,8 +2234,12 @@ impl PaneCoordinateNormalizer {
             self.rounding,
         )?;
 
-        let global_cell_x = local_cell_x + i64::from(self.viewport_origin_cells.x);
-        let global_cell_y = local_cell_y + i64::from(self.viewport_origin_cells.y);
+        let global_cell_x = local_cell_x
+            .checked_add(i64::from(self.viewport_origin_cells.x))
+            .ok_or(PaneCoordinateNormalizationError::CoordinateOverflow)?;
+        let global_cell_y = local_cell_y
+            .checked_add(i64::from(self.viewport_origin_cells.y))
+            .ok_or(PaneCoordinateNormalizationError::CoordinateOverflow)?;
 
         Ok(PaneNormalizedCoordinate {
             global_cell: PanePointerPosition::new(to_i32(global_cell_x)?, to_i32(global_cell_y)?),
@@ -3224,7 +3235,10 @@ impl std::error::Error for PaneDragResizeMachineError {
 }
 
 fn delta(origin: PanePointerPosition, current: PanePointerPosition) -> (i32, i32) {
-    (current.x - origin.x, current.y - origin.y)
+    (
+        current.x.saturating_sub(origin.x),
+        current.y.saturating_sub(origin.y),
+    )
 }
 
 fn crossed_drag_threshold(
@@ -3232,10 +3246,10 @@ fn crossed_drag_threshold(
     current: PanePointerPosition,
     threshold: u16,
 ) -> bool {
-    let (dx, dy) = delta(origin, current);
-    let threshold = i64::from(threshold);
-    let squared_distance = i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy);
-    squared_distance >= threshold * threshold
+    let dx = u128::from(current.x.abs_diff(origin.x));
+    let dy = u128::from(current.y.abs_diff(origin.y));
+    let threshold = u128::from(threshold);
+    dx * dx + dy * dy >= threshold * threshold
 }
 
 fn cancel_target_matches(active: PaneResizeTarget, incoming: Option<PaneResizeTarget>) -> bool {
@@ -3354,8 +3368,8 @@ fn classify_resize_grip(
 }
 
 fn euclidean_distance(a: PanePointerPosition, b: PanePointerPosition) -> f64 {
-    let dx = f64::from(a.x - b.x);
-    let dy = f64::from(a.y - b.y);
+    let dx = f64::from(a.x) - f64::from(b.x);
+    let dy = f64::from(a.y) - f64::from(b.y);
     (dx * dx + dy * dy).sqrt()
 }
 
@@ -5907,13 +5921,32 @@ impl PaneTree {
                 denominator: 1,
             })?;
 
+        // When `primary` is a direct child of `self.root`, detaching `primary`
+        // collapses `self.root` into its sibling, so moving onto `self.root`
+        // would fail with `TargetRemovedByDetach`. Target the surviving sibling
+        // instead so `Focus`/`Monitor` work on 2-pane trees and top-level panes.
+        let top_level_target = || {
+            if self.nodes.get(&primary).and_then(|node| node.parent) == Some(self.root)
+                && let Some(PaneNodeKind::Split(root_split)) =
+                    self.nodes.get(&self.root).map(|node| &node.kind)
+            {
+                if root_split.first == primary {
+                    root_split.second
+                } else {
+                    root_split.first
+                }
+            } else {
+                self.root
+            }
+        };
+
         let mut operations = Vec::new();
         match mode {
             PaneLayoutIntelligenceMode::Focus => {
                 if primary != self.root {
                     operations.push(PaneOperation::MoveSubtree {
                         source: primary,
-                        target: self.root,
+                        target: top_level_target(),
                         axis: SplitAxis::Horizontal,
                         ratio: focused_ratio,
                         placement: PanePlacement::IncomingFirst,
@@ -5923,6 +5956,9 @@ impl PaneTree {
             PaneLayoutIntelligenceMode::Compare => {
                 if let Some(other) = secondary
                     && other != primary
+                    && primary != self.root
+                    && matches!(self.is_ancestor(primary, other), Ok(false))
+                    && self.nodes.get(&primary).and_then(|node| node.parent) != Some(other)
                 {
                     operations.push(PaneOperation::MoveSubtree {
                         source: primary,
@@ -5937,7 +5973,7 @@ impl PaneTree {
                 if primary != self.root {
                     operations.push(PaneOperation::MoveSubtree {
                         source: primary,
-                        target: self.root,
+                        target: top_level_target(),
                         axis: SplitAxis::Vertical,
                         ratio: monitor_ratio,
                         placement: PanePlacement::IncomingFirst,
@@ -7087,8 +7123,39 @@ fn build_invariant_report(snapshot: &PaneTreeSnapshot) -> PaneInvariantReport {
         );
     }
 
+    if snapshot.root.get() == 0 {
+        push_invariant_issue(
+            &mut issues,
+            PaneInvariantCode::ZeroPaneId,
+            false,
+            Some(snapshot.root),
+            None,
+            "root pane id must be non-zero",
+        );
+    }
+    if snapshot.next_id.get() == 0 {
+        push_invariant_issue(
+            &mut issues,
+            PaneInvariantCode::ZeroPaneId,
+            false,
+            Some(snapshot.next_id),
+            None,
+            "next_id must be non-zero",
+        );
+    }
+
     let mut nodes = BTreeMap::new();
     for node in &snapshot.nodes {
+        if node.id.get() == 0 {
+            push_invariant_issue(
+                &mut issues,
+                PaneInvariantCode::ZeroPaneId,
+                false,
+                Some(node.id),
+                None,
+                "pane node id must be non-zero",
+            );
+        }
         if nodes.insert(node.id, node.clone()).is_some() {
             push_invariant_issue(
                 &mut issues,
@@ -7495,6 +7562,10 @@ fn validate_tree(
     next_id: PaneId,
     nodes: &BTreeMap<PaneId, PaneNodeRecord>,
 ) -> Result<(), PaneModelError> {
+    if root.get() == 0 || next_id.get() == 0 {
+        return Err(PaneModelError::ZeroPaneId);
+    }
+
     if !nodes.contains_key(&root) {
         return Err(PaneModelError::MissingRoot { root });
     }
@@ -7510,6 +7581,9 @@ fn validate_tree(
     let mut expected_parents = BTreeMap::new();
 
     for node in nodes.values() {
+        if node.id.get() == 0 {
+            return Err(PaneModelError::ZeroPaneId);
+        }
         node.constraints.validate(node.id)?;
 
         if let Some(parent) = node.parent
@@ -7714,7 +7788,7 @@ fn solve_split_sizes(
     let feasible_first_min = first.min.max(available.saturating_sub(second_max));
     let feasible_first_max = first_max.min(available.saturating_sub(second.min));
 
-    if feasible_first_min > feasible_first_max {
+    if first.min > available || second.min > available || feasible_first_min > feasible_first_max {
         return Err(PaneModelError::OverconstrainedSplit {
             node_id,
             axis,
@@ -11611,5 +11685,89 @@ mod tests {
             tree.operations_for_transition(&stale, &layout, neutral_pressure())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn drag_distance_and_bps_clamping_and_normalizer_avoid_overflow_panics() {
+        assert!(PaneDragBehaviorTuning::default().should_start_drag(
+            PanePointerPosition::new(i32::MIN, 0),
+            PanePointerPosition::new(i32::MAX, 0),
+        ));
+        let dist = euclidean_distance(
+            PanePointerPosition::new(i32::MIN, 0),
+            PanePointerPosition::new(i32::MAX, 0),
+        );
+        assert!(dist.is_finite() && dist > 4_000_000_000.0);
+
+        let pulse = PaneAffordanceMotion {
+            pulse_floor_bps: 10_001,
+            ..Default::default()
+        }
+        .active_pulse_bps(0);
+        assert_eq!(pulse, PANE_AFFORDANCE_EMPHASIS_FULL_BPS);
+
+        let tuning = PanePressureSnapProfile {
+            strength_bps: 11_001,
+            hysteresis_bps: 0,
+        }
+        .apply_to_tuning(PaneSnapTuning::default());
+        assert!((100..=10_000).contains(&tuning.step_bps));
+
+        let norm = PaneCoordinateNormalizer::new(
+            PanePointerPosition::new(i32::MAX, 0),
+            PanePointerPosition::new(-2, 0),
+            1,
+            1,
+            PaneScaleFactor::new(1, u32::MAX).unwrap(),
+            PaneScaleFactor::ONE,
+            PaneCoordinateRoundingPolicy::TowardNegativeInfinity,
+        )
+        .unwrap();
+        assert_eq!(
+            norm.normalize(PaneInputCoordinate::DevicePixels {
+                position: PanePointerPosition::new(i32::MIN, 0),
+            }),
+            Err(PaneCoordinateNormalizationError::CoordinateOverflow)
+        );
+    }
+
+    #[test]
+    fn intelligence_mode_focus_and_monitor_succeed_on_two_pane_tree() {
+        for mode in [
+            PaneLayoutIntelligenceMode::Focus,
+            PaneLayoutIntelligenceMode::Monitor,
+        ] {
+            let mut tree = PaneTree::from_snapshot(make_valid_snapshot()).unwrap();
+            let ops = tree.plan_intelligence_mode(mode, id(2)).unwrap();
+            assert!(!ops.is_empty());
+            for (i, op) in ops.into_iter().enumerate() {
+                tree.apply_operation((i + 1) as u64, op)
+                    .expect("planned intelligence operation must succeed on 2-pane tree");
+            }
+        }
+    }
+
+    #[test]
+    fn deserialized_zero_pane_id_is_rejected() {
+        let zero: PaneId = serde_json::from_str("0").unwrap();
+        let snap = PaneTreeSnapshot {
+            schema_version: PANE_TREE_SCHEMA_VERSION,
+            root: zero,
+            next_id: id(1),
+            nodes: vec![PaneNodeRecord::leaf(zero, None, PaneLeaf::new("zero"))],
+            extensions: Default::default(),
+        };
+        let report = snap.invariant_report();
+        assert!(report.has_errors());
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.code == PaneInvariantCode::ZeroPaneId)
+        );
+        assert!(matches!(
+            PaneTree::from_snapshot(snap),
+            Err(PaneModelError::ZeroPaneId)
+        ));
     }
 }

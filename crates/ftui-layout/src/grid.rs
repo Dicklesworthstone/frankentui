@@ -313,7 +313,7 @@ impl GridLayout {
         }
         // Add gaps between columns (not after last)
         if end_col > col + 1 {
-            let gap_count = (end_col - col - 1) as u16;
+            let gap_count = u16::try_from(end_col - col - 1).unwrap_or(u16::MAX);
             width = width.saturating_add(self.col_gap.saturating_mul(gap_count));
         }
 
@@ -323,7 +323,7 @@ impl GridLayout {
             height = height.saturating_add(self.row_heights[r]);
         }
         if end_row > row + 1 {
-            let gap_count = (end_row - row - 1) as u16;
+            let gap_count = u16::try_from(end_row - row - 1).unwrap_or(u16::MAX);
             height = height.saturating_add(self.row_gap.saturating_mul(gap_count));
         }
 
@@ -914,5 +914,16 @@ mod tests {
         assert_eq!(r, layout.cell(0, 0));
         assert_eq!(r.width, 20);
         assert_eq!(r.height, 10);
+    }
+
+    #[test]
+    fn grid_layout_span_saturates_gap_count_over_u16_max() {
+        let grid = Grid::new()
+            .rows([Constraint::Fixed(10)])
+            .columns(std::iter::repeat_n(Constraint::Fixed(0), 65_537))
+            .col_gap(1);
+        let rect = grid.split(Rect::new(0, 0, 100, 10)).span(0, 0, 1, 65_537);
+        assert_eq!(rect.width, 100);
+        assert_eq!(rect.height, 10);
     }
 }

@@ -784,7 +784,7 @@ fn slice_span<'a>(
 fn span_is_whitespace(span: &Span<'_>) -> bool {
     span.as_str()
         .graphemes(true)
-        .all(|g| g.chars().all(|c| c.is_whitespace()))
+        .all(|g| g.chars().all(crate::wrap::is_breaking_whitespace))
 }
 
 fn trim_span_start<'a>(span: Span<'a>) -> Span<'a> {
@@ -793,7 +793,7 @@ fn trim_span_start<'a>(span: Span<'a>) -> Span<'a> {
     let mut found = false;
 
     for (idx, grapheme) in text.grapheme_indices(true) {
-        if grapheme.chars().all(|c| c.is_whitespace()) {
+        if grapheme.chars().all(crate::wrap::is_breaking_whitespace) {
             start = idx + grapheme.len();
             continue;
         }
@@ -818,7 +818,7 @@ fn trim_span_end<'a>(span: Span<'a>) -> Span<'a> {
     let mut found = false;
 
     for (idx, grapheme) in text.grapheme_indices(true).rev() {
-        if grapheme.chars().all(|c| c.is_whitespace()) {
+        if grapheme.chars().all(crate::wrap::is_breaking_whitespace) {
             end = idx;
             continue;
         }
@@ -997,9 +997,33 @@ fn wrap_line_chars<'a>(line: &Line<'a>, width: usize) -> Vec<Line<'a>> {
 }
 
 fn wrap_line_words<'a>(line: &Line<'a>, width: usize, char_fallback: bool) -> Vec<Line<'a>> {
-    let mut pieces: Vec<Span<'a>> = Vec::new();
+    struct WordRun<'a> {
+        spans: Vec<Span<'a>>,
+        width: usize,
+        is_ws: bool,
+    }
+
+    // Group adjacent non-whitespace pieces across styled span boundaries into
+    // atomic word runs so partial-word styling never introduces mid-word breaks.
+    let mut runs: Vec<WordRun<'a>> = Vec::new();
     for span in &line.spans {
-        pieces.extend(split_span_words(span));
+        for piece in split_span_words(span) {
+            let piece_width = piece.width();
+            let is_ws = span_is_whitespace(&piece);
+            if !is_ws
+                && let Some(last) = runs.last_mut()
+                && !last.is_ws
+            {
+                last.width += piece_width;
+                last.spans.push(piece);
+            } else {
+                runs.push(WordRun {
+                    spans: vec![piece],
+                    width: piece_width,
+                    is_ws,
+                });
+            }
+        }
     }
 
     let mut lines = Vec::new();
@@ -1007,16 +1031,15 @@ fn wrap_line_words<'a>(line: &Line<'a>, width: usize, char_fallback: bool) -> Ve
     let mut current_width = 0;
     let mut first_line = true;
 
-    for piece in pieces {
-        let piece_width = piece.width();
-        let is_ws = span_is_whitespace(&piece);
-
-        if current_width + piece_width <= width {
-            if current_width == 0 && !first_line && is_ws {
+    for run in runs {
+        if current_width + run.width <= width {
+            if current_width == 0 && !first_line && run.is_ws {
                 continue;
             }
-            current_width += piece_width;
-            push_span_merged(&mut current, piece);
+            current_width += run.width;
+            for piece in run.spans {
+                push_span_merged(&mut current, piece);
+            }
             continue;
         }
 
@@ -1027,77 +1050,86 @@ fn wrap_line_words<'a>(line: &Line<'a>, width: usize, char_fallback: bool) -> Ve
             first_line = false;
         }
 
-        if piece_width > width {
+        if run.is_ws && !first_line {
+            continue;
+        }
+
+        if run.width > width {
             if char_fallback {
-                let text = piece.as_str();
-                let borrowed_base = match &piece.content {
-                    Cow::Borrowed(s) => Some(*s),
-                    Cow::Owned(_) => None,
-                };
-                let printable_ascii = crate::ascii_width(text).is_some();
-                let mut offset = 0;
-                while offset < text.len() {
-                    if current_width >= width && !current.is_empty() {
-                        lines.push(trim_line_trailing(current));
-                        current = Line::new();
-                        current_width = 0;
-                        first_line = false;
-                    }
-
-                    let available = width.saturating_sub(current_width).max(1);
-                    let rest = &text[offset..];
-                    let byte_pos = match split_prefix_by_cells(rest, available, printable_ascii) {
-                        PrefixSplit::Fits { .. } => rest.len(),
-                        PrefixSplit::Split { byte_pos, .. } => byte_pos,
+                for piece in run.spans {
+                    let text = piece.as_str();
+                    let borrowed_base = match &piece.content {
+                        Cow::Borrowed(s) => Some(*s),
+                        Cow::Owned(_) => None,
                     };
+                    let printable_ascii = crate::ascii_width(text).is_some();
+                    let mut offset = 0;
+                    while offset < text.len() {
+                        if current_width >= width && !current.is_empty() {
+                            lines.push(trim_line_trailing(current));
+                            current = Line::new();
+                            current_width = 0;
+                            first_line = false;
+                        }
 
-                    if byte_pos == 0 && !current.is_empty() {
-                        lines.push(trim_line_trailing(current));
-                        current = Line::new();
-                        current_width = 0;
-                        first_line = false;
-                        continue;
-                    }
-
-                    // Force progress if the first grapheme is too wide for `available`
-                    // and we are at the start of a line (so we can't wrap further).
-                    let byte_pos = if byte_pos == 0 && current.is_empty() {
-                        let first_w = rest.graphemes(true).next().map(grapheme_width).unwrap_or(1);
-                        match split_prefix_by_cells(rest, first_w.max(1), printable_ascii) {
+                        let available = width.saturating_sub(current_width).max(1);
+                        let rest = &text[offset..];
+                        let byte_pos = match split_prefix_by_cells(rest, available, printable_ascii)
+                        {
                             PrefixSplit::Fits { .. } => rest.len(),
                             PrefixSplit::Split { byte_pos, .. } => byte_pos,
+                        };
+
+                        if byte_pos == 0 && !current.is_empty() {
+                            lines.push(trim_line_trailing(current));
+                            current = Line::new();
+                            current_width = 0;
+                            first_line = false;
+                            continue;
                         }
-                    } else {
-                        byte_pos
-                    };
 
-                    let mut left = slice_span(&piece, borrowed_base, offset..offset + byte_pos);
+                        // Force progress if the first grapheme is too wide for `available`
+                        // and we are at the start of a line (so we can't wrap further).
+                        let byte_pos = if byte_pos == 0 && current.is_empty() {
+                            let first_w =
+                                rest.graphemes(true).next().map(grapheme_width).unwrap_or(1);
+                            match split_prefix_by_cells(rest, first_w.max(1), printable_ascii) {
+                                PrefixSplit::Fits { .. } => rest.len(),
+                                PrefixSplit::Split { byte_pos, .. } => byte_pos,
+                            }
+                        } else {
+                            byte_pos
+                        };
 
-                    if current_width == 0 && !first_line {
-                        left = trim_span_start(left);
+                        let mut left = slice_span(&piece, borrowed_base, offset..offset + byte_pos);
+
+                        if current_width == 0 && !first_line {
+                            left = trim_span_start(left);
+                        }
+
+                        if !left.is_empty() {
+                            current_width += left.width();
+                            push_span_merged(&mut current, left);
+                        }
+
+                        if current_width >= width && !current.is_empty() {
+                            lines.push(trim_line_trailing(current));
+                            current = Line::new();
+                            current_width = 0;
+                            first_line = false;
+                        }
+
+                        offset += byte_pos;
                     }
-
-                    if !left.is_empty() {
-                        current_width += left.width();
-                        push_span_merged(&mut current, left);
-                    }
-
-                    if current_width >= width && !current.is_empty() {
-                        lines.push(trim_line_trailing(current));
-                        current = Line::new();
-                        current_width = 0;
-                        first_line = false;
-                    }
-
-                    offset += byte_pos;
                 }
-            } else if !is_ws {
-                let mut trimmed = piece;
-                if !first_line {
-                    trimmed = trim_span_start(trimmed);
-                }
-                if !trimmed.is_empty() {
-                    push_span_merged(&mut current, trimmed);
+            } else if !run.is_ws {
+                for mut piece in run.spans {
+                    if !first_line && current.is_empty() {
+                        piece = trim_span_start(piece);
+                    }
+                    if !piece.is_empty() {
+                        push_span_merged(&mut current, piece);
+                    }
                 }
                 lines.push(trim_line_trailing(current));
                 current = Line::new();
@@ -1107,13 +1139,14 @@ fn wrap_line_words<'a>(line: &Line<'a>, width: usize, char_fallback: bool) -> Ve
             continue;
         }
 
-        let mut trimmed = piece;
-        if !first_line {
-            trimmed = trim_span_start(trimmed);
-        }
-        if !trimmed.is_empty() {
-            current_width += trimmed.width();
-            push_span_merged(&mut current, trimmed);
+        for mut piece in run.spans {
+            if !first_line && current.is_empty() {
+                piece = trim_span_start(piece);
+            }
+            if !piece.is_empty() {
+                current_width += piece.width();
+                push_span_merged(&mut current, piece);
+            }
         }
     }
 
@@ -2064,5 +2097,34 @@ mod proptests {
 
             prop_assert_eq!(plain, expected);
         }
+    }
+
+    #[test]
+    fn line_wrap_preserves_nbsp_and_keeps_multi_span_words_atomic() {
+        let nbsp_char: Vec<String> = Line::raw("100\u{00A0}%")
+            .wrap(4, WrapMode::Char)
+            .into_iter()
+            .map(|l| l.to_plain_text())
+            .collect();
+        assert_eq!(nbsp_char, vec!["100\u{00A0}", "%"]);
+
+        let nbsp_word: Vec<String> = Line::raw("hello \u{00A0}world")
+            .wrap(8, WrapMode::Word)
+            .into_iter()
+            .map(|l| l.to_plain_text())
+            .collect();
+        assert_eq!(nbsp_word, vec!["hello", "\u{00A0}world"]);
+
+        let styled = Line::from_spans([
+            Span::raw("hello "),
+            Span::styled("wor", Style::new().bold()),
+            Span::raw("ld"),
+        ]);
+        let wrapped: Vec<String> = styled
+            .wrap(9, WrapMode::Word)
+            .into_iter()
+            .map(|l| l.to_plain_text())
+            .collect();
+        assert_eq!(wrapped, vec!["hello", "world"]);
     }
 }

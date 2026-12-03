@@ -573,7 +573,7 @@ fn line_text<'a>(rope: &'a Rope, line: usize) -> Cow<'a, str> {
 /// (bd-jlecn): with the terminator counted as content, `move_grapheme_backward`
 /// returned a position on the previous line that resolved to the *same* byte
 /// offset as the cursor, so the delete range was empty.
-fn strip_trailing_newline(text: &str) -> &str {
+pub(crate) fn strip_trailing_newline(text: &str) -> &str {
     // CRLF first: the CR belongs to the same terminator as the LF.
     if let Some(stripped) = text.strip_suffix('\n') {
         return stripped.strip_suffix('\r').unwrap_or(stripped);

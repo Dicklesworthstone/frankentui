@@ -211,14 +211,13 @@ impl Rope {
     #[must_use]
     pub fn line_col_to_byte(&self, line_idx: usize, col: usize) -> usize {
         let line_start = self.line_to_char(line_idx);
-        // Saturating: an out-of-range line clamps everywhere else here, but
-        // `line_idx + 1` overflowed for usize::MAX (a debug panic).
-        let next_line_start = if line_idx.saturating_add(1) < self.len_lines() {
-            self.line_to_char(line_idx + 1)
+        let line_len = if let Some(line) = self.line(line_idx) {
+            crate::cursor::strip_trailing_newline(line.as_ref())
+                .chars()
+                .count()
         } else {
-            self.len_chars()
+            0
         };
-        let line_len = next_line_start.saturating_sub(line_start);
 
         let char_idx = line_start
             .saturating_add(col.min(line_len))
@@ -773,5 +772,18 @@ mod tests {
             let rope = Rope::from(s.as_str());
             prop_assert!(rope.grapheme_count() <= rope.len_chars());
         }
+    }
+
+    #[test]
+    fn line_col_to_byte_clamps_within_target_line() {
+        let rope = Rope::from("abc\ndef");
+        let b = rope.line_col_to_byte(0, 100);
+        assert_eq!(b, 3);
+        assert_eq!(rope.byte_to_line_col(b), (0, 3));
+
+        let crlf = Rope::from("abc\r\ndef");
+        let b_crlf = crlf.line_col_to_byte(0, 100);
+        assert_eq!(b_crlf, 3);
+        assert_eq!(crlf.byte_to_line_col(b_crlf), (0, 3));
     }
 }

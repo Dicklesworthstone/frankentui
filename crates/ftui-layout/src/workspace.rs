@@ -130,6 +130,15 @@ impl WorkspaceSnapshot {
                     .unwrap_or_default(),
             });
         }
+        // Enforce the full PaneTree constructor invariants as well (including
+        // PANE_TREE_MAX_DEPTH and non-zero IDs) so a validated workspace can
+        // always be loaded via PaneTree::from_snapshot.
+        if let Err(err) = PaneTree::from_snapshot(self.pane_tree.clone()) {
+            return Err(WorkspaceValidationError::PaneTreeInvalid {
+                issue_count: 1,
+                first_issue: err.to_string(),
+            });
+        }
 
         // Active pane must exist in the tree if set
         if let Some(active_id) = self.active_pane_id {
@@ -1181,5 +1190,56 @@ mod tests {
         assert_eq!(r1.snapshot, r2.snapshot);
         assert_eq!(r1.decision(), r2.decision());
         assert_eq!(r1.state_checksum(), r2.state_checksum());
+    }
+
+    #[test]
+    fn validate_rejects_pane_tree_exceeding_max_depth() {
+        let depth = (crate::pane::PANE_TREE_MAX_DEPTH + 1) as u64;
+        let mut nodes = Vec::new();
+        let mut next_id = 1u64;
+        let root_id = PaneId::new(next_id).unwrap();
+        next_id += 1;
+        let mut current = root_id;
+        let mut parent = None;
+        for level in 0..depth {
+            let left_leaf = PaneId::new(next_id).unwrap();
+            next_id += 1;
+            let right_child = PaneId::new(next_id).unwrap();
+            next_id += 1;
+            nodes.push(PaneNodeRecord::split(
+                current,
+                parent,
+                PaneSplit {
+                    axis: SplitAxis::Horizontal,
+                    ratio: PaneSplitRatio::default(),
+                    first: left_leaf,
+                    second: right_child,
+                },
+            ));
+            nodes.push(PaneNodeRecord::leaf(
+                left_leaf,
+                Some(current),
+                PaneLeaf::new(format!("leaf-{level}")),
+            ));
+            parent = Some(current);
+            current = right_child;
+        }
+        nodes.push(PaneNodeRecord::leaf(
+            current,
+            parent,
+            PaneLeaf::new("deepest"),
+        ));
+        let deep_tree = PaneTreeSnapshot {
+            schema_version: PANE_TREE_SCHEMA_VERSION,
+            root: root_id,
+            next_id: PaneId::new(next_id).unwrap(),
+            nodes,
+            extensions: Default::default(),
+        };
+        let ws = WorkspaceSnapshot::new(deep_tree, WorkspaceMetadata::new("deep"));
+        assert!(matches!(
+            ws.validate(),
+            Err(WorkspaceValidationError::PaneTreeInvalid { .. })
+        ));
     }
 }

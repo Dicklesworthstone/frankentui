@@ -1163,9 +1163,13 @@ pub(crate) fn solve_constraints_with_hints_into<F>(
     for (i, &constraint) in constraints.iter().enumerate() {
         match constraint {
             Constraint::Percentage(p) => {
-                let target = (available_size as f32 * p / 100.0)
-                    .round()
-                    .min(u16::MAX as f32) as u16;
+                let target = if p.is_finite() && p > 0.0 {
+                    (available_size as f32 * p / 100.0)
+                        .round()
+                        .min(u16::MAX as f32) as u16
+                } else {
+                    0
+                };
                 let needed = target.saturating_sub(sizes[i]);
                 let alloc = min(needed, remaining);
                 sizes[i] = sizes[i].saturating_add(alloc);
@@ -3357,5 +3361,20 @@ Grid 120x40 (3r x 2c)
                 prop_assert_eq!(in_arena_m, owned_m.as_slice());
             }
         }
+    }
+
+    #[test]
+    fn flex_percentage_nan_and_negative_allocate_zero() {
+        let rects = Flex::horizontal()
+            .constraints([Constraint::Percentage(f32::NAN), Constraint::Fill])
+            .split(Rect::new(0, 0, 100, 10));
+        assert_eq!(rects[0].width, 0);
+        assert_eq!(rects[1].width, 100);
+
+        let neg = Flex::horizontal()
+            .constraints([Constraint::Percentage(-25.0), Constraint::Fill])
+            .split(Rect::new(0, 0, 100, 10));
+        assert_eq!(neg[0].width, 0);
+        assert_eq!(neg[1].width, 100);
     }
 }
