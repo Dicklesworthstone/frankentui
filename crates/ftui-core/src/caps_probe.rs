@@ -798,8 +798,24 @@ fn read_tty_reply(timeout: Duration, is_reply: impl Fn(&[u8]) -> bool) -> Option
         .custom_flags(libc::O_NONBLOCK)
         .open("/dev/tty")
         .ok()?;
-    let mut reader = std::io::BufReader::new(tty);
-    read_probe_reply(&mut reader, timeout, is_reply)
+    read_reply_from_tty(tty, timeout, is_reply)
+}
+
+/// Read the awaited reply from an already-open nonblocking tty descriptor.
+///
+/// The descriptor is read directly, never through a `BufReader`. The reply
+/// and the user's next key or paste can arrive in the same `read(2)`; a
+/// buffered reader would pull those bytes in with the reply and drop them
+/// with its buffer. [`read_probe_reply`] reads one byte per call and stops at
+/// the end of the reply, so everything after it stays queued in the kernel
+/// for the runtime's input source.
+#[cfg(unix)]
+fn read_reply_from_tty(
+    mut tty: std::fs::File,
+    timeout: Duration,
+    is_reply: impl Fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    read_probe_reply(&mut tty, timeout, is_reply)
 }
 
 /// Check if a byte sequence represents a complete terminal response.
@@ -2417,6 +2433,49 @@ mod tests {
         writer_thread.join().expect("writer thread join");
 
         assert_eq!(result, b"\x1b[?1;2;4c");
+    }
+
+    /// The terminal's reply and the user's next input can arrive in the same
+    /// `read(2)`. Reading the reply must not consume anything after it: those
+    /// bytes stay queued on the descriptor for the runtime's input source.
+    /// A buffered reader used to pull them in with the reply and drop them.
+    #[cfg(unix)]
+    #[test]
+    fn tty_reply_read_leaves_input_after_the_reply_queued() {
+        use std::io::Read as _;
+
+        let (reader, mut writer) = UnixStream::pair().expect("unix stream pair");
+        reader
+            .set_nonblocking(true)
+            .expect("reader should be nonblocking");
+        let probe_side = reader.try_clone().expect("clone reader fd");
+        let tty = std::fs::File::from(std::os::fd::OwnedFd::from(probe_side));
+
+        // DECRPM reply, then a typed `q` and an Up arrow, in one write.
+        writer
+            .write_all(b"\x1b[?2026;2$yq\x1b[A")
+            .expect("write reply and input together");
+
+        let reply = read_reply_from_tty(tty, Duration::from_millis(500), |bytes| {
+            parse_decrpm_response(bytes).is_some()
+        });
+        assert_eq!(reply.as_deref(), Some(&b"\x1b[?2026;2$y"[..]));
+
+        let mut rest = Vec::new();
+        let mut chunk = [0u8; 64];
+        let mut reader = reader;
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => rest.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("read after probe: {error}"),
+            }
+        }
+        assert_eq!(
+            rest, b"q\x1b[A",
+            "input that followed the reply must still be readable from the tty"
+        );
     }
 
     // --- ProbeableCapability tests ---
