@@ -2606,6 +2606,14 @@ impl<W: Write> TerminalWriter<W> {
                 }
             }
 
+            // If pending overlay logs were deferred while the previous UI filled
+            // the whole screen and this frame just shrank into an active DECSTBM
+            // region, drain them into the scroll region now (after old UI rows
+            // above the new UI were cleared, and while the cursor is already saved).
+            if self.scroll_region_active && !self.pending_logs.is_empty() {
+                self.flush_pending_logs(false)?;
+            }
+
             // Restore cursor
             self.writer().write_all(CURSOR_RESTORE)?;
             self.cursor_saved = false;
@@ -2985,6 +2993,9 @@ impl<W: Write> TerminalWriter<W> {
         }
 
         if self.scroll_region_active {
+            if !self.pending_logs.is_empty() {
+                self.flush_pending_logs(false)?;
+            }
             // A DECSTBM region matching the current effective height is
             // active: parking at its bottom margin lets every LF scroll the
             // log region alone, accumulating lines into scrollback. Bound the
@@ -3280,6 +3291,56 @@ impl<W: Write> TerminalWriter<W> {
         ) || self.term_height == 0
         {
             return Ok(false);
+        }
+
+        if self.scroll_region_active {
+            if without_ui {
+                // Full-screen no-UI stream requires full-screen scrolling;
+                // deactivate DECSTBM first so LF on the bottom row scrolls.
+                self.deactivate_scroll_region()?;
+            } else {
+                // DECSTBM is active for the current UI: stream queued logs into
+                // the scroll region instead of using the overlay path, whose LF
+                // below the bottom margin would not scroll and would overwrite UI.
+                let visible_height = self.effective_ui_height().min(self.term_height);
+                if visible_height >= self.term_height {
+                    return Ok(false);
+                }
+                let lines = std::mem::take(&mut self.pending_logs);
+                self.pending_log_bytes = 0;
+                self.logs_held_across_resize = false;
+                self.overlay_open = None;
+
+                let save_cursor = !self.cursor_saved;
+                if save_cursor {
+                    self.writer().write_all(CURSOR_SAVE)?;
+                }
+                let write_result: io::Result<()> = (|| {
+                    self.writer().write_all(SGR_RESET)?;
+                    for line in &lines {
+                        if !self.position_cursor_for_log(visible_height)? {
+                            return Ok(());
+                        }
+                        if !line.text.is_empty() {
+                            self.write_log_payload(&line.text, line.mode)?;
+                            self.advance_decstbm_col(&line.text);
+                        }
+                        if line.terminated {
+                            self.writer().write_all(b"\r\n")?;
+                            self.advance_decstbm_col("\r\n");
+                        }
+                    }
+                    Ok(())
+                })();
+                let restore_result = if save_cursor {
+                    self.writer().write_all(CURSOR_RESTORE)
+                } else {
+                    Ok(())
+                };
+                write_result?;
+                restore_result?;
+                return Ok(false);
+            }
         }
 
         // `start`: where the stream begins (and the screen is erased from);
@@ -10696,5 +10757,61 @@ mod tests {
         assert!(writer.last_ui_cursor.is_none());
         assert!(!writer.decstbm_row_occupied);
         assert_eq!(writer.decstbm_col, 0);
+    }
+
+    #[test]
+    fn inline_auto_shrink_from_fullscreen_streams_pending_logs_via_decstbm_without_clobbering_ui() {
+        let mut caps = TerminalCapabilities::from_profile(
+            ftui_core::terminal_capabilities::TerminalProfile::Kitty,
+        );
+        caps.scroll_region = true;
+        let mut writer = TerminalWriter::new(
+            Vec::new(),
+            ScreenMode::InlineAuto {
+                min_height: 1,
+                max_height: 10,
+            },
+            UiAnchor::Bottom,
+            caps,
+        );
+        writer.set_size(20, 5);
+        writer.set_auto_ui_height(5);
+
+        // Present full-screen inline UI (scroll_region_active remains false).
+        let full = Buffer::new(20, 5);
+        writer.present_ui(&full, None, false).unwrap();
+        writer.flush().unwrap();
+        assert!(!writer.scroll_region_active());
+
+        // Shrink effective UI height to 1 and queue a log line before presenting.
+        writer.set_auto_ui_height(1);
+        writer.write_log("FIRST\n").unwrap();
+        writer.flush().unwrap();
+        assert!(!writer.pending_logs.is_empty());
+
+        // Present the shrunk height-1 UI, which activates DECSTBM 1..4 and
+        // drains pending logs into the scroll region rather than row 5.
+        let mut shrunk = Buffer::new(20, 1);
+        shrunk.set(0, 0, Cell::from_char('U'));
+        writer.present_ui(&shrunk, None, false).unwrap();
+        writer.flush().unwrap();
+        assert!(writer.scroll_region_active());
+        assert!(writer.pending_logs.is_empty());
+
+        // A subsequent log write must follow FIFO after FIRST.
+        writer.write_log("SECOND\n").unwrap();
+        writer.flush().unwrap();
+
+        let bytes = writer.into_inner().unwrap();
+        let output = String::from_utf8_lossy(&bytes);
+        let first_idx = output.find("FIRST").expect("FIRST log written");
+        let second_idx = output.find("SECOND").expect("SECOND log written");
+        assert!(first_idx < second_idx, "pending log must precede later log");
+        // Overlay erase-to-end-of-screen (`\x1b[J`) must not run once DECSTBM is active.
+        assert!(
+            !output[first_idx.saturating_sub(20)..first_idx].contains("\x1b[J"),
+            "DECSTBM stream must not emit overlay ESC[J on UI row: {:?}",
+            &output[first_idx.saturating_sub(20)..first_idx + 10]
+        );
     }
 }
