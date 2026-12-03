@@ -168,7 +168,7 @@ CARGO_CACHE_PROGRESS_RE = re.compile(
     r"^(?:   Compiling [A-Za-z0-9_.-]+ v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][^\s]+)?(?: \(.+\))?|    Blocking waiting for file lock on .+)$"
 )
 CARGO_FINISHED_RE = re.compile(
-    r"^(    Finished `[^`]+` profile .* in )[0-9]+(?:\.[0-9]+)?s$"
+    r"^(    Finished `[^`]+` profile .* in )(?:[0-9]+h )?(?:[0-9]+m )?[0-9]+(?:\.[0-9]+)?s$"
 )
 
 

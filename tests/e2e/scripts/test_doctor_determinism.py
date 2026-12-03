@@ -109,16 +109,18 @@ def fixture(root: Path, mutation: str) -> Path:
             )
             build_warning = "warning: unused variable: `x`\n" if altered and mutation == "build_warning" else ""
             build_compiling = (
+                "RCH_EXTERNAL_DEADLINE:00000000-0000-0000-0000-000000000000_DISK_BUDGET:{\"reason\":\"admission\"}\n"
                 "\x1b[1m\x1b[92m   Compiling\x1b[0m doctor_frankentui v0.2.0 (/data/projects/frankentui/crates/doctor_frankentui)\n"
                 if iteration == 1
                 else ""
             )
+            build_duration = "1m 05s" if iteration == 1 else f"{iteration}.25s"
             build_stderr.write_text(
                 f"\n  \x1b[2m{started}\x1b[0m \x1b[32m INFO\x1b[0m \x1b[1;32mrch::hook\x1b[0m\x1b[32m: Selected worker: worker-{iteration}\x1b[0m\n"
                 f"    \x1b[2;3mat\x1b[0m rch/src/hook.rs:5690 \x1b[2;3mon\x1b[0m ThreadId(1)\n\n"
                 f"{build_compiling}"
                 f"{build_warning}"
-                f"\x1b[1m\x1b[92m    Finished\x1b[0m {build_profile} target(s) in {iteration}.25s\n"
+                f"\x1b[1m\x1b[92m    Finished\x1b[0m {build_profile} target(s) in {build_duration}\n"
                 f"\n  \x1b[2m{finished}\x1b[0m \x1b[32m INFO\x1b[0m \x1b[1;32mrch::transfer\x1b[0m\x1b[32m: Artifacts retrieved in {iteration}00ms\x1b[0m\n"
                 f"    \x1b[2;3mat\x1b[0m rch/src/transfer.rs:8978 \x1b[2;3mon\x1b[0m ThreadId(1)\n",
                 encoding="utf-8",

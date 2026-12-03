@@ -133,9 +133,16 @@ proc = subprocess.run(
     cwd=root_dir,
     env=env,
     stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
     text=True,
-    check=True,
+    check=False,
 )
+if proc.returncode != 0:
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    if proc.stdout:
+        sys.stderr.write(proc.stdout)
+    raise subprocess.CalledProcessError(proc.returncode, proc.args)
 
 
 def resolve_local_executable(raw_exe: str, local_target: Path) -> str | None:
@@ -158,36 +165,42 @@ test_executables: list[str] = []
 bin_executable: str | None = None
 seen: set[str] = set()
 seen_tests: set[str] = set()
-for line in proc.stdout.splitlines():
-    line = line.strip()
-    if not line.startswith("{"):
-        continue
-    msg = json.loads(line)
-    if msg.get("reason") != "compiler-artifact":
-        continue
-    pkg_id = msg.get("package_id", "")
-    if "doctor_frankentui" not in pkg_id:
-        continue
-    raw_exe = msg.get("executable")
-    if not raw_exe:
-        continue
-    exe = resolve_local_executable(raw_exe, local_target_path)
-    if not exe:
-        continue
-    if exe not in seen:
-        seen.add(exe)
-        executables.append(exe)
-    profile = msg.get("profile") or {}
-    target = msg.get("target") or {}
-    if profile.get("test") is True and exe not in seen_tests:
-        seen_tests.add(exe)
-        test_executables.append(exe)
-    elif (
-        profile.get("test") is False
-        and target.get("name") == "doctor_frankentui"
-        and "bin" in (target.get("kind") or [])
-    ):
-        bin_executable = exe
+# RCH forwards remote command output on stderr in some configurations, so inspect
+# both stdout and stderr for Cargo's `--message-format=json` compiler-artifact lines.
+for stream_text in (proc.stdout, proc.stderr):
+    for line in stream_text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict) or msg.get("reason") != "compiler-artifact":
+            continue
+        pkg_id = msg.get("package_id", "")
+        if "doctor_frankentui" not in pkg_id:
+            continue
+        raw_exe = msg.get("executable")
+        if not raw_exe:
+            continue
+        exe = resolve_local_executable(raw_exe, local_target_path)
+        if not exe:
+            continue
+        if exe not in seen:
+            seen.add(exe)
+            executables.append(exe)
+        profile = msg.get("profile") or {}
+        target = msg.get("target") or {}
+        if profile.get("test") is True and exe not in seen_tests:
+            seen_tests.add(exe)
+            test_executables.append(exe)
+        elif (
+            profile.get("test") is False
+            and target.get("name") == "doctor_frankentui"
+            and "bin" in (target.get("kind") or [])
+        ):
+            bin_executable = exe
 
 if bin_executable is None:
     fallback_bin = local_target_path / "debug" / "doctor_frankentui"
