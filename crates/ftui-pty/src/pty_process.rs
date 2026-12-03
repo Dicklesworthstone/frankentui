@@ -112,9 +112,15 @@ impl ShellConfig {
     }
 
     /// Inherit all environment variables from the parent process.
+    ///
+    /// `TERM` is skipped because [`ShellConfig::term`] configures it explicitly
+    /// (and callers may still override it directly via `.env("TERM", ...)`).
     #[must_use]
     pub fn inherit_env(mut self) -> Self {
         for (key, value) in std::env::vars() {
+            if key == "TERM" {
+                continue;
+            }
             self.env.entry(key).or_insert(value);
         }
         self
@@ -343,6 +349,7 @@ impl PtyProcess {
                     Ok(n) => {
                         let _ = tx.send(ReaderMsg::Data(buf[..n].to_vec()));
                     }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => {
                         let _ = tx.send(ReaderMsg::Err(err));
                         break;
@@ -401,7 +408,7 @@ impl PtyProcess {
     ///
     /// Returns an error if the kill signal cannot be sent.
     pub fn kill(&mut self) -> io::Result<()> {
-        if !self.state.is_alive() {
+        if !matches!(self.state, ProcessState::Running | ProcessState::Unknown) {
             return Ok(());
         }
 
@@ -604,7 +611,7 @@ impl PtyProcess {
     // ── Internal Methods ──────────────────────────────────────────────
 
     fn poll_state(&mut self) {
-        if !self.state.is_alive() {
+        if !matches!(self.state, ProcessState::Running | ProcessState::Unknown) {
             return;
         }
 
@@ -614,6 +621,7 @@ impl PtyProcess {
             }
             Ok(None) => {
                 // Still running
+                self.state = ProcessState::Running;
             }
             Err(_) => {
                 self.state = ProcessState::Unknown;
@@ -1176,6 +1184,29 @@ mod tests {
             stat.is_empty(),
             "child {pid} outlived its PtyProcess as `{stat}`; \
              a `Z` state means it was killed but never reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherit_env_does_not_clobber_explicit_term() {
+        let cfg = ShellConfig::with_shell("/bin/sh")
+            .arg("-c")
+            .arg("printf 'TERM=%s\\n' \"$TERM\"")
+            .inherit_env()
+            .term("ftui-test-term");
+        assert!(
+            !cfg.env.contains_key("TERM"),
+            "inherit_env() must not populate env['TERM'] over config.term"
+        );
+        let mut proc = PtyProcess::spawn(cfg).expect("spawn shell");
+        let output = proc
+            .read_until(b"TERM=ftui-test-term", Duration::from_secs(5))
+            .expect("read TERM output");
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            text.contains("TERM=ftui-test-term"),
+            "expected TERM=ftui-test-term, got: {text:?}"
         );
     }
 }

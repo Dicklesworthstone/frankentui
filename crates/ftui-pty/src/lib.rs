@@ -406,6 +406,7 @@ pub fn spawn_command(mut config: PtyConfig, mut cmd: CommandBuilder) -> io::Resu
                 Ok(n) => {
                     let _ = tx.send(ReaderMsg::Data(buf[..n].to_vec()));
                 }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => {
                     let _ = tx.send(ReaderMsg::Err(err));
                     break;

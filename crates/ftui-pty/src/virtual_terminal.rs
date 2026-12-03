@@ -1026,7 +1026,7 @@ impl VirtualTerminal {
                     self.csi_params.push(0);
                 }
             }
-            b'?' | b'>' | b'!' | b' ' => {
+            b':' | b'?' | b'>' | b'<' | b'=' | 0x20..=0x2f => {
                 if self.csi_intermediate.len() < 16 {
                     self.csi_intermediate.push(byte);
                 }
@@ -1084,47 +1084,58 @@ impl VirtualTerminal {
 
     fn dispatch_csi(&mut self, final_byte: u8) {
         let params = &self.csi_params;
-        let has_question = self.csi_intermediate.contains(&b'?');
+        let no_intermediate = self.csi_intermediate.is_empty();
+        let only_question = self.csi_intermediate.as_slice() == b"?";
+        let only_bang = self.csi_intermediate.as_slice() == b"!";
 
         match final_byte {
-            b'A' => {
+            b'A' if no_intermediate => {
                 // Cursor Up
                 let n = Self::param(params, 0, 1);
                 self.cursor_y = self.cursor_y.saturating_sub(n);
             }
-            b'B' => {
+            b'B' if no_intermediate => {
                 // Cursor Down
                 let n = Self::param(params, 0, 1);
-                self.cursor_y = (self.cursor_y + n).min(self.height.saturating_sub(1));
+                self.cursor_y = self
+                    .cursor_y
+                    .saturating_add(n)
+                    .min(self.height.saturating_sub(1));
             }
-            b'C' => {
+            b'C' if no_intermediate => {
                 // Cursor Forward
                 let n = Self::param(params, 0, 1);
-                self.cursor_x = (self.cursor_x + n).min(self.width.saturating_sub(1));
+                self.cursor_x = self
+                    .cursor_x
+                    .saturating_add(n)
+                    .min(self.width.saturating_sub(1));
             }
-            b'D' => {
+            b'D' if no_intermediate => {
                 // Cursor Back
                 let n = Self::param(params, 0, 1);
                 self.cursor_x = self.cursor_x.saturating_sub(n);
             }
-            b'E' => {
+            b'E' if no_intermediate => {
                 // Cursor Next Line
                 let n = Self::param(params, 0, 1);
-                self.cursor_y = (self.cursor_y + n).min(self.height.saturating_sub(1));
+                self.cursor_y = self
+                    .cursor_y
+                    .saturating_add(n)
+                    .min(self.height.saturating_sub(1));
                 self.cursor_x = 0;
             }
-            b'F' => {
+            b'F' if no_intermediate => {
                 // Cursor Previous Line
                 let n = Self::param(params, 0, 1);
                 self.cursor_y = self.cursor_y.saturating_sub(n);
                 self.cursor_x = 0;
             }
-            b'G' => {
+            b'G' if no_intermediate => {
                 // Cursor Horizontal Absolute (1-indexed)
                 let col = Self::param(params, 0, 1).saturating_sub(1);
                 self.cursor_x = col.min(self.width.saturating_sub(1));
             }
-            b'H' | b'f' => {
+            b'H' | b'f' if no_intermediate => {
                 // Cursor Position (1-indexed)
                 let row = Self::param(params, 0, 1).saturating_sub(1);
                 let col = Self::param(params, 1, 1).saturating_sub(1);
@@ -1136,17 +1147,17 @@ impl VirtualTerminal {
                 }
                 self.cursor_x = col.min(self.width.saturating_sub(1));
             }
-            b'J' => {
+            b'J' if no_intermediate => {
                 // Erase in Display
                 let mode = Self::param(params, 0, 0);
                 self.erase_display(mode);
             }
-            b'K' => {
+            b'K' if no_intermediate => {
                 // Erase in Line
                 let mode = Self::param(params, 0, 0);
                 self.erase_line(mode);
             }
-            b'L' => {
+            b'L' if no_intermediate => {
                 // Insert Lines (IL) — insert blank lines at cursor row, pushing down
                 let n = Self::param(params, 0, 1);
                 if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom {
@@ -1170,7 +1181,7 @@ impl VirtualTerminal {
                     }
                 }
             }
-            b'M' => {
+            b'M' if no_intermediate => {
                 // Delete Lines (DL) — delete lines at cursor row, pulling up
                 let n = Self::param(params, 0, 1);
                 if self.cursor_y >= self.scroll_top && self.cursor_y <= self.scroll_bottom {
@@ -1192,21 +1203,21 @@ impl VirtualTerminal {
                     }
                 }
             }
-            b'S' => {
+            b'S' if no_intermediate => {
                 // Scroll Up
                 let n = Self::param(params, 0, 1);
                 for _ in 0..n {
                     self.scroll_up();
                 }
             }
-            b'T' => {
+            b'T' if no_intermediate => {
                 // Scroll Down
                 let n = Self::param(params, 0, 1);
                 for _ in 0..n {
                     self.scroll_down();
                 }
             }
-            b'd' => {
+            b'd' if no_intermediate => {
                 // Vertical Position Absolute (1-indexed)
                 let row = Self::param(params, 0, 1).saturating_sub(1);
                 if self.origin_mode {
@@ -1216,15 +1227,15 @@ impl VirtualTerminal {
                     self.cursor_y = row.min(self.height.saturating_sub(1));
                 }
             }
-            b'm' => {
+            b'm' if no_intermediate => {
                 // SGR
                 self.dispatch_sgr();
             }
-            b'n' => {
+            b'n' if no_intermediate => {
                 // Device Status Report (we track but don't auto-respond)
                 // Response generated via cpr_response()
             }
-            b'r' => {
+            b'r' if no_intermediate => {
                 // Set Scrolling Region (DECSTBM, 1-indexed)
                 let top = Self::param(params, 0, 1).saturating_sub(1);
                 let bottom = Self::param(params, 1, self.height).saturating_sub(1);
@@ -1239,7 +1250,7 @@ impl VirtualTerminal {
                     self.cursor_y = 0;
                 }
             }
-            b'@' => {
+            b'@' if no_intermediate => {
                 // Insert Characters (ICH) — shift chars right at cursor, insert blanks
                 let n = Self::param(params, 0, 1);
                 let n = n.min(self.width.saturating_sub(self.cursor_x));
@@ -1274,7 +1285,7 @@ impl VirtualTerminal {
                     row[cx + count] = blank.clone();
                 }
             }
-            b'P' => {
+            b'P' if no_intermediate => {
                 // Delete Characters (DCH) — shift chars left at cursor, fill blanks at end
                 let n = Self::param(params, 0, 1);
                 let n = n.min(self.width.saturating_sub(self.cursor_x));
@@ -1293,7 +1304,7 @@ impl VirtualTerminal {
                     *cell = blank.clone();
                 }
             }
-            b'X' => {
+            b'X' if no_intermediate => {
                 // Erase Characters (ECH) — erase N chars from cursor without moving cursor
                 let n = Self::param(params, 0, 1);
                 let n = n.min(self.width.saturating_sub(self.cursor_x));
@@ -1304,7 +1315,7 @@ impl VirtualTerminal {
                     self.grid[start + i] = blank.clone();
                 }
             }
-            b'b' => {
+            b'b' if no_intermediate => {
                 // Repeat Character (REP) — repeat last printed character N times
                 let n = Self::param(params, 0, 1);
                 if let Some(ch) = self.last_char {
@@ -1313,7 +1324,7 @@ impl VirtualTerminal {
                     }
                 }
             }
-            b'Z' => {
+            b'Z' if no_intermediate => {
                 // CBT: Cursor Backward Tabulation — move to previous tab stop
                 let n = Self::param(params, 0, 1);
                 for _ in 0..n {
@@ -1333,7 +1344,7 @@ impl VirtualTerminal {
                     self.cursor_x = col;
                 }
             }
-            b'g' => {
+            b'g' if no_intermediate => {
                 // TBC: Tab Clear
                 let mode = Self::param(params, 0, 0);
                 match mode {
@@ -1351,7 +1362,7 @@ impl VirtualTerminal {
                     _ => {}
                 }
             }
-            b'p' if self.csi_intermediate.contains(&b'!') => {
+            b'p' if only_bang => {
                 // Soft Reset (DECSTR) — CSI ! p
                 self.current_style = CellStyle::default();
                 self.cursor_visible = true;
@@ -1364,28 +1375,28 @@ impl VirtualTerminal {
                 self.active_charset = 0;
                 self.single_shift = None;
             }
-            b'h' if has_question => {
+            b'h' if only_question => {
                 // DEC Private Mode Set
                 let modes: Vec<u16> = self.csi_params.clone();
                 for p in modes {
                     self.set_dec_mode(p, true);
                 }
             }
-            b'l' if has_question => {
+            b'l' if only_question => {
                 // DEC Private Mode Reset
                 let modes: Vec<u16> = self.csi_params.clone();
                 for p in modes {
                     self.set_dec_mode(p, false);
                 }
             }
-            b'h' if !has_question => {
+            b'h' if no_intermediate => {
                 // ANSI Mode Set
                 let modes: Vec<u16> = self.csi_params.clone();
                 for p in modes {
                     self.set_ansi_mode(p, true);
                 }
             }
-            b'l' if !has_question => {
+            b'l' if no_intermediate => {
                 // ANSI Mode Reset
                 let modes: Vec<u16> = self.csi_params.clone();
                 for p in modes {
@@ -1636,6 +1647,14 @@ impl VirtualTerminal {
                 self.grid[next_idx] = VCell::default();
             }
         }
+        // Fixup: wide char's continuation at cursor_x + 1 overwrites an existing wide
+        // lead whose continuation sits at cursor_x + 2 → blank the orphaned continuation.
+        if char_width == 2 && usize::from(self.cursor_x) + 2 < usize::from(self.width) {
+            let after_idx = idx + 2;
+            if self.grid[after_idx].ch == WIDE_CONTINUATION {
+                self.grid[after_idx] = VCell::default();
+            }
+        }
 
         self.grid[idx] = VCell {
             ch,
@@ -1766,11 +1785,14 @@ impl VirtualTerminal {
                 self.grid[start..].fill(blank.clone());
             }
             1 => {
-                // Erase from start to cursor (inclusive)
-                let count = self.cursor_x + 1;
-                self.fixup_wide_erase_row(self.cursor_y, 0, count);
-                let end = self.idx(self.cursor_x, self.cursor_y) + 1;
-                self.grid[..end].fill(blank.clone());
+                // Erase from start to cursor (inclusive), clamping pending-wrap cursor_x == width
+                if self.width > 0 && self.height > 0 {
+                    let col = self.cursor_x.min(self.width - 1);
+                    let count = col + 1;
+                    self.fixup_wide_erase_row(self.cursor_y, 0, count);
+                    let end = self.idx(col, self.cursor_y) + 1;
+                    self.grid[..end].fill(blank.clone());
+                }
             }
             2 | 3 => {
                 // Erase entire display (3 also clears scrollback)
@@ -1797,11 +1819,14 @@ impl VirtualTerminal {
                 self.grid[start..end].fill(blank.clone());
             }
             1 => {
-                // Erase from start to cursor (inclusive)
-                let count = self.cursor_x + 1;
-                self.fixup_wide_erase_row(y, 0, count);
-                let end = row_start + usize::from(count);
-                self.grid[row_start..end].fill(blank.clone());
+                // Erase from start to cursor (inclusive), clamping pending-wrap cursor_x == width
+                if self.width > 0 {
+                    let col = self.cursor_x.min(self.width - 1);
+                    let count = col + 1;
+                    self.fixup_wide_erase_row(y, 0, count);
+                    let end = row_start + usize::from(count);
+                    self.grid[row_start..end].fill(blank.clone());
+                }
             }
             2 => {
                 // Erase entire line (no boundary fixup needed — whole row)
@@ -3560,6 +3585,69 @@ mod tests {
         assert_eq!(vt.row_text(2), "row3");
         assert_eq!(vt.row_text(3), "ui_bottom");
         assert_eq!(vt.scroll_region(), (0, 3));
+        assert_invariants(&vt);
+    }
+
+    #[test]
+    fn erase_display_and_erase_line_mode1_in_pending_wrap_do_not_panic_or_corrupt_next_row() {
+        // Last row pending wrap: must not panic OOB.
+        let mut vt = VirtualTerminal::new(5, 1);
+        vt.feed(b"12345\x1b[1K");
+        assert_eq!(vt.row_text(0), "");
+        assert_invariants(&vt);
+
+        let mut vt2 = VirtualTerminal::new(5, 1);
+        vt2.feed(b"12345\x1b[1J");
+        assert_eq!(vt2.row_text(0), "");
+        assert_invariants(&vt2);
+
+        // Non-last row pending wrap: must not erase cell (0, 1) on the next row.
+        let mut vt3 = VirtualTerminal::new(5, 2);
+        vt3.feed(b"12345\r\nABCDE\x1b[1;1H12345\x1b[1K");
+        assert_eq!(vt3.row_text(0), "");
+        assert_eq!(vt3.row_text(1), "ABCDE");
+        assert_invariants(&vt3);
+    }
+
+    #[test]
+    fn csi_cursor_movement_large_params_saturate_without_overflow() {
+        let mut vt = VirtualTerminal::new(80, 24);
+        vt.feed(b"A\x1b[99999C");
+        assert_eq!(vt.cursor(), (79, 0));
+
+        vt.feed(b"\n\x1b[99999B");
+        assert_eq!(vt.cursor().1, 23);
+
+        vt.feed(b"\x1b[1;1H\n\x1b[99999E");
+        assert_eq!(vt.cursor(), (0, 23));
+        assert_invariants(&vt);
+    }
+
+    #[test]
+    fn csi_private_prefixes_and_colon_subparams_do_not_print_or_corrupt_sgr() {
+        let mut vt = VirtualTerminal::new(20, 2);
+        vt.feed(b"OK\x1b[<u\x1b[=1u\x1b[4:3m!");
+        assert_eq!(vt.row_text(0), "OK!");
+
+        let mut vt2 = VirtualTerminal::new(20, 2);
+        vt2.feed(b"\x1b[>4;2mX");
+        assert_eq!(vt2.row_text(0), "X");
+        let style = vt2.style_at(0, 0).expect("cell (0,0)");
+        assert!(!style.underline);
+        assert!(!style.dim);
+        assert_invariants(&vt2);
+    }
+
+    #[test]
+    fn wide_char_overwriting_existing_wide_lead_clears_orphaned_continuation() {
+        let mut vt = VirtualTerminal::new(10, 1);
+        vt.feed("A中B".as_bytes());
+        vt.feed("\x1b[1;1H文".as_bytes());
+        assert_eq!(vt.char_at(0, 0), Some('文'));
+        assert_eq!(vt.char_at(1, 0), Some(WIDE_CONTINUATION));
+        assert_eq!(vt.char_at(2, 0), Some(' '));
+        assert_eq!(vt.char_at(3, 0), Some('B'));
+        assert_eq!(vt.row_text(0), "文 B");
         assert_invariants(&vt);
     }
 }

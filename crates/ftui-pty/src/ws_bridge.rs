@@ -292,6 +292,7 @@ fn run_single_session(
                         return Ok(make_summary(session_id, &counters, exit_code, exit_signal));
                     }
                 }
+                Err(WsError::Io(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(WsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => {
                     if let Some(ref fc) = fc_state {
@@ -320,9 +321,13 @@ fn run_single_session(
         // --- PTY output ---
         let read_pty = fc_state.as_ref().is_none_or(|fc| !fc.pty_reads_paused);
         if read_pty {
-            // Only what the queue has room for: the queue drops anything
-            // past its cap, and the rest waits in the PTY session instead.
-            let limit = fc_state.as_ref().map_or(usize::MAX, |fc| fc.output_room());
+            // Bound every nonblocking drain to `max_message_bytes` (and flow-control
+            // room when active) so a fast-outputting child cannot starve WebSocket
+            // control messages or emit a frame exceeding `max_message_bytes`.
+            let max_frame_bytes = config.max_message_bytes.max(1);
+            let limit = fc_state
+                .as_ref()
+                .map_or(max_frame_bytes, |fc| fc.output_room().min(max_frame_bytes));
             let output = pty.drain_output_nonblocking(limit)?;
             if !output.is_empty() {
                 progressed = true;
@@ -338,7 +343,9 @@ fn run_single_session(
                         counters.ws_out_bytes = counters
                             .ws_out_bytes
                             .saturating_add(u64::try_from(output.len()).unwrap_or(u64::MAX));
-                        send_ws_message(&mut websocket, Message::binary(output))?;
+                        for chunk in output.chunks(max_frame_bytes) {
+                            send_ws_message(&mut websocket, Message::binary(chunk.to_vec()))?;
+                        }
                     }
                 }
             }
@@ -431,7 +438,10 @@ fn run_single_session(
                 counters.ws_out_bytes = counters
                     .ws_out_bytes
                     .saturating_add(u64::try_from(remaining.len()).unwrap_or(u64::MAX));
-                send_ws_message(&mut websocket, Message::binary(remaining))?;
+                let max_frame_bytes = config.max_message_bytes.max(1);
+                for chunk in remaining.chunks(max_frame_bytes) {
+                    send_ws_message(&mut websocket, Message::binary(chunk.to_vec()))?;
+                }
             }
 
             if let Some(ref fc) = fc_state {
@@ -582,7 +592,12 @@ fn send_ws_message(websocket: &mut WebSocket<TcpStream>, message: Message) -> io
     loop {
         match result {
             Ok(()) => return Ok(()),
-            Err(WsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(WsError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
