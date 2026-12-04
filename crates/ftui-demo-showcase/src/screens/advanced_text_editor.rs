@@ -985,6 +985,29 @@ and proper Unicode handling throughout.
         byte_offset
     }
 
+    /// Re-sync cached search match offsets after any document mutation (edit,
+    /// undo, redo, or clipboard paste) without moving the user's cursor.
+    fn sync_search_results_after_edit(&mut self) {
+        let query = self.search_input.value().to_string();
+        if query.is_empty() || (!self.search_visible && self.search_results.is_empty()) {
+            self.search_results.clear();
+            self.current_match = None;
+            return;
+        }
+
+        let text = self.editor.text();
+        self.search_results = search_ascii_case_insensitive(&text, &query);
+        if self.search_results.is_empty() {
+            self.current_match = None;
+        } else {
+            let clamped = self
+                .current_match
+                .unwrap_or(0)
+                .min(self.search_results.len() - 1);
+            self.current_match = Some(clamped);
+        }
+    }
+
     /// Jump the cursor to the current match.
     fn jump_to_current_match(&mut self) {
         let Some(idx) = self.current_match else {
@@ -994,22 +1017,25 @@ and proper Unicode handling throughout.
             return;
         };
 
-        // Convert byte offset to line/column position
+        // Convert byte offset to line/grapheme/visual column position safely.
         let text = self.editor.text();
-        let target_byte = result.range.start;
+        let target_byte = result.range.start.min(text.len());
         let mut line = 0;
-        let mut column = 0;
+        let mut grapheme = 0;
+        let mut visual_col = 0;
         let mut byte = 0;
 
         for (line_idx, line_text) in text.lines().enumerate() {
             let line_end = byte + line_text.len();
             if target_byte <= line_end {
                 line = line_idx;
-                // Count chars within this line up to target byte
-                let offset_in_line = target_byte.saturating_sub(byte);
-                column = line_text[..offset_in_line.min(line_text.len())]
-                    .chars()
-                    .count();
+                let mut offset_in_line = target_byte.saturating_sub(byte).min(line_text.len());
+                while offset_in_line > 0 && !line_text.is_char_boundary(offset_in_line) {
+                    offset_in_line -= 1;
+                }
+                let prefix = &line_text[..offset_in_line];
+                grapheme = grapheme_count(prefix);
+                visual_col = ftui_text::display_width(prefix);
                 break;
             }
             byte = line_end + 1; // +1 for newline
@@ -1018,7 +1044,7 @@ and proper Unicode handling throughout.
         // Set cursor position
         self.editor
             .editor_mut()
-            .set_cursor(ftui_text::CursorPosition::new(line, column, column));
+            .set_cursor(ftui_text::CursorPosition::new(line, grapheme, visual_col));
     }
 
     /// Move to the next search match.
@@ -1068,6 +1094,16 @@ and proper Unicode handling throughout.
 
         let replacement = self.replace_input.value().to_string();
         let text = self.editor.text();
+        if result.range.start > result.range.end
+            || result.range.end > text.len()
+            || !text.is_char_boundary(result.range.start)
+            || !text.is_char_boundary(result.range.end)
+        {
+            // Cached match offsets are stale relative to the current document;
+            // refresh cleanly instead of panicking on an out-of-bounds slice.
+            self.do_search();
+            return;
+        }
 
         // Build new text with replacement
         let new_text = format!(
@@ -1092,30 +1128,44 @@ and proper Unicode handling throughout.
 
     /// Replace all matches with the replacement text.
     fn replace_all(&mut self) {
-        if self.search_results.is_empty() {
-            return;
-        }
-
         let query = self.search_input.value().to_string();
         if query.is_empty() {
             return;
         }
 
-        let replacement = self.replace_input.value().to_string();
+        // Recompute against the live document so stale offsets from prior edits,
+        // undo/redo, or clipboard paste can never panic or corrupt slices.
         let text = self.editor.text();
+        self.search_results = search_ascii_case_insensitive(&text, &query);
+        if self.search_results.is_empty() {
+            self.current_match = None;
+            self.update_status();
+            return;
+        }
 
-        // Replace from end to start to preserve byte offsets
+        let replacement = self.replace_input.value().to_string();
+
+        // Replace from end to start to preserve byte offsets.
         let mut new_text = text.clone();
+        let mut prev_start = new_text.len();
+        let mut count = 0;
         for result in self.search_results.iter().rev() {
+            if result.range.start > result.range.end
+                || result.range.end > prev_start
+                || !new_text.is_char_boundary(result.range.start)
+                || !new_text.is_char_boundary(result.range.end)
+            {
+                continue;
+            }
             new_text = format!(
                 "{}{}{}",
                 &new_text[..result.range.start],
                 replacement,
                 &new_text[result.range.end..]
             );
+            prev_start = result.range.start;
+            count += 1;
         }
-
-        let count = self.search_results.len();
 
         // Log replace all
         let entry = DiagnosticEntry::new(DiagnosticEventKind::ReplaceAllPerformed)
@@ -1321,6 +1371,7 @@ and proper Unicode handling throughout.
         self.clipboard_message = None;
         if self.editor.undo_group_count() > 0 {
             self.editor.undo();
+            self.sync_search_results_after_edit();
 
             // Log undo
             let entry = DiagnosticEntry::new(DiagnosticEventKind::UndoPerformed)
@@ -1335,6 +1386,7 @@ and proper Unicode handling throughout.
         self.clipboard_message = None;
         if self.editor.redo_group_count() > 0 {
             self.editor.redo();
+            self.sync_search_results_after_edit();
 
             // Log redo
             let entry = DiagnosticEntry::new(DiagnosticEventKind::RedoPerformed)
@@ -1363,6 +1415,7 @@ impl Screen for AdvancedTextEditor {
                 self.clipboard_pending = false;
                 let chars = grapheme_count(&reply.content);
                 self.editor.insert_text(&reply.content);
+                self.sync_search_results_after_edit();
                 self.clipboard_message = Some(format!("Pasted {chars} chars"));
                 let mut entry = DiagnosticEntry::new(DiagnosticEventKind::ClipboardPasted);
                 entry.chars = Some(chars);
@@ -1741,6 +1794,7 @@ impl Screen for AdvancedTextEditor {
                 self.editor.handle_event(event);
                 let after = self.editor.text();
                 if before != after {
+                    self.sync_search_results_after_edit();
                     // Log text edit
                     let cursor = self.editor.cursor();
                     let entry = DiagnosticEntry::new(DiagnosticEventKind::TextEdited)
@@ -2656,5 +2710,37 @@ mod tests {
             screen.status
         );
         assert_eq!(screen.editor.text(), "hello");
+    }
+
+    #[test]
+    fn search_results_stay_safe_after_edits_shortening_document_and_wide_chars() {
+        let mut screen = AdvancedTextEditor::new();
+        screen.editor.set_text("prefix target middle target");
+        screen.search_visible = true;
+        screen.search_input.set_value("target");
+        screen.replace_input.set_value("REPL");
+        screen.do_search();
+        assert_eq!(screen.search_results.len(), 2);
+
+        // Shorten the document behind the search results (e.g., edit/delete or
+        // external set_text) so prior byte offsets would fall out of bounds or
+        // land mid-UTF-8 character; neither replace_current, replace_all, nor
+        // jump_to_current_match may panic.
+        screen.editor.set_text("中");
+        screen.replace_current();
+        screen.replace_all();
+        screen.jump_to_current_match();
+        assert!(screen.search_results.is_empty());
+
+        // Jump to a match preceded by wide CJK graphemes: grapheme index and
+        // visual column must diverge (2 graphemes, 4 display cells).
+        screen.editor.set_text("中文target");
+        screen.search_input.set_value("target");
+        screen.do_search();
+        assert_eq!(screen.search_results.len(), 1);
+        let cursor = screen.editor.cursor();
+        assert_eq!(cursor.line, 0);
+        assert_eq!(cursor.grapheme, 2);
+        assert_eq!(cursor.visual_col, 4);
     }
 }

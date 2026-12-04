@@ -639,6 +639,12 @@ pub enum A11yToggleAction {
 }
 
 impl AccessibilityPanel {
+    /// Return the last rendered inner bounding rect of the toggles panel.
+    #[must_use]
+    pub fn toggles_rect(&self) -> Rect {
+        self.layout_toggles.get()
+    }
+
     /// Handle a mouse event. Returns an optional toggle action for the app to dispatch.
     pub fn handle_mouse(&self, kind: MouseEventKind, x: u16, y: u16) -> Option<A11yToggleAction> {
         let toggles = self.layout_toggles.get();

@@ -1631,6 +1631,7 @@ impl ScreenStates {
         self.markdown_rich_text.apply_theme();
         self.advanced_text_editor.apply_theme();
         self.markdown_live_editor.apply_theme();
+        self.theme_studio.apply_theme();
     }
 
     /// Gather keybindings from the specified screen for the help overlay.
@@ -1759,6 +1760,7 @@ where
         Cmd::SetClipboard(text) => Cmd::SetClipboard(text),
         Cmd::GetClipboard => Cmd::GetClipboard,
         Cmd::SetTickStrategy(strategy) => Cmd::SetTickStrategy(strategy),
+        Cmd::SetA11yPreferences(preferences) => Cmd::SetA11yPreferences(preferences),
     }
 }
 
@@ -4208,7 +4210,7 @@ impl AppModel {
                     vec![("state".to_string(), state.to_string())],
                 );
                 self.emit_a11y_event(A11yEventKind::HighContrast);
-                Cmd::None
+                Cmd::set_a11y_preferences(self.runtime_a11y_preferences())
             }
 
             AppMsg::ToggleReducedMotion => {
@@ -4225,7 +4227,7 @@ impl AppModel {
                     vec![("state".to_string(), state.to_string())],
                 );
                 self.emit_a11y_event(A11yEventKind::ReducedMotion);
-                Cmd::None
+                Cmd::set_a11y_preferences(self.runtime_a11y_preferences())
             }
 
             AppMsg::ToggleLargeText => {
@@ -4752,6 +4754,16 @@ impl AppModel {
                                 return self.handle_msg(AppMsg::ToggleMouseCapture, source);
                             }
                             AppAction::TogglePerfHud => {
+                                // MarkdownLiveEditor binds Ctrl+P to previous search match;
+                                // let the screen handle it when search is active instead of
+                                // shadowing it with the global Perf HUD toggle.
+                                if self.display_screen() == ScreenId::MarkdownLiveEditor
+                                    && self.screens.markdown_live_editor.has_active_search()
+                                {
+                                    return self
+                                        .screens
+                                        .update(ScreenId::MarkdownLiveEditor, &event);
+                                }
                                 self.perf_hud_visible = !self.perf_hud_visible;
                                 return Cmd::None;
                             }
@@ -4834,6 +4846,30 @@ impl AppModel {
                     self.screens.clear_error(self.display_screen());
                     return Cmd::None;
                 }
+                // Wire mouse clicks on the AccessibilityPanel screen's toggle
+                // rows directly to the app-level toggle messages so theme,
+                // telemetry, and runtime a11y preferences stay synchronized.
+                if self.display_screen() == ScreenId::AccessibilityPanel
+                    && let Event::Mouse(mouse) = &event
+                    && let Some(toggle) = self
+                        .screens
+                        .accessibility_panel
+                        .handle_mouse(mouse.kind, mouse.x, mouse.y)
+                {
+                    let msg = match toggle {
+                        screens::accessibility_panel::A11yToggleAction::HighContrast => {
+                            AppMsg::ToggleHighContrast
+                        }
+                        screens::accessibility_panel::A11yToggleAction::ReducedMotion => {
+                            AppMsg::ToggleReducedMotion
+                        }
+                        screens::accessibility_panel::A11yToggleAction::LargeText => {
+                            AppMsg::ToggleLargeText
+                        }
+                    };
+                    return self.handle_msg(msg, source);
+                }
+
                 self.screens.update(self.display_screen(), &event)
             }
         }
@@ -5374,6 +5410,11 @@ impl AppModel {
                 self.screens.forms_input.can_redo(),
                 self.screens.forms_input.next_undo_description(),
             ),
+            ScreenId::KanbanBoard => (
+                self.screens.kanban_board.can_undo(),
+                self.screens.kanban_board.can_redo(),
+                self.screens.kanban_board.next_undo_description(),
+            ),
             _ => (
                 self.history.can_undo(),
                 self.history.can_redo(),
@@ -5887,6 +5928,10 @@ impl AppModel {
                 UndoAction::Undo => self.screens.forms_input.undo(),
                 UndoAction::Redo => self.screens.forms_input.redo(),
             },
+            ScreenId::KanbanBoard => match action {
+                UndoAction::Undo => self.screens.kanban_board.undo(),
+                UndoAction::Redo => self.screens.kanban_board.redo(),
+            },
             _ => false,
         }
     }
@@ -6199,6 +6244,15 @@ impl AppModel {
         let max_ms = sorted[n - 1] as f64 / 1000.0;
 
         (tps, avg_ms, p95_ms, p99_ms, min_ms, max_ms)
+    }
+
+    /// Convert the showcase's accessibility toggles into runtime host preferences.
+    const fn runtime_a11y_preferences(&self) -> ftui_runtime::AccessibilityPreferences {
+        ftui_runtime::AccessibilityPreferences {
+            reduced_motion: self.a11y.reduced_motion,
+            high_contrast: self.a11y.high_contrast,
+            forced_colors: false,
+        }
     }
 
     /// Apply the current accessibility settings to theme/runtime globals.
@@ -6890,6 +6944,11 @@ mod tests {
             Cmd::set_clipboard("clipboard test"),
             Cmd::get_clipboard(),
             Cmd::SetTickStrategy(Box::new(Uniform::new(7))),
+            Cmd::set_a11y_preferences(ftui_runtime::AccessibilityPreferences {
+                reduced_motion: true,
+                high_contrast: true,
+                forced_colors: false,
+            }),
         ]);
         let Cmd::Sequence(commands) = lift_screen_cmd(ScreenId::DeterminismLab, command) else {
             panic!("sequence identity must be preserved");
@@ -6932,6 +6991,11 @@ mod tests {
             strategy.should_tick("other", 7, "active"),
             TickDecision::Tick
         );
+        assert!(matches!(
+            commands.next(),
+            Some(Cmd::SetA11yPreferences(prefs))
+                if prefs.reduced_motion && prefs.high_contrast && !prefs.forced_colors
+        ));
         assert!(commands.next().is_none());
     }
 
@@ -11445,6 +11509,137 @@ mod tests {
         assert!(
             perf_text.contains("Ctrl+P"),
             "performance HUD tooltip should reference Ctrl+P, got: {perf_text}"
+        );
+    }
+
+    #[test]
+    fn accessibility_panel_mouse_clicks_toggle_settings_and_emit_a11y_cmd() {
+        fn find_a11y_prefs(cmd: &Cmd<AppMsg>) -> Option<ftui_runtime::AccessibilityPreferences> {
+            match cmd {
+                Cmd::SetA11yPreferences(prefs) => Some(*prefs),
+                Cmd::Batch(cmds) | Cmd::Sequence(cmds) => cmds.iter().find_map(find_a11y_prefs),
+                _ => None,
+            }
+        }
+
+        let mut app = AppModel::new();
+        app.current_screen = ScreenId::AccessibilityPanel;
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(100, 30, &mut pool);
+        app.view(&mut frame);
+
+        let toggles = app.screens.accessibility_panel.toggles_rect();
+        assert!(!toggles.is_empty(), "toggles rect should be populated");
+        assert!(!app.a11y.high_contrast);
+        assert!(!app.a11y.reduced_motion);
+        assert!(!app.a11y.large_text);
+
+        let click = |row: u16| {
+            Event::Mouse(MouseEvent::new(
+                MouseEventKind::Down(MouseButton::Left),
+                toggles.x + 1,
+                toggles.y + row,
+            ))
+        };
+
+        let cmd_hc = app.update(AppMsg::ScreenEvent(click(0)));
+        assert!(app.a11y.high_contrast);
+        assert_eq!(
+            find_a11y_prefs(&cmd_hc),
+            Some(ftui_runtime::AccessibilityPreferences {
+                reduced_motion: false,
+                high_contrast: true,
+                forced_colors: false,
+            })
+        );
+
+        let cmd_rm = app.update(AppMsg::ScreenEvent(click(1)));
+        assert!(app.a11y.reduced_motion);
+        assert_eq!(
+            find_a11y_prefs(&cmd_rm),
+            Some(ftui_runtime::AccessibilityPreferences {
+                reduced_motion: true,
+                high_contrast: true,
+                forced_colors: false,
+            })
+        );
+
+        let _ = app.update(AppMsg::ScreenEvent(click(2)));
+        assert!(app.a11y.large_text);
+    }
+
+    #[test]
+    fn kanban_board_wires_into_global_undo_status_and_ctrl_z_redo() {
+        let mut app = AppModel::new();
+        app.current_screen = ScreenId::KanbanBoard;
+        assert_eq!(app.current_screen_undo_status(), (false, false, None));
+
+        // Move a card right ('L') on KanbanBoard to create an undo entry.
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('L'),
+            modifiers: Modifiers::SHIFT,
+            kind: KeyEventKind::Press,
+        })));
+        let (can_undo, can_redo, desc) = app.current_screen_undo_status();
+        assert!(can_undo, "KanbanBoard move must report can_undo=true");
+        assert!(!can_redo);
+        assert_eq!(desc, Some("Move card"));
+
+        // Global Ctrl+Z should undo the KanbanBoard card move.
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('z'),
+            modifiers: Modifiers::CTRL,
+            kind: KeyEventKind::Press,
+        })));
+        let (can_undo_after, can_redo_after, _) = app.current_screen_undo_status();
+        assert!(!can_undo_after);
+        assert!(can_redo_after);
+
+        // Global Ctrl+Y should redo the KanbanBoard card move.
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('y'),
+            modifiers: Modifiers::CTRL,
+            kind: KeyEventKind::Press,
+        })));
+        let (can_undo_redo, can_redo_redo, _) = app.current_screen_undo_status();
+        assert!(can_undo_redo);
+        assert!(!can_redo_redo);
+    }
+
+    #[test]
+    fn markdown_live_editor_ctrl_p_not_shadowed_during_active_search() {
+        let mut app = AppModel::new();
+        app.current_screen = ScreenId::MarkdownLiveEditor;
+        assert!(!app.perf_hud_visible);
+
+        // Focus search bar with Ctrl+F so search is active.
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('f'),
+            modifiers: Modifiers::CTRL,
+            kind: KeyEventKind::Press,
+        })));
+        assert!(app.screens.markdown_live_editor.has_active_search());
+
+        // Ctrl+P while search is active must NOT toggle the global Perf HUD.
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('p'),
+            modifiers: Modifiers::CTRL,
+            kind: KeyEventKind::Press,
+        })));
+        assert!(
+            !app.perf_hud_visible,
+            "Ctrl+P should reach MarkdownLiveEditor during active search instead of toggling Perf HUD"
+        );
+    }
+
+    #[test]
+    fn global_cycle_theme_syncs_theme_studio_preset_index() {
+        let mut app = AppModel::new();
+        app.update(AppMsg::CycleTheme);
+        let expected_index = theme::current_theme().index();
+        assert_eq!(
+            app.screens.theme_studio.preset_index_for_test(),
+            expected_index
         );
     }
 }

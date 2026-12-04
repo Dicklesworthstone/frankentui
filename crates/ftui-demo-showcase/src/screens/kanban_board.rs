@@ -693,6 +693,10 @@ impl Screen for KanbanBoard {
         !self.redo_stack.is_empty()
     }
 
+    fn next_undo_description(&self) -> Option<&str> {
+        self.can_undo().then_some("Move card")
+    }
+
     fn undo(&mut self) -> bool {
         if let Some((card_id, from_col, to_col, from_row, _to_row)) = self.history.pop() {
             // Find the card in to_col and move it back to from_col at from_row

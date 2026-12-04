@@ -76,6 +76,10 @@ pub use ftui_style::{
     StyleId, StyleSheet, TablePresetId, TableTheme, Theme, ThemeBuilder,
 };
 
+// --- Accessibility re-exports ----------------------------------------------
+
+pub use ftui_a11y::AccessibilityPreferences;
+
 // --- Runtime re-exports (feature-gated for wasm32 compatibility) ----------
 
 #[cfg(all(
@@ -127,12 +131,16 @@ pub mod prelude {
 
     pub use crate::{core, layout, pane, render, style, text, widgets};
 
+    #[cfg(feature = "extras")]
+    pub use crate::extras;
     #[cfg(feature = "runtime")]
     pub use crate::runtime;
 }
 
 pub use ftui_a11y as a11y;
 pub use ftui_core as core;
+#[cfg(feature = "extras")]
+pub use ftui_extras as extras;
 pub use ftui_layout as layout;
 pub use ftui_render as render;
 #[cfg(feature = "runtime")]
@@ -293,5 +301,22 @@ mod tests {
         // Advanced perf knobs live under `pane::advanced`, not the stable root.
         use crate::pane::advanced::PaneExecutionPolicy;
         let _ = std::mem::size_of::<PaneExecutionPolicy>();
+    }
+
+    #[test]
+    fn accessibility_preferences_and_extras_are_reachable_via_facade() {
+        let prefs = crate::AccessibilityPreferences::none();
+        assert!(!prefs.reduced_motion);
+        assert!(!prefs.high_contrast);
+
+        #[cfg(feature = "extras")]
+        {
+            // Verify `ftui::extras` and `ftui::prelude::extras` re-export `ftui-extras`
+            // without requiring any specific optional `ftui-extras` sub-feature.
+            #[allow(unused_imports)]
+            use crate::extras as _root_extras;
+            #[allow(unused_imports)]
+            use crate::prelude::extras as _prelude_extras;
+        }
     }
 }

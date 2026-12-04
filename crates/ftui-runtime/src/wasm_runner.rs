@@ -599,6 +599,7 @@ impl<M: Model> WasmRunner<M> {
                 self.tick_strategy = Some(strategy);
                 self.last_active_screen_for_strategy = None;
             }
+            Cmd::SetA11yPreferences(_) => {}
         }
         None
     }

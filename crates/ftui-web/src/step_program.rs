@@ -993,6 +993,9 @@ impl<M: Model> StepProgram<M> {
                 self.tick_strategy = Some(strategy);
                 self.last_active_screen_for_strategy = None;
             }
+            Cmd::SetA11yPreferences(preferences) => {
+                self.set_a11y_preferences(preferences);
+            }
         }
         None
     }
@@ -2356,5 +2359,38 @@ mod tests {
             2,
             "200ms elapsed with 100ms tick rate must deliver 2 ticks despite intermediate Cmd::Tick(100ms)"
         );
+    }
+
+    #[test]
+    fn cmd_set_a11y_preferences_updates_step_program_preferences() {
+        struct PrefModel;
+
+        impl Model for PrefModel {
+            type Message = Event;
+
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                if matches!(msg, Event::Key(_)) {
+                    Cmd::set_a11y_preferences(AccessibilityPreferences {
+                        reduced_motion: true,
+                        high_contrast: true,
+                        forced_colors: false,
+                    })
+                } else {
+                    Cmd::none()
+                }
+            }
+
+            fn view(&self, _frame: &mut Frame) {}
+        }
+
+        let mut prog = StepProgram::new(PrefModel, 20, 5);
+        prog.init().unwrap();
+        assert_eq!(prog.a11y_preferences(), AccessibilityPreferences::none());
+
+        prog.push_event(Event::Key(KeyEvent::new(KeyCode::Char('h'))))
+            .unwrap();
+        prog.step().unwrap();
+        assert!(prog.a11y_preferences().reduced_motion);
+        assert!(prog.a11y_preferences().high_contrast);
     }
 }

@@ -650,6 +650,10 @@ pub enum Cmd<M> {
     /// strategy to another (e.g., `Uniform` → `Predictive` after loading
     /// persisted transition data).
     SetTickStrategy(Box<dyn crate::tick_strategy::TickStrategy>),
+    /// Update host accessibility preferences (reduced motion, high contrast,
+    /// forced colors) at runtime so screen-reader live-region filtering and
+    /// accessibility policies stay in sync with in-app toggles.
+    SetA11yPreferences(AccessibilityPreferences),
 }
 
 impl<M: std::fmt::Debug> std::fmt::Debug for Cmd<M> {
@@ -672,6 +676,7 @@ impl<M: std::fmt::Debug> std::fmt::Debug for Cmd<M> {
                 .finish(),
             Self::GetClipboard => write!(f, "GetClipboard"),
             Self::SetTickStrategy(s) => write!(f, "SetTickStrategy({})", s.name()),
+            Self::SetA11yPreferences(p) => f.debug_tuple("SetA11yPreferences").field(p).finish(),
         }
     }
 }
@@ -788,6 +793,7 @@ impl<M> Cmd<M> {
             Self::SetClipboard(_) => "SetClipboard",
             Self::GetClipboard => "GetClipboard",
             Self::SetTickStrategy(_) => "SetTickStrategy",
+            Self::SetA11yPreferences(_) => "SetA11yPreferences",
         }
     }
 
@@ -839,6 +845,12 @@ impl<M> Cmd<M> {
     /// loading persisted transition data).
     pub fn set_tick_strategy(strategy: impl crate::tick_strategy::TickStrategy + 'static) -> Self {
         Self::SetTickStrategy(Box::new(strategy))
+    }
+
+    /// Update host accessibility preferences at runtime.
+    #[inline]
+    pub const fn set_a11y_preferences(preferences: AccessibilityPreferences) -> Self {
+        Self::SetA11yPreferences(preferences)
     }
 
     /// Create a save state command.
@@ -7747,6 +7759,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 }
                 self.last_active_screen_for_strategy = None;
             }
+            Cmd::SetA11yPreferences(preferences) => {
+                self.set_a11y_preferences(preferences);
+            }
         }
         Ok(None)
     }
@@ -9193,6 +9208,27 @@ impl<M: Model> AppBuilder<M> {
     /// Set the base locale used for rendering.
     pub fn with_locale(mut self, locale: impl Into<crate::locale::Locale>) -> Self {
         self.config.locale_context = LocaleContext::new(locale);
+        self
+    }
+
+    /// Build an accessibility tree every frame and derive screen-reader
+    /// announcements under `policy`. See [`ProgramConfig::with_accessibility`].
+    pub fn with_accessibility(mut self, policy: ScreenReaderPolicy) -> Self {
+        self.config = self.config.with_accessibility(policy);
+        self
+    }
+
+    /// Opt into announcement content in the configured evidence sink.
+    /// See [`ProgramConfig::with_accessibility_evidence_text`].
+    pub fn with_accessibility_evidence_text(mut self, include_text: bool) -> Self {
+        self.config = self.config.with_accessibility_evidence_text(include_text);
+        self
+    }
+
+    /// Configure host accessibility preferences (reduced motion, high contrast,
+    /// forced colors). See [`ProgramConfig::with_a11y_preferences`].
+    pub fn with_a11y_preferences(mut self, preferences: AccessibilityPreferences) -> Self {
+        self.config = self.config.with_a11y_preferences(preferences);
         self
     }
 
@@ -23224,5 +23260,42 @@ mod tests {
         program.execute_cmd(Cmd::Tick(new_rate)).expect("new tick");
         assert_eq!(program.tick_rate, Some(new_rate));
         assert!(program.last_tick > original_tick_time);
+    }
+
+    #[test]
+    fn cmd_set_a11y_preferences_updates_runtime_and_app_builder_forwards_a11y() {
+        struct PrefModel;
+
+        impl Model for PrefModel {
+            type Message = TestMsg;
+
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                Cmd::none()
+            }
+
+            fn view(&self, _frame: &mut Frame) {}
+        }
+
+        let prefs = AccessibilityPreferences {
+            reduced_motion: true,
+            high_contrast: true,
+            forced_colors: false,
+        };
+        let builder = App::new(PrefModel)
+            .with_accessibility(ScreenReaderPolicy::default())
+            .with_accessibility_evidence_text(true)
+            .with_a11y_preferences(prefs);
+        assert!(builder.config.accessibility.is_some());
+        assert!(builder.config.accessibility_evidence_text);
+        assert_eq!(builder.config.a11y_preferences, prefs);
+
+        let mut program = headless_program_with_config(PrefModel, ProgramConfig::default());
+        assert_eq!(program.a11y_preferences(), AccessibilityPreferences::none());
+        let cmd = Cmd::<TestMsg>::set_a11y_preferences(prefs);
+        assert_eq!(cmd.type_name(), "SetA11yPreferences");
+        program
+            .execute_cmd(cmd)
+            .expect("execute set_a11y_preferences");
+        assert_eq!(program.a11y_preferences(), prefs);
     }
 }

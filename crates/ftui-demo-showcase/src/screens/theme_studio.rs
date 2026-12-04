@@ -913,6 +913,17 @@ palette = 7={}
         )
     }
 
+    /// Synchronize the preset selection index with the active global theme
+    /// (e.g., after global `Ctrl+T` cycling or high-contrast toggle).
+    pub fn apply_theme(&mut self) {
+        self.preset_index = theme::current_theme().index();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preset_index_for_test(&self) -> usize {
+        self.preset_index
+    }
+
     /// Apply the selected theme preset.
     fn apply_preset(&mut self) {
         let theme_id = ThemeId::from_index(self.preset_index);

@@ -82,6 +82,8 @@ pub enum CmdRecord {
     RestoreState,
     /// Runtime tick strategy updated (`Cmd::SetTickStrategy`), carrying the strategy name.
     SetTickStrategy(String),
+    /// Host accessibility preferences updated (`Cmd::SetA11yPreferences`).
+    SetA11yPreferences(ftui_a11y::AccessibilityPreferences),
     /// Error delivered to `Model::on_error`.
     Error(String),
     /// One-shot model/runtime shutdown.
@@ -717,6 +719,10 @@ impl<M: Model> ProgramSimulator<M> {
                 }
                 self.tick_strategy = Some(strategy);
                 self.last_active_screen_for_strategy = None;
+            }
+            Cmd::SetA11yPreferences(preferences) => {
+                self.command_log
+                    .push(CmdRecord::SetA11yPreferences(preferences));
             }
         }
         None

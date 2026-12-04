@@ -132,6 +132,7 @@ pub use evidence_telemetry::{
     budget_snapshot, clear_budget_snapshot, clear_diff_snapshot, clear_resize_snapshot,
     diff_snapshot, resize_snapshot, set_budget_snapshot, set_diff_snapshot, set_resize_snapshot,
 };
+pub use ftui_a11y::AccessibilityPreferences;
 pub use ftui_a11y::tree::{A11yTree, ScreenReaderAnnouncement, ScreenReaderPolicy};
 pub use ftui_backend::{BackendEventSource, BackendFeatures};
 #[cfg(all(feature = "native-backend", unix))]

@@ -316,6 +316,13 @@ impl MarkdownLiveEditor {
         self.search_input.set_focused(search_focus);
     }
 
+    /// Whether the search bar is focused or has active matches so `Ctrl+P`
+    /// should navigate matches instead of toggling the global Perf HUD.
+    #[must_use]
+    pub fn has_active_search(&self) -> bool {
+        self.focus == Focus::Search || !self.search_results.is_empty()
+    }
+
     fn recompute_search(&mut self) {
         let query = self.search_input.value().trim();
         if query.is_empty() {
