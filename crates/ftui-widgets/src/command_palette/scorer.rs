@@ -386,8 +386,8 @@ impl BayesianScorer {
     ///
     /// Returns a MatchResult with score, match type, positions, and evidence.
     pub fn score(&self, query: &str, title: &str) -> MatchResult {
-        // Quick rejection: query longer than title
-        if query.len() > title.len() {
+        // Quick rejection for ASCII inputs where lowercasing preserves byte length.
+        if query.is_ascii() && title.is_ascii() && query.len() > title.len() {
             return MatchResult::no_match();
         }
 
@@ -399,6 +399,10 @@ impl BayesianScorer {
         // Normalize for case-insensitive matching
         let query_lower = query.to_lowercase();
         let title_lower = title.to_lowercase();
+
+        if query_lower.len() > title_lower.len() {
+            return MatchResult::no_match();
+        }
 
         // Determine match type
         let (match_type, positions) = self.detect_match_type(&query_lower, &title_lower, title);
@@ -452,8 +456,8 @@ impl BayesianScorer {
         title_lower: &str,
         word_starts: Option<&[usize]>,
     ) -> MatchResult {
-        // Quick rejection: query longer than title
-        if query.len() > title.len() {
+        // Quick rejection: lowered query longer than lowered title
+        if query_lower.len() > title_lower.len() {
             return MatchResult::no_match();
         }
 
@@ -4079,5 +4083,30 @@ mod perf_tests {
             stats_100.p50_us,
             stats_1000.p50_us,
         );
+    }
+
+    #[test]
+    fn unicode_case_folding_length_changes_do_not_false_reject() {
+        let scorer = BayesianScorer::new();
+        for (query, title) in [
+            ("\u{1E9E}", "\u{00DF}"),  // ẞ (3B) -> ß (2B)
+            ("\u{212A}", "k"),         // K (3B) -> k (1B)
+            ("i\u{0307}", "\u{0130}"), // i̇ (3B) == İ.to_lowercase() (3B)
+        ] {
+            let direct = scorer.score(query, title);
+            assert_ne!(
+                direct.match_type,
+                MatchType::NoMatch,
+                "score({query:?}, {title:?}) falsely rejected"
+            );
+            let ql = query.to_lowercase();
+            let tl = title.to_lowercase();
+            let lowered = scorer.score_with_lowered_title(query, &ql, title, &tl);
+            assert_ne!(
+                lowered.match_type,
+                MatchType::NoMatch,
+                "score_with_lowered_title({query:?}, {title:?}) falsely rejected"
+            );
+        }
     }
 }

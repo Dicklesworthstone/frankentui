@@ -282,20 +282,18 @@ impl BidiSegment {
         }
 
         if visual >= n {
-            let l_l = self.logical_pos(n - 1);
-            return if self.levels[l_l].number().is_multiple_of(2) {
-                l_l + 1
+            return if self.base_direction() == Direction::Ltr {
+                n
             } else {
-                l_l
+                0
             };
         }
 
         if visual == 0 {
-            let l_r = self.logical_pos(0);
-            return if self.levels[l_r].number().is_multiple_of(2) {
-                l_r
+            return if self.base_direction() == Direction::Ltr {
+                0
             } else {
-                l_r + 1
+                n
             };
         }
 
@@ -1163,6 +1161,27 @@ mod tests {
         assert_eq!(seg.visual_cursor_pos(5), 0);
         // Out-of-bounds logical indices must clamp instead of panicking.
         assert_eq!(seg.visual_cursor_pos(99), 0);
+        // visual <-> logical cursor positions must round-trip for every slot 0..=len.
+        for i in 0..=seg.len() {
+            let v = seg.visual_cursor_pos(i);
+            assert_eq!(seg.logical_cursor_pos(v), i, "round-trip failed at {i}");
+        }
+        assert_eq!(seg.move_left(1), 5);
+        assert_eq!(seg.move_right(4), 0);
+        assert_eq!(seg.move_left(0), 4);
+        assert_eq!(seg.move_right(5), 1);
+
+        // Symmetric check: pure RTL text in a forced-LTR paragraph.
+        let rtl_in_ltr = BidiSegment::new("\u{05E9}\u{05DC}\u{05D5}\u{05DD}", Some(Direction::Ltr));
+        assert_eq!(rtl_in_ltr.base_direction(), Direction::Ltr);
+        for i in 0..=rtl_in_ltr.len() {
+            let v = rtl_in_ltr.visual_cursor_pos(i);
+            assert_eq!(
+                rtl_in_ltr.logical_cursor_pos(v),
+                i,
+                "forced-LTR RTL round-trip failed at {i}"
+            );
+        }
 
         let empty_rtl = BidiSegment::new("", Some(Direction::Rtl));
         assert_eq!(empty_rtl.base_direction(), Direction::Rtl);

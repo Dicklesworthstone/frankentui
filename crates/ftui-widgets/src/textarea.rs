@@ -1573,7 +1573,7 @@ impl TextArea {
             let seg_len = segment.len();
             let seg_width: usize = segment.graphemes(true).map(display_width).sum();
 
-            if max_width > 0 && current_width + seg_width > max_width {
+            if max_width > 0 && current_width > 0 && current_width + seg_width > max_width {
                 // Flush current
                 callback(byte_cursor, current_width, true);
                 current_width = 0;
@@ -1658,7 +1658,7 @@ impl TextArea {
                 seg_graphemes += 1;
             }
 
-            if max_width > 0 && current_width + seg_width > max_width {
+            if max_width > 0 && current_width > 0 && current_width + seg_width > max_width {
                 push_current(
                     &mut slices,
                     &mut current_width,
@@ -4104,5 +4104,21 @@ mod tests {
             frame2.cursor_position, None,
             "placeholder cursor must not be placed outside narrow area"
         );
+    }
+
+    #[test]
+    fn wrap_count_matches_wrap_slices_for_leading_zero_width_characters() {
+        for text in ["\u{FEFF}abcde", "\u{200B}abcde", "\u{FEFF}hello world"] {
+            for max_width in 1..=8 {
+                let count = TextArea::measure_wrap_count(text, max_width);
+                let slices = TextArea::wrap_line_slices(text, max_width);
+                assert_eq!(
+                    count,
+                    slices.len(),
+                    "measure_wrap_count ({count}) != wrap_line_slices.len() ({}) for {text:?} at width {max_width}: {slices:?}",
+                    slices.len()
+                );
+            }
+        }
     }
 }

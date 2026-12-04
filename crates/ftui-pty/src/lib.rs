@@ -386,7 +386,7 @@ impl Drop for SpawnedChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            reap_after_kill(&mut *child);
         }
     }
 }
@@ -415,6 +415,7 @@ pub fn spawn_command(mut config: PtyConfig, mut cmd: CommandBuilder) -> io::Resu
 
     let child_guard =
         SpawnedChildGuard::new(pair.slave.spawn_command(cmd).map_err(portable_pty_error)?);
+    drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(portable_pty_error)?;
     let writer = pair.master.take_writer().map_err(portable_pty_error)?;
     let input_writer = PtyInputWriter::spawn(writer, "ftui-pty-session-writer")?;

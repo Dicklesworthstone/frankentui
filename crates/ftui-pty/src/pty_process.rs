@@ -326,6 +326,7 @@ impl PtyProcess {
                 .spawn_command(cmd)
                 .map_err(|e| io::Error::other(e.to_string()))?,
         );
+        drop(pair.slave);
 
         // Set up I/O
         let mut reader = pair

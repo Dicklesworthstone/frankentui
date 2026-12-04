@@ -545,7 +545,9 @@ impl<M: Model> WasmRunner<M> {
                 batches.push(cmds.into_iter());
             }
             Cmd::Tick(duration) => {
-                if self.tick_rate != Some(duration) {
+                if duration.is_zero() {
+                    self.tick_rate = None;
+                } else if self.tick_rate != Some(duration) {
                     self.tick_rate = Some(duration);
                     self.last_tick_at = self.last_now;
                 }
@@ -1091,5 +1093,41 @@ mod tests {
         assert_eq!(runner.model().ticks, 0);
         runner.step(Duration::from_millis(600));
         assert_eq!(runner.model().ticks, 1);
+    }
+
+    #[test]
+    fn zero_duration_cmd_tick_disables_ticking() {
+        struct ZeroTickModel {
+            ticks: usize,
+        }
+        impl Model for ZeroTickModel {
+            type Message = Event;
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                match msg {
+                    Event::Focus(true) => Cmd::tick(Duration::from_millis(50)),
+                    Event::Focus(false) => Cmd::tick(Duration::ZERO),
+                    Event::Tick => {
+                        self.ticks += 1;
+                        Cmd::none()
+                    }
+                    _ => Cmd::none(),
+                }
+            }
+            fn view(&self, _frame: &mut Frame) {}
+        }
+
+        let mut runner = WasmRunner::new(ZeroTickModel { ticks: 0 }, 20, 5);
+        runner.init();
+        runner.push_event(Event::Focus(true));
+        runner.step(Duration::from_millis(100));
+        runner.push_event(Event::Focus(false));
+        runner.step(Duration::from_millis(110));
+        assert_eq!(runner.model().ticks, 0);
+        runner.step(Duration::from_millis(500));
+        assert_eq!(
+            runner.model().ticks,
+            0,
+            "Cmd::Tick(Duration::ZERO) must disable ticking"
+        );
     }
 }

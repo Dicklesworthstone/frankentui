@@ -349,9 +349,11 @@ impl SequenceDetector {
             return SequenceOutput::PassThrough;
         }
 
-        // If sequences are disabled, handle Esc immediately
+        let is_bare_esc = event.code == KeyCode::Escape && event.modifiers == Modifiers::NONE;
+
+        // If sequences are disabled, handle bare Esc immediately
         if self.config.disable_sequences {
-            return if event.code == KeyCode::Escape {
+            return if is_bare_esc {
                 SequenceOutput::Esc
             } else {
                 SequenceOutput::PassThrough
@@ -360,14 +362,14 @@ impl SequenceDetector {
 
         match self.state {
             DetectorState::Idle => {
-                if event.code == KeyCode::Escape {
+                if is_bare_esc {
                     // First Esc: transition to awaiting second
                     self.state = DetectorState::AwaitingSecondEsc {
                         first_esc_time: now,
                     };
                     SequenceOutput::Pending
                 } else {
-                    // Non-Esc key: pass through
+                    // Non-Esc (or modified Esc) key: pass through
                     SequenceOutput::PassThrough
                 }
             }
@@ -376,16 +378,21 @@ impl SequenceDetector {
                 let elapsed = now.saturating_duration_since(first_esc_time);
 
                 if event.code == KeyCode::Escape {
-                    // Second Esc received
+                    // Second Esc received (a modified Esc within timeout still
+                    // completes `Esc Esc`, e.g. Shift+Esc; past timeout only a
+                    // bare Esc starts a new pending sequence).
                     if elapsed <= self.config.esc_seq_timeout {
                         // Within timeout: emit EscEsc
                         self.state = DetectorState::Idle;
                         SequenceOutput::EscEsc
-                    } else {
+                    } else if is_bare_esc {
                         // Past timeout: first Esc already timed out, this starts new
                         self.state = DetectorState::AwaitingSecondEsc {
                             first_esc_time: now,
                         };
+                        SequenceOutput::Esc
+                    } else {
+                        self.state = DetectorState::Idle;
                         SequenceOutput::Esc
                     }
                 } else {
@@ -1297,7 +1304,7 @@ impl FromStr for Chord {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let combos = s
-            .split_whitespace()
+            .split_ascii_whitespace()
             .map(str::parse)
             .collect::<Result<Vec<KeyCombo>, _>>()?;
         Self::new(combos)
@@ -1829,7 +1836,7 @@ impl<A: Clone> KeyDispatcher<A> {
     pub fn feed(&mut self, key: &KeyEvent, now: Instant) -> Vec<Dispatch<A>> {
         let mut out = Vec::with_capacity(2);
 
-        if key.code == KeyCode::Escape {
+        if key.code == KeyCode::Escape && key.modifiers == Modifiers::NONE {
             if key.kind == KeyEventKind::Press {
                 self.flush_pending(&mut out, false);
             }
@@ -1843,9 +1850,13 @@ impl<A: Clone> KeyDispatcher<A> {
             }
         } else if key.kind == KeyEventKind::Press && self.esc.is_pending() {
             // A key that interrupts a lone Esc resolves it now, so the Esc
-            // takes effect before the key rather than at a later tick.
+            // takes effect before the key rather than at a later tick. If a
+            // modified Esc completed `Esc Esc`, consume it as part of the pair.
             let output = self.esc.feed(key, now);
             self.dispatch_esc(output, &mut out);
+            if output == SequenceOutput::EscEsc {
+                return out;
+            }
         }
 
         match key.kind {
@@ -3977,6 +3988,40 @@ mod tests {
 
             // Sequence config should be validated
             assert_eq!(config.sequence_config.esc_seq_timeout.as_millis(), 400);
+        }
+
+        #[test]
+        fn modified_escape_is_not_hijacked_by_sequence_detector_and_option_space_chords_parse() {
+            let now = Instant::now();
+            let mut detector = SequenceDetector::new(SequenceConfig::default());
+            let alt_esc = KeyEvent::new(KeyCode::Escape).with_modifiers(Modifiers::ALT);
+            assert_eq!(detector.feed(&alt_esc, now), SequenceOutput::PassThrough);
+            assert!(!detector.is_pending());
+
+            let mut map = KeyMap::new();
+            map.bind("Alt+Esc".parse().unwrap(), "alt_esc_action");
+            map.bind("Alt+\u{a0}".parse().unwrap(), "opt_space_action");
+            map.bind("\u{a0}".parse().unwrap(), "nbsp_action");
+            let mut dispatcher = KeyDispatcher::new(map);
+
+            let dispatches = dispatcher.feed(&alt_esc, now);
+            assert!(
+                matches!(
+                    dispatches.as_slice(),
+                    [Dispatch::Action { action, .. }] if *action == "alt_esc_action"
+                ),
+                "Alt+Esc must reach its bound action, got: {dispatches:?}"
+            );
+
+            let opt_space = KeyEvent::new(KeyCode::Char('\u{a0}')).with_modifiers(Modifiers::ALT);
+            let dispatches = dispatcher.feed(&opt_space, now);
+            assert!(
+                matches!(
+                    dispatches.as_slice(),
+                    [Dispatch::Action { action, .. }] if *action == "opt_space_action"
+                ),
+                "Alt+U+00A0 chord must parse and dispatch cleanly, got: {dispatches:?}"
+            );
         }
     }
 }

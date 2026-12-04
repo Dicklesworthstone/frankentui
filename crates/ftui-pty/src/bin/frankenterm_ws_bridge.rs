@@ -105,6 +105,12 @@ where
             "cols/rows must be > 0",
         ));
     }
+    if config.max_message_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--max-message-bytes must be > 0",
+        ));
+    }
 
     // With neither check, any page open in the operator's browser could drive
     // the shell (see Security in --help). Running that way has to be asked for.
@@ -266,5 +272,12 @@ mod tests {
 
         let on = parse(&["--no-auth", "--flow-control"]).unwrap();
         assert!(on.flow_control.is_some());
+    }
+
+    #[test]
+    fn zero_max_message_bytes_is_refused() {
+        assert!(parse(&["--no-auth", "--max-message-bytes", "0"]).is_err());
+        let ok = parse(&["--no-auth", "--max-message-bytes", "64"]).unwrap();
+        assert_eq!(ok.max_message_bytes, 64);
     }
 }

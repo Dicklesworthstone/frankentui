@@ -177,6 +177,18 @@ impl BridgeSummary {
 /// If false, the server keeps accepting new sessions until an unrecoverable
 /// listener error occurs.
 pub fn run_ws_pty_bridge(config: WsPtyBridgeConfig) -> io::Result<()> {
+    if config.cols == 0 || config.rows == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cols/rows must be > 0",
+        ));
+    }
+    if config.max_message_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "max_message_bytes must be > 0",
+        ));
+    }
     let listener = TcpListener::bind(config.bind_addr)?;
 
     loop {
@@ -340,11 +352,11 @@ fn run_single_session(
                         fc.enqueue_output(&output);
                     }
                     None => {
-                        counters.ws_out_bytes = counters
-                            .ws_out_bytes
-                            .saturating_add(u64::try_from(output.len()).unwrap_or(u64::MAX));
                         for chunk in output.chunks(max_frame_bytes) {
                             send_ws_message(&mut websocket, Message::binary(chunk.to_vec()))?;
+                            counters.ws_out_bytes = counters
+                                .ws_out_bytes
+                                .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
                         }
                     }
                 }
@@ -379,12 +391,12 @@ fn run_single_session(
             let batch = fc.drain_output(decision.output_batch_budget_bytes);
             if !batch.is_empty() {
                 progressed = true;
-                counters.ws_out_bytes = counters
-                    .ws_out_bytes
-                    .saturating_add(u64::try_from(batch.len()).unwrap_or(u64::MAX));
                 let max_frame_bytes = config.max_message_bytes.max(1);
                 for chunk in batch.chunks(max_frame_bytes) {
                     send_ws_message(&mut websocket, Message::binary(chunk.to_vec()))?;
+                    counters.ws_out_bytes = counters
+                        .ws_out_bytes
+                        .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
                 }
             }
 
@@ -439,12 +451,12 @@ fn run_single_session(
                 .unwrap_or_default();
             remaining.extend_from_slice(&trailing);
             if !remaining.is_empty() {
-                counters.ws_out_bytes = counters
-                    .ws_out_bytes
-                    .saturating_add(u64::try_from(remaining.len()).unwrap_or(u64::MAX));
                 let max_frame_bytes = config.max_message_bytes.max(1);
                 for chunk in remaining.chunks(max_frame_bytes) {
                     send_ws_message(&mut websocket, Message::binary(chunk.to_vec()))?;
+                    counters.ws_out_bytes = counters
+                        .ws_out_bytes
+                        .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
                 }
             }
 
@@ -1262,6 +1274,7 @@ impl PtyBridgeSession {
         let child_guard = crate::SpawnedChildGuard::new(
             pair.slave.spawn_command(cmd).map_err(portable_pty_error)?,
         );
+        drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(portable_pty_error)?;
         let mut writer = pair.master.take_writer().map_err(portable_pty_error)?;
 

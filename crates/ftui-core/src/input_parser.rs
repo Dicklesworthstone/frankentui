@@ -278,10 +278,19 @@ impl InputParser {
     }
 
     /// Whether the parser is currently waiting on additional bytes for a
-    /// timeout-resolved sequence (bare ESC or partial UTF-8).
+    /// timeout-resolved sequence (bare ESC, partial UTF-8, or unterminated
+    /// DCS/APC sequence).
     #[must_use]
     pub const fn has_pending_timeout_state(&self) -> bool {
-        matches!(self.state, ParserState::Escape | ParserState::Utf8 { .. })
+        matches!(
+            self.state,
+            ParserState::Escape
+                | ParserState::Utf8 { .. }
+                | ParserState::DcsBody
+                | ParserState::DcsEscape
+                | ParserState::ApcBody
+                | ParserState::ApcEscape
+        )
     }
 
     /// Handle a timeout in the input stream.
@@ -4489,5 +4498,34 @@ mod proptest_fuzz {
             prop_assert!(!events.is_empty(),
                 "Parser did not recover after garbage + reset");
         }
+    }
+
+    #[test]
+    fn unterminated_dcs_and_apc_report_pending_timeout_and_recover() {
+        let mut parser = InputParser::new();
+        assert!(parser.parse(b"\x1bP").is_empty());
+        assert!(
+            parser.has_pending_timeout_state(),
+            "unterminated DCS must report pending timeout state"
+        );
+        assert_eq!(parser.timeout(), None);
+        assert!(!parser.has_pending_timeout_state());
+        assert_eq!(
+            parser.parse(b"q"),
+            vec![Event::Key(KeyEvent::new(KeyCode::Char('q')))]
+        );
+
+        let mut apc_parser = InputParser::new().with_capture_apc(true);
+        assert!(apc_parser.parse(b"\x1b_").is_empty());
+        assert!(
+            apc_parser.has_pending_timeout_state(),
+            "unterminated APC must report pending timeout state"
+        );
+        assert_eq!(apc_parser.timeout(), None);
+        assert!(!apc_parser.has_pending_timeout_state());
+        assert_eq!(
+            apc_parser.parse(b"x"),
+            vec![Event::Key(KeyEvent::new(KeyCode::Char('x')))]
+        );
     }
 }

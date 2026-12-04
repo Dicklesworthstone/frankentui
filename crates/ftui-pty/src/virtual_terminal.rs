@@ -1261,35 +1261,39 @@ impl VirtualTerminal {
                 // Insert Characters (ICH) — shift chars right at cursor, insert blanks
                 let n = Self::param(params, 0, 1);
                 let n = n.min(self.width.saturating_sub(self.cursor_x));
-                // Wide char fixup: clean up at cursor position before shift
-                self.fixup_wide_erase_row(self.cursor_y, self.cursor_x, n);
                 let row_start = self.idx(0, self.cursor_y);
                 let w = usize::from(self.width);
                 let cx = usize::from(self.cursor_x);
                 let count = usize::from(n);
-                // Wide char fixup: if the shift pushes a wide lead's continuation off-screen,
-                // blank the lead (it would end up at w-count-1 after shift if continuation was at w-count)
-                if count < w {
-                    let cutoff = w - count;
-                    if cutoff > 0
-                        && cutoff < w
-                        && self.grid[row_start + cutoff].ch == WIDE_CONTINUATION
-                    {
-                        self.grid[row_start + cutoff - 1] = VCell::default();
-                    }
-                }
-                // Shift characters right within the row
                 let blank = self.styled_blank();
                 let row = &mut self.grid[row_start..row_start + w];
-                row[cx..].rotate_right(count.min(w - cx));
-                // Clear the inserted positions
-                for cell in row.iter_mut().skip(cx).take(count.min(w - cx)) {
-                    *cell = blank.clone();
-                }
-                // Post-shift fixup: if the cell right after the inserted blanks is
-                // an orphaned WIDE_CONTINUATION (shifted from cursor pos), blank it
-                if cx + count < w && row[cx + count].ch == WIDE_CONTINUATION {
-                    row[cx + count] = blank.clone();
+                if count > 0 && cx < w {
+                    // If inserting on the continuation half of a wide character,
+                    // clear both halves first so neither becomes orphaned.
+                    if row[cx].ch == WIDE_CONTINUATION && cx > 0 {
+                        row[cx - 1] = blank.clone();
+                        row[cx] = blank.clone();
+                    }
+                    if cx + count <= w {
+                        for i in (cx + count..w).rev() {
+                            row[i] = row[i - count].clone();
+                        }
+                        for cell in &mut row[cx..cx + count] {
+                            *cell = blank.clone();
+                        }
+                    } else {
+                        for cell in &mut row[cx..w] {
+                            *cell = blank.clone();
+                        }
+                    }
+                    // If shifting pushed a wide lead onto the rightmost column without
+                    // room for its continuation cell, clear the orphaned lead.
+                    if w > 0
+                        && row[w - 1].ch != WIDE_CONTINUATION
+                        && UnicodeWidthChar::width(row[w - 1].ch) == Some(2)
+                    {
+                        row[w - 1] = blank;
+                    }
                 }
             }
             b'P' if no_intermediate => {
@@ -1613,7 +1617,9 @@ impl VirtualTerminal {
             }
         }
 
-        // Wide char at last column → wrap first (only if autowrap)
+        // Wide char at last column → wrap first (if autowrap) or back up to
+        // `width - 2` (if autowrap is disabled and width >= 2) so a wide lead
+        // is never written to the rightmost column without its continuation cell.
         if char_width == 2 && self.cursor_x + 1 >= self.width {
             if self.autowrap {
                 let idx = self.idx(self.cursor_x, self.cursor_y);
@@ -1624,8 +1630,9 @@ impl VirtualTerminal {
                 self.cursor_x = 0;
                 self.linefeed();
             } else {
-                // No wrap: clamp to last column
-                self.cursor_x = self.width.saturating_sub(1);
+                // No wrap: place the 2-cell glyph in the last two columns so it
+                // overwrites at the right margin without splitting or orphaning.
+                self.cursor_x = self.width.saturating_sub(2);
             }
         }
 
@@ -3741,5 +3748,49 @@ mod tests {
         assert_eq!(vt3.char_at(5, 0), Some('B'));
         assert_eq!(vt3.row_text(0), "A文中B");
         assert_invariants(&vt3);
+    }
+
+    #[test]
+    fn ich_and_no_autowrap_wide_chars_preserve_wide_pairing_invariants() {
+        // ICH must shift intact wide chars cleanly instead of wiping their continuation.
+        let mut vt = VirtualTerminal::new(6, 1);
+        vt.feed("A中BC".as_bytes());
+        vt.feed(b"\x1b[1;2H\x1b[@");
+        assert_eq!(vt.char_at(0, 0), Some('A'));
+        assert_eq!(vt.char_at(1, 0), Some(' '));
+        assert_eq!(vt.char_at(2, 0), Some('中'));
+        assert_eq!(vt.char_at(3, 0), Some(WIDE_CONTINUATION));
+        assert_eq!(vt.char_at(4, 0), Some('B'));
+        assert_eq!(vt.char_at(5, 0), Some('C'));
+        assert_invariants(&vt);
+
+        // ICH pushing a wide char halfway off the right edge must blank the orphaned lead.
+        let mut vt2 = VirtualTerminal::new(2, 1);
+        vt2.feed("中".as_bytes());
+        vt2.feed(b"\x1b[1;1H\x1b[@");
+        assert_eq!(vt2.char_at(0, 0), Some(' '));
+        assert_eq!(vt2.char_at(1, 0), Some(' '));
+        assert_invariants(&vt2);
+
+        // Wide char with autowrap disabled at the right margin must stay paired.
+        let mut vt3 = VirtualTerminal::new(4, 1);
+        vt3.feed(b"\x1b[?7lABC");
+        vt3.put_char('中');
+        assert_eq!(vt3.char_at(0, 0), Some('A'));
+        assert_eq!(vt3.char_at(1, 0), Some('B'));
+        assert_eq!(vt3.char_at(2, 0), Some('中'));
+        assert_eq!(vt3.char_at(3, 0), Some(WIDE_CONTINUATION));
+        assert_invariants(&vt3);
+
+        // Wide char with autowrap disabled overwriting a wide continuation at width - 2
+        // must blank the earlier wide lead cleanly.
+        let mut vt4 = VirtualTerminal::new(4, 1);
+        vt4.feed("\x1b[?7lA中D".as_bytes());
+        vt4.put_char('文');
+        assert_eq!(vt4.char_at(0, 0), Some('A'));
+        assert_eq!(vt4.char_at(1, 0), Some(' '));
+        assert_eq!(vt4.char_at(2, 0), Some('文'));
+        assert_eq!(vt4.char_at(3, 0), Some(WIDE_CONTINUATION));
+        assert_invariants(&vt4);
     }
 }

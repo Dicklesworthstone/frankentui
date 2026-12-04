@@ -1095,7 +1095,7 @@ mod unix_impl {
                 return None;
             }
             let event = self.parser.timeout();
-            if event.is_some() {
+            if !self.parser.has_pending_timeout_state() {
                 self.last_input_byte_at = None;
             }
             event
