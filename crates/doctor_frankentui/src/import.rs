@@ -419,6 +419,24 @@ struct MigrationForecastReport {
     determinism_hash: String,
 }
 
+fn absolutize_path(path: &Path) -> std::io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+/// RAII cleanup guard for temporary staging directories so clone/extract
+/// directories are always removed on error or unwind.
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn run_import(args: ImportArgs) -> Result<()> {
     let integration = OutputIntegration::detect();
     let ui = output_for(&integration);
@@ -426,7 +444,8 @@ pub fn run_import(args: ImportArgs) -> Result<()> {
         .run_name
         .clone()
         .unwrap_or_else(|| format!("intake_{}", now_compact_timestamp()));
-    let run_dir = join_validated_child_path(&args.run_root, &run_name, "run_name")?;
+    let abs_run_root = absolutize_path(&args.run_root)?;
+    let run_dir = join_validated_child_path(&abs_run_root, &run_name, "run_name")?;
 
     if run_dir.exists() {
         return Err(DoctorError::invalid(format!(
@@ -626,7 +645,12 @@ fn intake_local_source(
     snapshot_dir: &Path,
     sandbox: &mut SandboxEnforcer,
 ) -> std::result::Result<Option<String>, IntakeFailure> {
-    let source_path = PathBuf::from(&args.source);
+    let source_path = absolutize_path(Path::new(&args.source)).map_err(|error| {
+        IntakeFailure::new(
+            IntakeErrorClass::Unknown,
+            format!("unable to resolve source path {}: {error}", args.source),
+        )
+    })?;
 
     if !source_path.exists() {
         return Err(IntakeFailure::new(
@@ -642,13 +666,10 @@ fn intake_local_source(
     }
 
     if args.pinned_commit.is_some() {
-        sandbox
-            .check_subprocess("git")
-            .map_err(|violation| IntakeFailure::sandbox(&violation))?;
         ensure_required_command("git", IntakeErrorClass::IncompatibleRepo)?;
         ensure_required_command("tar", IntakeErrorClass::IncompatibleRepo)?;
 
-        if !is_git_work_tree(&source_path)? {
+        if !is_git_work_tree(&source_path, sandbox)? {
             return Err(IntakeFailure::new(
                 IntakeErrorClass::IncompatibleRepo,
                 "pinned commit requested for local source that is not a git work tree",
@@ -656,8 +677,8 @@ fn intake_local_source(
         }
 
         let commit_ref = args.pinned_commit.as_deref().unwrap_or("HEAD");
-        let resolved_commit = resolve_git_commit(&source_path, commit_ref)?;
-        materialize_git_snapshot(&source_path, &resolved_commit, snapshot_dir)?;
+        let resolved_commit = resolve_git_commit(&source_path, commit_ref, sandbox)?;
+        materialize_git_snapshot(&source_path, &resolved_commit, snapshot_dir, sandbox)?;
         return Ok(Some(resolved_commit));
     }
 
@@ -680,9 +701,6 @@ fn intake_git_source(
             ),
         ));
     }
-    sandbox
-        .check_subprocess("git")
-        .map_err(|violation| IntakeFailure::sandbox(&violation))?;
     ensure_required_command("git", IntakeErrorClass::IncompatibleRepo)?;
     ensure_required_command("tar", IntakeErrorClass::IncompatibleRepo)?;
 
@@ -693,32 +711,28 @@ fn intake_git_source(
             format!("unable to create clone staging dir: {error}"),
         )
     })?;
+    let _clone_guard = StagingDirGuard(clone_dir.clone());
 
-    let result = (|| {
-        let mut clone = Command::new("git");
-        clone
-            .arg("clone")
-            .arg("--no-checkout")
-            .arg("--filter=blob:none")
-            .arg("--")
-            .arg(&args.source)
-            .arg(&clone_dir);
-        run_git_command_with_classification(clone, "git clone", IntakeErrorClass::Network)?;
+    let mut clone = Command::new("git");
+    clone
+        .arg("clone")
+        .arg("--no-checkout")
+        .arg("--filter=blob:none")
+        .arg("--")
+        .arg(&args.source)
+        .arg(&clone_dir);
+    run_git_command_with_classification(clone, "git clone", IntakeErrorClass::Network, sandbox)?;
 
-        let commit_ref = args.pinned_commit.as_deref().unwrap_or("HEAD");
-        let resolved_commit = resolve_git_commit(&clone_dir, commit_ref)?;
-        materialize_git_snapshot(&clone_dir, &resolved_commit, snapshot_dir)?;
-        Ok(Some(resolved_commit))
-    })();
-
-    let _ = fs::remove_dir_all(&clone_dir);
-
-    result
+    let commit_ref = args.pinned_commit.as_deref().unwrap_or("HEAD");
+    let resolved_commit = resolve_git_commit(&clone_dir, commit_ref, sandbox)?;
+    materialize_git_snapshot(&clone_dir, &resolved_commit, snapshot_dir, sandbox)?;
+    Ok(Some(resolved_commit))
 }
 
 fn resolve_git_commit(
     repo_dir: &Path,
     reference: &str,
+    sandbox: &mut SandboxEnforcer,
 ) -> std::result::Result<String, IntakeFailure> {
     if reference.trim_start().starts_with('-') {
         return Err(IntakeFailure::new(
@@ -742,6 +756,7 @@ fn resolve_git_commit(
         rev_parse,
         "git rev-parse --verify",
         IntakeErrorClass::MissingFiles,
+        sandbox,
     )?;
 
     let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -758,6 +773,7 @@ fn materialize_git_snapshot(
     repo_dir: &Path,
     commit: &str,
     snapshot_dir: &Path,
+    sandbox: &mut SandboxEnforcer,
 ) -> std::result::Result<(), IntakeFailure> {
     if commit.is_empty() || !commit.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(IntakeFailure::new(
@@ -766,16 +782,22 @@ fn materialize_git_snapshot(
         ));
     }
 
+    sandbox
+        .check_subprocess("git")
+        .map_err(|violation| IntakeFailure::sandbox(&violation))?;
+
     // Extract into an isolated staging directory first, then materialize into
     // `snapshot_dir` via `copy_tree_snapshot` so escaping/broken/cyclic
     // symlinks inside the git tree are rejected identically to local imports.
     let extract_dir = snapshot_dir.with_file_name(GIT_EXTRACT_STAGING_DIR_NAME);
-    ensure_dir(&extract_dir).map_err(|error| {
-        IntakeFailure::new(
+    if let Err(error) = ensure_dir(&extract_dir) {
+        sandbox.record_subprocess_exit();
+        return Err(IntakeFailure::new(
             IntakeErrorClass::Unknown,
             format!("unable to create git extract staging dir: {error}"),
-        )
-    })?;
+        ));
+    }
+    let _extract_guard = StagingDirGuard(extract_dir.clone());
 
     let result = (|| {
         // Bound the `git archive | tar` pipeline so a stalled or malformed
@@ -910,8 +932,7 @@ fn materialize_git_snapshot(
         copy_tree_snapshot(&extract_dir, snapshot_dir)
     })();
 
-    let _ = fs::remove_dir_all(&extract_dir);
-
+    sandbox.record_subprocess_exit();
     result
 }
 
@@ -2618,20 +2639,27 @@ fn ensure_required_command(
     }
 }
 
-fn is_git_work_tree(path: &Path) -> std::result::Result<bool, IntakeFailure> {
-    let output = Command::new("git")
+fn is_git_work_tree(
+    path: &Path,
+    sandbox: &mut SandboxEnforcer,
+) -> std::result::Result<bool, IntakeFailure> {
+    sandbox
+        .check_subprocess("git")
+        .map_err(|violation| IntakeFailure::sandbox(&violation))?;
+    let output_result = Command::new("git")
         .current_dir(stable_command_cwd())
         .arg("-C")
         .arg(path)
         .arg("rev-parse")
         .arg("--is-inside-work-tree")
-        .output()
-        .map_err(|error| {
-            IntakeFailure::new(
-                IntakeErrorClass::Unknown,
-                format!("unable to determine git work tree status: {error}"),
-            )
-        })?;
+        .output();
+    sandbox.record_subprocess_exit();
+    let output = output_result.map_err(|error| {
+        IntakeFailure::new(
+            IntakeErrorClass::Unknown,
+            format!("unable to determine git work tree status: {error}"),
+        )
+    })?;
 
     if !output.status.success() {
         return Ok(false);
@@ -2644,12 +2672,18 @@ fn run_git_command_with_classification(
     mut command: Command,
     label: &str,
     fallback_class: IntakeErrorClass,
+    sandbox: &mut SandboxEnforcer,
 ) -> std::result::Result<std::process::Output, IntakeFailure> {
+    sandbox
+        .check_subprocess("git")
+        .map_err(|violation| IntakeFailure::sandbox(&violation))?;
     if command.get_current_dir().is_none() {
         command.current_dir(stable_command_cwd());
     }
 
-    let output = command.output().map_err(|error| {
+    let output_result = command.output();
+    sandbox.record_subprocess_exit();
+    let output = output_result.map_err(|error| {
         IntakeFailure::new(
             fallback_class,
             format!("unable to execute {label}: {error}"),
@@ -3905,5 +3939,50 @@ export function App() {
         })
         .expect_err("strict sandbox should forbid git subprocess on local pinned commit");
         assert_eq!(pinned_err.exit_code(), 52, "{pinned_err}");
+    }
+
+    #[test]
+    fn run_import_pinned_commit_releases_active_subprocesses_and_records_spawn_count() {
+        if !super::command_exists("git") || !super::command_exists("tar") {
+            return;
+        }
+
+        let temp = tempdir().expect("tempdir");
+        let source = temp.path().join("repo");
+        let run_root = temp.path().join("runs");
+        let (first_commit, _second_commit) = create_git_repo(&source);
+
+        run_import(ImportArgs {
+            source: source.display().to_string(),
+            pinned_commit: Some(first_commit),
+            run_root: run_root.clone(),
+            run_name: Some("accounting_check".to_string()),
+            allow_non_opentui: false,
+            dry_run: false,
+            watch: false,
+            incremental_from: None,
+            sandbox_profile: SandboxProfile::Standard,
+        })
+        .expect("pinned commit import should succeed");
+
+        let report = sandbox_report(&run_root, "accounting_check");
+        assert_eq!(
+            report["counters"]["subprocesses_spawned"]
+                .as_u64()
+                .unwrap_or(0),
+            3,
+            "is_git_work_tree + rev-parse + git archive should record 3 git spawns: {report}"
+        );
+    }
+
+    #[test]
+    fn absolutize_path_resolves_relative_paths_and_preserves_absolute() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let rel = super::absolutize_path(Path::new("nested/repo")).expect("absolutize relative");
+        assert_eq!(rel, cwd.join("nested/repo"));
+
+        let abs_in = cwd.join("already/abs");
+        let abs_out = super::absolutize_path(&abs_in).expect("absolutize absolute");
+        assert_eq!(abs_out, abs_in);
     }
 }

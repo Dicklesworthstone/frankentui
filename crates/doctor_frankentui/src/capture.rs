@@ -499,16 +499,78 @@ fn tmux_observe_paths(run_dir: &Path) -> TmuxObserveArtifacts {
     }
 }
 
-fn tmux_target(session_name: &str) -> String {
-    session_name.to_string()
+fn tmux_session_target(session_name: &str) -> String {
+    format!("={session_name}")
+}
+
+fn tmux_pane_target(session_name: &str) -> String {
+    format!("={session_name}:")
 }
 
 fn kill_tmux_session(session_name: &str) {
+    let target = tmux_session_target(session_name);
     let _ = Command::new("tmux")
-        .args(["kill-session", "-t", session_name])
+        .args(["kill-session", "-t", &target])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// RAII cleanup guard ensuring a live detached tmux observer session is always
+/// finalized/killed on early `?` returns or unwinds unless already finalized.
+struct TmuxObserverGuard {
+    artifacts: Option<TmuxObserveArtifacts>,
+    keep_open: bool,
+    finalized: bool,
+}
+
+impl TmuxObserverGuard {
+    fn new(artifacts: Option<TmuxObserveArtifacts>, keep_open: bool) -> Self {
+        Self {
+            artifacts,
+            keep_open,
+            finalized: false,
+        }
+    }
+
+    fn as_ref(&self) -> Option<&TmuxObserveArtifacts> {
+        self.artifacts.as_ref()
+    }
+
+    fn finalize(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            finalize_tmux_observer(self.artifacts.as_ref(), self.keep_open);
+        }
+    }
+}
+
+impl Drop for TmuxObserverGuard {
+    fn drop(&mut self) {
+        self.finalize();
+    }
+}
+
+/// RAII guard for killing a newly created tmux session if post-creation setup
+/// (`pipe-pane` or metadata persistence) fails before returning ownership.
+struct NewTmuxSessionGuard(Option<String>);
+
+impl NewTmuxSessionGuard {
+    fn new(session_name: String) -> Self {
+        Self(Some(session_name))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for NewTmuxSessionGuard {
+    fn drop(&mut self) {
+        if let Some(session_name) = self.0.take() {
+            kill_tmux_session(&session_name);
+        }
+    }
 }
 
 fn start_tmux_observer(
@@ -565,8 +627,6 @@ fn start_tmux_observer(
                 "-lc",
                 app_command,
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
             .output()?;
         if output.status.success() {
             last_output = Some(output);
@@ -598,25 +658,35 @@ fn start_tmux_observer(
         return Err(DoctorError::exit(exit_status_code(output.status), detail));
     }
 
-    let pipe_status = Command::new("tmux")
+    let mut session_guard = NewTmuxSessionGuard::new(artifacts.session_name.clone());
+
+    let pipe_output = Command::new("tmux")
         .args([
             "pipe-pane",
             "-o",
             "-t",
-            &tmux_target(&artifacts.session_name),
+            &tmux_pane_target(&artifacts.session_name),
             &format!("cat >> {}", shell_single_quote(&pane_log_path)),
         ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !pipe_status.success() {
-        kill_tmux_session(&artifacts.session_name);
-        return Err(DoctorError::exit(
-            exit_status_code(pipe_status),
+        .output()?;
+    if !pipe_output.status.success() {
+        let stderr = String::from_utf8_lossy(&pipe_output.stderr)
+            .trim()
+            .to_string();
+        let detail = if stderr.is_empty() {
             format!(
                 "failed to attach tmux observer pipe-pane for {}",
                 artifacts.session_name
-            ),
+            )
+        } else {
+            format!(
+                "failed to attach tmux observer pipe-pane for {}: {stderr}",
+                artifacts.session_name
+            )
+        };
+        return Err(DoctorError::exit(
+            exit_status_code(pipe_output.status),
+            detail,
         ));
     }
 
@@ -627,6 +697,7 @@ fn start_tmux_observer(
             artifacts.session_name, artifacts.attach_command
         ),
     )?;
+    session_guard.disarm();
     ui.info(&format!(
         "tmux replay observer active: {}",
         artifacts.attach_command
@@ -651,7 +722,7 @@ fn finalize_tmux_observer(session: Option<&TmuxObserveArtifacts>, keep_open: boo
                 "capture-pane",
                 "-p",
                 "-t",
-                &tmux_target(&session.session_name),
+                &tmux_pane_target(&session.session_name),
                 "-S",
                 "-",
             ])
@@ -2308,8 +2379,17 @@ pub fn run_capture(args: CaptureArgs) -> Result<()> {
         return Ok(());
     }
 
-    let tmux_observer = start_tmux_observer(&cfg, &run_dir, &ui)?;
-    if tmux_observer.is_some() {
+    let validated_seed_delay = if cfg.seed_demo {
+        Some(parse_duration_value(&cfg.seed_delay)?)
+    } else {
+        None
+    };
+
+    let mut tmux_observer = TmuxObserverGuard::new(
+        start_tmux_observer(&cfg, &run_dir, &ui)?,
+        cfg.tmux_keep_open,
+    );
+    if tmux_observer.as_ref().is_some() {
         let observed_server_cmd =
             capture_server_command(&cfg, tmux_observer.as_ref(), &database_url, &storage_root);
         let tape = build_capture_tape(&TapeSpec {
@@ -2404,9 +2484,8 @@ pub fn run_capture(args: CaptureArgs) -> Result<()> {
     let _ = initial_meta.write_artifact_manifest()?;
 
     let mut seed_thread = None;
-    if cfg.seed_demo {
+    if let Some(seed_delay) = validated_seed_delay {
         let current_exe = std::env::current_exe()?;
-        let seed_delay = parse_duration_value(&cfg.seed_delay)?;
 
         let seed_config = SeedDemoConfig {
             host: cfg.host.clone(),
@@ -2435,7 +2514,7 @@ pub fn run_capture(args: CaptureArgs) -> Result<()> {
         Ok(outcome) => outcome,
         Err(error) => {
             cancel_seed_demo_thread(seed_thread.take());
-            finalize_tmux_observer(tmux_observer.as_ref(), cfg.tmux_keep_open);
+            tmux_observer.finalize();
             return Err(error);
         }
     };
@@ -2450,7 +2529,7 @@ pub fn run_capture(args: CaptureArgs) -> Result<()> {
     let vhs_docker_log = vhs_outcome.vhs_docker_log;
     let vhs_docker_supervision = vhs_outcome.vhs_docker_supervision;
 
-    finalize_tmux_observer(tmux_observer.as_ref(), cfg.tmux_keep_open);
+    tmux_observer.finalize();
 
     // Preserve the pre-refactor success-path semantics: once capture finishes
     // normally, wait for any in-flight seed-demo work to complete instead of
@@ -2577,7 +2656,7 @@ pub fn run_capture(args: CaptureArgs) -> Result<()> {
     if let Some(log_path) = &ttyd_runtime_log {
         finalize_evidence_terms.push(format!("ttyd_runtime_log={}", log_path.display()));
     }
-    if let Some(observer) = &tmux_observer {
+    if let Some(observer) = tmux_observer.as_ref() {
         finalize_evidence_terms.push(format!("tmux_session={}", observer.session_name));
         finalize_evidence_terms.push(format!("tmux_pane_log={}", observer.pane_log.display()));
         if observer.pane_capture.exists() {

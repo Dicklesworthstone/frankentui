@@ -1165,8 +1165,8 @@ fn style_deltas(source: &TerminalCell, translated: &TerminalCell) -> Vec<StyleDe
 }
 
 fn style_perceptual_delta(source: &TerminalStyle, translated: &TerminalStyle) -> f32 {
-    let fg_delta = color_delta(source.fg.as_deref(), translated.fg.as_deref()).unwrap_or(0.0);
-    let bg_delta = color_delta(source.bg.as_deref(), translated.bg.as_deref()).unwrap_or(0.0);
+    let fg_delta = color_delta(source.fg.as_deref(), translated.fg.as_deref()).unwrap_or(1.0);
+    let bg_delta = color_delta(source.bg.as_deref(), translated.bg.as_deref()).unwrap_or(1.0);
     fg_delta.max(bg_delta)
 }
 
@@ -1440,7 +1440,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_hex_rgb;
+    use super::{TerminalStyle, parse_hex_rgb, style_perceptual_delta};
 
     #[test]
     fn parse_hex_rgb_rejects_non_hex_digits_without_panicking() {
@@ -1449,5 +1449,19 @@ mod tests {
         for bad in ["#a\u{e9}123", "#+f+f+f", "ff80zz"] {
             assert_eq!(parse_hex_rgb(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn differing_non_hex_colors_fail_closed_with_unit_perceptual_delta() {
+        let red = TerminalStyle {
+            fg: Some("red".to_string()),
+            ..TerminalStyle::default()
+        };
+        let blue = TerminalStyle {
+            fg: Some("blue".to_string()),
+            ..TerminalStyle::default()
+        };
+        assert_eq!(style_perceptual_delta(&red, &red), 0.0);
+        assert_eq!(style_perceptual_delta(&red, &blue), 1.0);
     }
 }

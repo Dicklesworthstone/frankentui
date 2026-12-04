@@ -117,39 +117,98 @@ pub(crate) fn retain_run_scoped_artifact_path(run_dir: &Path, value: &str) -> Op
     let candidate = if path.is_absolute() {
         path
     } else {
-        run_dir.join(&path)
+        canonical_run_dir.join(&path)
     };
-    let canonical_candidate = canonicalize_run_scoped_candidate(&canonical_run_dir, &candidate)?;
+    let canonical_candidate = canonicalize_run_scoped_candidate(&candidate)?;
     canonical_candidate
         .starts_with(&canonical_run_dir)
         .then(|| trimmed.to_string())
 }
 
-fn canonicalize_run_scoped_candidate(
-    canonical_run_dir: &Path,
-    candidate: &Path,
-) -> Option<PathBuf> {
-    if candidate.exists() {
-        return fs::canonicalize(candidate).ok();
+fn canonicalize_run_scoped_candidate(candidate: &Path) -> Option<PathBuf> {
+    use std::collections::VecDeque;
+
+    enum PathStep {
+        Prefix(OsString),
+        RootDir,
+        CurDir,
+        ParentDir,
+        Normal(OsString),
     }
 
-    let mut existing = candidate;
-    let mut missing_suffix = Vec::<OsString>::new();
-    while !existing.exists() {
-        missing_suffix.push(existing.file_name()?.to_os_string());
-        existing = existing.parent()?;
+    fn push_components_front(queue: &mut VecDeque<PathStep>, path: &Path) {
+        let steps: Vec<PathStep> = path
+            .components()
+            .map(|c| match c {
+                Component::Prefix(prefix) => PathStep::Prefix(prefix.as_os_str().to_os_string()),
+                Component::RootDir => PathStep::RootDir,
+                Component::CurDir => PathStep::CurDir,
+                Component::ParentDir => PathStep::ParentDir,
+                Component::Normal(part) => PathStep::Normal(part.to_os_string()),
+            })
+            .collect();
+        for step in steps.into_iter().rev() {
+            queue.push_front(step);
+        }
     }
 
-    let canonical_existing = fs::canonicalize(existing).ok()?;
-    if !canonical_existing.starts_with(canonical_run_dir) {
-        return None;
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut queue = VecDeque::new();
+    push_components_front(&mut queue, candidate);
+
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    let mut missing_depth = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => {
+                resolved.push(prefix);
+                missing_depth = 0;
+            }
+            PathStep::RootDir => {
+                resolved.push(Component::RootDir.as_os_str());
+                missing_depth = 0;
+            }
+            PathStep::CurDir => {}
+            PathStep::ParentDir => {
+                if missing_depth > 0 || !resolved.pop() {
+                    return None;
+                }
+            }
+            PathStep::Normal(part) => {
+                if missing_depth > 0 {
+                    resolved.push(part);
+                    missing_depth += 1;
+                    continue;
+                }
+                let next = resolved.join(&part);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return None;
+                        }
+                        let target = fs::read_link(&next).ok()?;
+                        if target.is_absolute() {
+                            resolved.clear();
+                        }
+                        push_components_front(&mut queue, &target);
+                    }
+                    Ok(_) => {
+                        resolved = next;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        resolved = next;
+                        missing_depth = 1;
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
     }
 
-    let mut canonical_candidate = canonical_existing;
-    for component in missing_suffix.iter().rev() {
-        canonical_candidate.push(component);
-    }
-    Some(canonical_candidate)
+    Some(resolved)
 }
 
 pub(crate) fn normalize_loaded_run_meta_paths(run_dir: &Path, meta: &RunMeta) -> RunMeta {
@@ -989,5 +1048,52 @@ mod tests {
             .expect("write dup manifest")
             .expect("dup manifest path");
         assert!(written.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retain_run_scoped_artifact_path_rejects_dangling_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().expect("tempdir");
+        let run_dir = temp.path().join("run");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+
+        // Dangling symlink pointing to a not-yet-created file outside run_dir.
+        symlink(outside.join("escaped.png"), run_dir.join("snapshot.png"))
+            .expect("create dangling symlink");
+        assert_eq!(
+            retain_run_scoped_artifact_path(&run_dir, "snapshot.png"),
+            None,
+            "dangling symlink escaping run_dir must be rejected"
+        );
+
+        // Relative dangling symlink with `..` escaping run_dir.
+        symlink("../outside/relative.png", run_dir.join("rel.png"))
+            .expect("create relative dangling symlink");
+        assert_eq!(
+            retain_run_scoped_artifact_path(&run_dir, "rel.png"),
+            None,
+            "relative dangling symlink escaping run_dir must be rejected"
+        );
+
+        // Chained symlink-then-`..` escape: sublink -> outside/nested, link -> sublink/../escaped.png
+        let nested_outside = outside.join("nested");
+        std::fs::create_dir_all(&nested_outside).expect("nested outside");
+        symlink(&nested_outside, run_dir.join("sublink")).expect("create sublink");
+        symlink("sublink/../escaped.png", run_dir.join("chained.png")).expect("create chained");
+        assert_eq!(
+            retain_run_scoped_artifact_path(&run_dir, "chained.png"),
+            None,
+            "symlink-then-parent-dir escape must be rejected"
+        );
+
+        // Safe non-existent path inside run_dir remains accepted.
+        assert_eq!(
+            retain_run_scoped_artifact_path(&run_dir, "fresh.png"),
+            Some("fresh.png".to_string())
+        );
     }
 }

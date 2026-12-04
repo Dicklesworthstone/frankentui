@@ -402,6 +402,23 @@ pub(crate) fn run_report_with_runs(
     runs: Vec<RunMeta>,
     integration: &OutputIntegration,
 ) -> Result<()> {
+    run_report_with_runs_inner(args, runs, integration, true)
+}
+
+pub(crate) fn run_report_with_runs_quiet_json(
+    args: ReportArgs,
+    runs: Vec<RunMeta>,
+    integration: &OutputIntegration,
+) -> Result<()> {
+    run_report_with_runs_inner(args, runs, integration, false)
+}
+
+fn run_report_with_runs_inner(
+    args: ReportArgs,
+    runs: Vec<RunMeta>,
+    integration: &OutputIntegration,
+    emit_stdout_json: bool,
+) -> Result<()> {
     let ui = output_for(integration);
 
     if !args.suite_dir.exists() {
@@ -488,7 +505,7 @@ pub(crate) fn run_report_with_runs(
     ui.success(&format!("report JSON: {}", output_json.display()));
     ui.success(&format!("report HTML: {}", output_html.display()));
 
-    if integration.should_emit_json() {
+    if emit_stdout_json && integration.should_emit_json() {
         println!(
             "{}",
             build_report_machine_summary(integration, &summary, &output_json, &output_html)
@@ -1463,5 +1480,45 @@ mod tests {
         assert_eq!(payload["capture_error_profiles"][0], "analytics-empty");
         assert_eq!(payload["report_json"], "/tmp/suite/report.json");
         assert_eq!(payload["report_html"], "/tmp/suite/index.html");
+    }
+
+    #[test]
+    fn run_report_with_runs_quiet_json_writes_report_artifacts() {
+        let temp = tempdir().expect("tempdir");
+        let suite_dir = temp.path().join("suite");
+        let run_dir = suite_dir.join("run_a");
+        std::fs::create_dir_all(&run_dir).expect("create run dir");
+        let meta = RunMeta {
+            status: "ok".to_string(),
+            profile: "analytics-empty".to_string(),
+            output: run_dir.join("capture.mp4").display().to_string(),
+            run_dir: run_dir.display().to_string(),
+            ..RunMeta::default()
+        };
+        meta.write_to_path(&run_dir.join("run_meta.json"))
+            .expect("write run meta");
+
+        let integration = OutputIntegration {
+            fastapi_mode: "plain".to_string(),
+            fastapi_agent: false,
+            fastapi_ci: false,
+            fastapi_tty: false,
+            sqlmodel_mode: "json".to_string(),
+            sqlmodel_agent: false,
+        };
+        super::run_report_with_runs_quiet_json(
+            ReportArgs {
+                suite_dir: suite_dir.clone(),
+                output_html: None,
+                output_json: None,
+                title: "Quiet JSON Suite Report".to_string(),
+            },
+            vec![meta],
+            &integration,
+        )
+        .expect("quiet json report should succeed");
+
+        assert!(suite_dir.join("report.json").is_file());
+        assert!(suite_dir.join("index.html").is_file());
     }
 }

@@ -683,24 +683,110 @@ impl SandboxEnforcer {
         }
     }
 
-    fn resolved_write_path(path: &Path) -> Option<String> {
-        if let Ok(resolved) = fs::canonicalize(path) {
-            return Some(resolved.to_string_lossy().to_string());
+    fn resolved_write_path(path: &Path) -> Result<Option<String>, String> {
+        use std::collections::VecDeque;
+        use std::path::Component;
+
+        enum PathStep {
+            Prefix(OsString),
+            RootDir,
+            CurDir,
+            ParentDir,
+            Normal(OsString),
         }
 
-        let mut existing = path;
-        let mut suffix: Vec<OsString> = Vec::new();
-        while !existing.exists() {
-            let name = existing.file_name()?.to_owned();
-            suffix.push(name);
-            existing = existing.parent()?;
+        fn push_components_front(queue: &mut VecDeque<PathStep>, path: &Path) {
+            let steps: Vec<PathStep> = path
+                .components()
+                .map(|c| match c {
+                    Component::Prefix(prefix) => {
+                        PathStep::Prefix(prefix.as_os_str().to_os_string())
+                    }
+                    Component::RootDir => PathStep::RootDir,
+                    Component::CurDir => PathStep::CurDir,
+                    Component::ParentDir => PathStep::ParentDir,
+                    Component::Normal(part) => PathStep::Normal(part.to_os_string()),
+                })
+                .collect();
+            for step in steps.into_iter().rev() {
+                queue.push_front(step);
+            }
         }
 
-        let mut resolved: PathBuf = fs::canonicalize(existing).ok()?;
-        for component in suffix.iter().rev() {
-            resolved.push(component);
+        const MAX_SYMLINK_HOPS: usize = 40;
+        let is_abs = path.is_absolute();
+        let mut resolved = if is_abs {
+            PathBuf::new()
+        } else {
+            fs::canonicalize(Path::new("."))
+                .map_err(|err| format!("unable to resolve cwd: {err}"))?
+        };
+
+        let mut queue = VecDeque::new();
+        push_components_front(&mut queue, path);
+
+        let mut hops = 0usize;
+        let mut missing_depth = 0usize;
+        let mut saw_symlink = false;
+
+        while let Some(step) = queue.pop_front() {
+            match step {
+                PathStep::Prefix(prefix) => {
+                    resolved.push(prefix);
+                    missing_depth = 0;
+                }
+                PathStep::RootDir => {
+                    resolved.push(Component::RootDir.as_os_str());
+                    missing_depth = 0;
+                }
+                PathStep::CurDir => {}
+                PathStep::ParentDir => {
+                    if missing_depth > 0 || !resolved.pop() {
+                        return Err(
+                            "symlink target escapes root or non-existent parent".to_string()
+                        );
+                    }
+                }
+                PathStep::Normal(part) => {
+                    if missing_depth > 0 {
+                        resolved.push(part);
+                        missing_depth += 1;
+                        continue;
+                    }
+                    let next = resolved.join(&part);
+                    match fs::symlink_metadata(&next) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            saw_symlink = true;
+                            hops += 1;
+                            if hops > MAX_SYMLINK_HOPS {
+                                return Err("symlink resolution exceeded hop limit".to_string());
+                            }
+                            let target = fs::read_link(&next)
+                                .map_err(|err| format!("unable to read symlink: {err}"))?;
+                            if target.is_absolute() {
+                                resolved.clear();
+                            }
+                            push_components_front(&mut queue, &target);
+                        }
+                        Ok(_) => {
+                            resolved = next;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            resolved = next;
+                            missing_depth = 1;
+                        }
+                        Err(err) => {
+                            return Err(format!("unable to inspect write path metadata: {err}"));
+                        }
+                    }
+                }
+            }
         }
-        Some(resolved.to_string_lossy().to_string())
+
+        if !is_abs && !saw_symlink {
+            return Ok(None);
+        }
+        Ok(Some(resolved.to_string_lossy().to_string()))
     }
 
     // ── FS Checks ────────────────────────────────────────────────────────
@@ -708,6 +794,19 @@ impl SandboxEnforcer {
     /// Check whether a file read is allowed. Fails closed on violation.
     pub fn check_read(&mut self, path: &Path) -> SandboxResult {
         let path_str = path.to_string_lossy().to_string();
+
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            let v = SandboxViolation::new(
+                ViolationKind::FsReadDenied,
+                format!("read path contains parent traversal: {path_str}"),
+            )
+            .with_path(path_str.clone());
+            self.audit.record_violation("fs", &v);
+            return Err(Box::new(v));
+        }
 
         if let Some(pattern) = self.read_deny_pattern(&path_str) {
             let v = SandboxViolation::new(
@@ -779,6 +878,19 @@ impl SandboxEnforcer {
             return Err(Box::new(v));
         }
 
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            let v = SandboxViolation::new(
+                ViolationKind::FsWriteDenied,
+                format!("write path contains parent traversal: {path_str}"),
+            )
+            .with_path(path_str.clone());
+            self.audit.record_violation("fs", &v);
+            return Err(Box::new(v));
+        }
+
         if !self.write_allowed(&path_str) {
             let v = SandboxViolation::new(
                 ViolationKind::FsWriteDenied,
@@ -789,17 +901,28 @@ impl SandboxEnforcer {
             return Err(Box::new(v));
         }
 
-        if let Some(resolved_path) = Self::resolved_write_path(path)
-            && resolved_path != path_str
-            && !self.write_allowed(&resolved_path)
-        {
-            let v = SandboxViolation::new(
-                ViolationKind::FsWriteDenied,
-                format!("write resolves outside allow list: {path_str} -> {resolved_path}"),
-            )
-            .with_path(path_str.clone());
-            self.audit.record_violation("fs", &v);
-            return Err(Box::new(v));
+        match Self::resolved_write_path(path) {
+            Ok(Some(resolved_path))
+                if resolved_path != path_str && !self.write_allowed(&resolved_path) =>
+            {
+                let v = SandboxViolation::new(
+                    ViolationKind::FsWriteDenied,
+                    format!("write resolves outside allow list: {path_str} -> {resolved_path}"),
+                )
+                .with_path(path_str.clone());
+                self.audit.record_violation("fs", &v);
+                return Err(Box::new(v));
+            }
+            Err(reason) => {
+                let v = SandboxViolation::new(
+                    ViolationKind::FsWriteDenied,
+                    format!("write path resolution failed ({reason}): {path_str}"),
+                )
+                .with_path(path_str.clone());
+                self.audit.record_violation("fs", &v);
+                return Err(Box::new(v));
+            }
+            Ok(_) => {}
         }
 
         self.audit
@@ -1856,6 +1979,33 @@ mod tests {
             .check_write(&output_dir.join("escape/out.txt"))
             .expect_err("symlinked parent escape should be denied");
         assert_eq!(error.kind, ViolationKind::FsWriteDenied);
+
+        // Dangling symlink pointing to a non-existent file outside allowed dir.
+        symlink(
+            outside_dir.join("pwned.txt"),
+            output_dir.join("dangling.txt"),
+        )
+        .unwrap();
+        let dangling_err = enforcer
+            .check_write(&output_dir.join("dangling.txt"))
+            .expect_err("dangling symlink escape should be denied");
+        assert_eq!(dangling_err.kind, ViolationKind::FsWriteDenied);
+
+        // Non-existent parent traversal `..` escaping allow list.
+        let traversal_err = enforcer
+            .check_write(&output_dir.join("missing/../../outside/pwned.txt"))
+            .expect_err("parent traversal escape should be denied");
+        assert_eq!(traversal_err.kind, ViolationKind::FsWriteDenied);
+
+        // Chained symlink-then-`..` escape: sublink -> outside/nested, chained -> sublink/../pwned.txt
+        let nested_outside = outside_dir.join("nested");
+        fs::create_dir_all(&nested_outside).unwrap();
+        symlink(&nested_outside, output_dir.join("sublink")).unwrap();
+        symlink("sublink/../pwned.txt", output_dir.join("chained.txt")).unwrap();
+        let chained_err = enforcer
+            .check_write(&output_dir.join("chained.txt"))
+            .expect_err("chained symlink-then-parent escape should be denied");
+        assert_eq!(chained_err.kind, ViolationKind::FsWriteDenied);
     }
 
     #[test]

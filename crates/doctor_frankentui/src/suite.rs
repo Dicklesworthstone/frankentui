@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::error::{DoctorError, Result};
 use crate::profile::list_profile_names;
-use crate::report::{ReportArgs, run_report_with_runs};
+use crate::report::{ReportArgs, run_report_with_runs_quiet_json};
 use crate::runmeta::{RunMeta, normalize_loaded_run_meta_paths};
 use crate::supervised_orchestration::{
     Backoff, SubprocessStdio, SupervisedSubprocess, SupervisionBudget, supervise_subprocess,
@@ -677,7 +677,7 @@ fn run_suite_with_integration(args: SuiteArgs, integration: &OutputIntegration) 
             "report_input=preloaded_runmeta indexed_run_names=true run_count={}\n",
             runs.len()
         );
-        let report_result = run_report_with_runs(
+        let report_result = run_report_with_runs_quiet_json(
             ReportArgs {
                 suite_dir: suite_dir.clone(),
                 output_html: None,
