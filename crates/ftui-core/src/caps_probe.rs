@@ -785,6 +785,22 @@ pub fn take_probe_leftover_input() -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// Serializes the unit tests that fill or drain [`PROBE_LEFTOVER_INPUT`].
+///
+/// The buffer is process-global and the test harness runs tests on
+/// parallel threads, so without this one test's stashed bytes show up in
+/// another test's `take_probe_leftover_input()`.
+#[cfg(all(test, unix))]
+fn lock_probe_leftover_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Start from an empty buffer even if an earlier holder panicked.
+    let _ = take_probe_leftover_input();
+    guard
+}
+
 /// Read from `reader` until a complete terminal response satisfying
 /// `is_reply` arrives or `timeout` elapses.
 ///
@@ -3002,7 +3018,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_reply_reader_preserves_user_input_and_finds_the_reply() {
-        let _ = take_probe_leftover_input();
+        let _leftover = lock_probe_leftover_for_test();
         let mut reader = ChunkedReader {
             chunks: vec![
                 b"\x1b[<0;2;1M".to_vec(),
@@ -4365,6 +4381,7 @@ mod recorded_harness_tests {
             }
         }
 
+        let _leftover = lock_probe_leftover_for_test();
         let start = Instant::now();
         let res = read_probe_reply(&mut ContinuousNoise, Duration::from_millis(20), |_| true);
         assert!(res.is_none());
