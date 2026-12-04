@@ -546,29 +546,56 @@ fn start_tmux_observer(
     let project_dir = cfg.project_dir.display().to_string();
     let pane_log_path = artifacts.pane_log.display().to_string();
 
-    let status = Command::new("tmux")
-        .args([
-            "new-session",
-            "-d",
-            "-s",
-            &artifacts.session_name,
-            "-c",
-            &project_dir,
-            "bash",
-            "-lc",
-            app_command,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(DoctorError::exit(
-            exit_status_code(status),
+    // Back-to-back tmux observer sessions (e.g., killing the last session on
+    // the server and immediately creating another) can transiently hit a tmux
+    // server-teardown race (`lost server` / socket unlink). Retry briefly on
+    // non-duplicate failures before surfacing stderr.
+    const MAX_NEW_SESSION_ATTEMPTS: usize = 3;
+    let mut last_output = None;
+    for attempt in 0..MAX_NEW_SESSION_ATTEMPTS {
+        let output = Command::new("tmux")
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &artifacts.session_name,
+                "-c",
+                &project_dir,
+                "bash",
+                "-lc",
+                app_command,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()?;
+        if output.status.success() {
+            last_output = Some(output);
+            break;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let duplicate = stderr.to_ascii_lowercase().contains("duplicate session");
+        last_output = Some(output);
+        if duplicate || attempt + 1 == MAX_NEW_SESSION_ATTEMPTS {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if let Some(output) = last_output
+        && !output.status.success()
+    {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
             format!(
                 "failed to start tmux observer session {}",
                 artifacts.session_name
-            ),
-        ));
+            )
+        } else {
+            format!(
+                "failed to start tmux observer session {}: {stderr}",
+                artifacts.session_name
+            )
+        };
+        return Err(DoctorError::exit(exit_status_code(output.status), detail));
     }
 
     let pipe_status = Command::new("tmux")
@@ -4277,7 +4304,7 @@ mod tests {
         default_obs_cfg.project_dir = temp.path().to_path_buf();
         default_obs_cfg.observe = super::ObserveMode::Tmux;
         default_obs_cfg.tmux_session_name = None;
-        default_obs_cfg.app_command = Some("sleep 0.25".to_string());
+        default_obs_cfg.app_command = Some("sleep 5".to_string());
         let default_artifacts = super::start_tmux_observer(&default_obs_cfg, &run_dir, &ui)
             .expect("start default tmux observer")
             .expect("default observer artifacts");
@@ -4290,7 +4317,7 @@ mod tests {
         live_cfg.project_dir = temp.path().to_path_buf();
         live_cfg.observe = super::ObserveMode::Tmux;
         live_cfg.tmux_session_name = Some(session_name.clone());
-        live_cfg.app_command = Some("sleep 0.25".to_string());
+        live_cfg.app_command = Some("sleep 5".to_string());
         let artifacts = super::start_tmux_observer(&live_cfg, &run_dir, &ui)
             .expect("start tmux observer")
             .expect("observer artifacts");
