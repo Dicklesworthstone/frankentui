@@ -87,6 +87,8 @@ pub struct WasmRunner<M: Model> {
     tick_rate: Option<Duration>,
     /// Monotonic timestamp of the last tick delivery.
     last_tick_at: Duration,
+    /// Most recent monotonic host timestamp observed by `step`.
+    last_now: Duration,
     tick_count: u64,
     tick_strategy: Option<Box<dyn TickStrategy>>,
     last_active_screen_for_strategy: Option<String>,
@@ -119,6 +121,7 @@ impl<M: Model> WasmRunner<M> {
             frame_idx: 0,
             tick_rate: None,
             last_tick_at: Duration::ZERO,
+            last_now: Duration::ZERO,
             tick_count: 0,
             tick_strategy: None,
             last_active_screen_for_strategy: None,
@@ -197,6 +200,7 @@ impl<M: Model> WasmRunner<M> {
         }
 
         let mut result = StepResult::default();
+        self.last_now = now;
 
         // Drain all buffered events.
         while let Some(event) = self.event_queue.pop_front() {
@@ -541,7 +545,10 @@ impl<M: Model> WasmRunner<M> {
                 batches.push(cmds.into_iter());
             }
             Cmd::Tick(duration) => {
-                self.tick_rate = Some(duration);
+                if self.tick_rate != Some(duration) {
+                    self.tick_rate = Some(duration);
+                    self.last_tick_at = self.last_now;
+                }
             }
             Cmd::Log { text, mode } => {
                 self.logs
@@ -1048,5 +1055,40 @@ mod tests {
 
         let frame = runner.force_render();
         assert_eq!(frame.frame_idx, 1);
+    }
+
+    #[test]
+    fn mid_session_tick_enable_does_not_fire_retroactively() {
+        struct LateTickModel {
+            ticks: usize,
+        }
+        impl Model for LateTickModel {
+            type Message = Event;
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                match msg {
+                    Event::Focus(true) => Cmd::tick(Duration::from_millis(100)),
+                    Event::Tick => {
+                        self.ticks += 1;
+                        Cmd::none()
+                    }
+                    _ => Cmd::none(),
+                }
+            }
+            fn view(&self, _frame: &mut Frame) {}
+        }
+
+        let mut runner = WasmRunner::new(LateTickModel { ticks: 0 }, 20, 5);
+        runner.init();
+        runner.push_event(Event::Focus(true));
+        runner.step(Duration::from_millis(500));
+        assert_eq!(
+            runner.model().ticks,
+            0,
+            "enabling Cmd::Tick mid-session must anchor to current time instead of firing immediately"
+        );
+        runner.step(Duration::from_millis(599));
+        assert_eq!(runner.model().ticks, 0);
+        runner.step(Duration::from_millis(600));
+        assert_eq!(runner.model().ticks, 1);
     }
 }

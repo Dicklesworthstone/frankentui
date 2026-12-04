@@ -2086,9 +2086,12 @@ impl VirtualizedListState {
             );
             scrollbar_state.drag_anchor = self.scrollbar_drag_anchor;
             scrollbar_state.track_layout = self.scrollbar_track_layout;
+            let before_pos = scrollbar_state.position;
             let result = scrollbar_state.handle_mouse(event, hit, scrollbar_hit_id);
             self.scrollbar_drag_anchor = scrollbar_state.drag_anchor;
-            if result == crate::mouse::MouseResult::Ignored {
+            if result == crate::mouse::MouseResult::Ignored
+                || scrollbar_state.position == before_pos
+            {
                 return result;
             }
 
@@ -6192,6 +6195,27 @@ mod tests {
         // so tall tail items remain reachable.
         state.scroll(6, 10);
         assert_eq!(state.scroll_offset, 8);
+
+        // Zero-displacement scrollbar event (e.g., ScrollUp at position 0 on a short list)
+        // must not teleport scroll_offset to total_items - 1.
+        let mut short = VirtualizedListState::variable(1);
+        short.resize_heights(3);
+        short.measure(0, 1);
+        short.measure(1, 1);
+        short.measure(2, 1);
+        short.scroll_offset = 0;
+        let _ = short.handle_mouse(
+            &ftui_core::event::MouseEvent::new(ftui_core::event::MouseEventKind::ScrollUp, 0, 0),
+            Some((hit_id, ftui_render::frame::HitRegion::Scrollbar, 0)),
+            hit_id,
+            3,
+            10,
+            1,
+        );
+        assert_eq!(
+            short.scroll_offset, 0,
+            "zero-displacement ScrollUp on short list must not jump to last item"
+        );
     }
 
     #[test]

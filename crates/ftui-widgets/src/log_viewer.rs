@@ -301,7 +301,7 @@ impl LogViewer {
         }
         for idx in 0..self.virt.len() {
             if let Some(line) = self.virt.get(idx) {
-                let h = self.wrapped_rows(line, w);
+                let h = self.wrapped_rows(line, idx, w);
                 self.virt.observe_height(idx, h);
             }
         }
@@ -448,7 +448,7 @@ impl LogViewer {
                 let idx = self.virt.len().saturating_sub(1);
                 let w = self.last_wrap_width.get().max(1);
                 if let Some(added) = self.virt.get(idx) {
-                    let h = self.wrapped_rows(added, w);
+                    let h = self.wrapped_rows(added, idx, w);
                     self.virt.observe_height(idx, h);
                 }
             }
@@ -951,13 +951,25 @@ impl LogViewer {
 
     /// Rows `text` occupies at `width` under the current wrap mode; the same
     /// decision [`Self::render_line`] makes.
-    fn wrapped_rows(&self, text: &Text, width: u16) -> u16 {
+    fn wrapped_rows(&self, text: &Text, line_idx: usize, width: u16) -> u16 {
         if matches!(self.wrap_mode, LogWrapMode::NoWrap) {
             return 1;
         }
         let content = text.to_plain_text();
         if display_width(&content) <= width as usize {
             return 1;
+        }
+        let has_highlight = self
+            .highlight_ranges_for_line(line_idx)
+            .is_some_and(|r| !r.is_empty());
+        if !has_highlight && let Some(styled_line) = text.lines().first() {
+            return u16::try_from(
+                styled_line
+                    .wrap(width as usize, self.wrap_mode.into())
+                    .len(),
+            )
+            .unwrap_or(u16::MAX)
+            .max(1);
         }
         let options = WrapOptions::new(width as usize).mode(self.wrap_mode.into());
         u16::try_from(wrap_with_options(&content, &options).len())
@@ -1385,7 +1397,7 @@ impl StatefulWidget for LogViewer {
                 start -= 1;
                 let line_idx = render_indices.map_or(start, |indices| indices[start]);
                 if let Some(text) = self.virt.get(line_idx) {
-                    let h = self.wrapped_rows(text, area.width);
+                    let h = self.wrapped_rows(text, line_idx, area.width);
                     state.list_state.measure(start, h);
                     rows += u32::from(h);
                 }
@@ -1424,7 +1436,7 @@ impl StatefulWidget for LogViewer {
             } else {
                 0
             };
-            let raw_h = self.wrapped_rows(line, area.width);
+            let raw_h = self.wrapped_rows(line, line_idx, area.width);
             state.list_state.measure(display_idx, raw_h);
             let lines_used = raw_h
                 .saturating_sub(skip_rows)
@@ -3100,6 +3112,31 @@ mod tests {
         assert!(
             row2.contains(" 3 "),
             "scroll indicator must report 3 lines below wrapped viewport, got {row2:?}"
+        );
+    }
+
+    #[test]
+    fn wrapped_indented_line_height_matches_render_without_truncation() {
+        let mut log = LogViewer::new(10).wrap_mode(LogWrapMode::WordWrap);
+        log.push("    abc def");
+        log.scroll_to_top();
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(7, 3, &mut pool);
+        let mut state = LogViewerState::default();
+        log.render(Rect::new(0, 0, 7, 3), &mut frame, &mut state);
+
+        let rendered: String = (0..3)
+            .map(|y| {
+                (0..7)
+                    .filter_map(|x| frame.buffer.get(x, y)?.content.as_char())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("abc") && rendered.contains("def"),
+            "indented wrapped line must allocate enough rows to render both wrapped parts, got:\n{rendered}"
         );
     }
 }

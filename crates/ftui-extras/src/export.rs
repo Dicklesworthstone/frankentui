@@ -310,8 +310,24 @@ impl SvgExporter {
     /// (x, y) coordinate. Adjacent cells with identical styles are merged
     /// into single `<text>` elements for compactness.
     pub fn export(&self, buffer: &Buffer, pool: &GraphemePool) -> String {
-        let svg_width = f32::from(buffer.width()) * self.cell_width;
-        let svg_height = f32::from(buffer.height()) * self.cell_height;
+        let cell_width = if self.cell_width.is_finite() && self.cell_width > 0.0 {
+            self.cell_width
+        } else {
+            8.4
+        };
+        let cell_height = if self.cell_height.is_finite() && self.cell_height > 0.0 {
+            self.cell_height
+        } else {
+            17.0
+        };
+        let font_size = if self.font_size.is_finite() && self.font_size > 0.0 {
+            self.font_size
+        } else {
+            14.0
+        };
+
+        let svg_width = f32::from(buffer.width()) * cell_width;
+        let svg_height = f32::from(buffer.height()) * cell_height;
 
         let mut out = String::with_capacity(buffer.len() * 40);
 
@@ -337,7 +353,7 @@ impl SvgExporter {
 
         out.push_str("<g font-family=\"");
         svg_attr_escape_into(&mut out, &self.font_family);
-        write!(out, "\" font-size=\"{}\">", self.font_size).unwrap();
+        write!(out, "\" font-size=\"{font_size}\">").unwrap();
 
         for y in 0..buffer.height() {
             for x in 0..buffer.width() {
@@ -352,14 +368,13 @@ impl SvgExporter {
                 // Cell background (only if non-transparent).
                 // Emit even for empty-content cells so backgrounds are preserved.
                 if cell.bg != PackedRgba::TRANSPARENT && cell.bg.a() > 0 {
-                    let bx = f32::from(x) * self.cell_width;
-                    let by = f32::from(y) * self.cell_height;
-                    let bw = self.cell_width * cell.content.width().max(1) as f32;
+                    let bx = f32::from(x) * cell_width;
+                    let by = f32::from(y) * cell_height;
+                    let bw = cell_width * cell.content.width().max(1) as f32;
                     write!(
                         out,
-                        "<rect x=\"{bx}\" y=\"{by}\" width=\"{bw}\" height=\"{}\" \
+                        "<rect x=\"{bx}\" y=\"{by}\" width=\"{bw}\" height=\"{cell_height}\" \
                          fill=\"#{:02x}{:02x}{:02x}\"/>",
-                        self.cell_height,
                         cell.bg.r(),
                         cell.bg.g(),
                         cell.bg.b(),
@@ -372,8 +387,8 @@ impl SvgExporter {
                     continue;
                 }
 
-                let tx = f32::from(x) * self.cell_width;
-                let ty = f32::from(y) * self.cell_height + self.font_size;
+                let tx = f32::from(x) * cell_width;
+                let ty = f32::from(y) * cell_height + font_size;
 
                 out.push_str("<text");
                 write!(out, " x=\"{tx}\" y=\"{ty}\"").unwrap();
@@ -585,26 +600,50 @@ fn svg_attr_escape_into(out: &mut String, s: &str) {
     }
 }
 
-/// Restrict a CSS class prefix to safe identifier characters `[A-Za-z0-9_-]`.
+/// Restrict a CSS class prefix to safe `<ident-token>` characters `[A-Za-z0-9_-]`
+/// with a valid CSS identifier start.
 fn sanitize_css_class_prefix(s: &str) -> String {
     let cleaned: String = s
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
     if cleaned.is_empty() {
-        "ftui".to_string()
-    } else {
+        return "ftui".to_string();
+    }
+    let bytes = cleaned.as_bytes();
+    let valid_start = bytes[0].is_ascii_alphabetic()
+        || bytes[0] == b'_'
+        || (bytes[0] == b'-'
+            && bytes
+                .get(1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'-'));
+    if valid_start {
         cleaned
+    } else {
+        format!("ftui-{cleaned}")
     }
 }
 
-/// Strip characters that could break out of a CSS declaration or `<style>` tag.
+/// Strip characters that could break out of a CSS declaration, open a CSS
+/// string/comment, or close a `<style>` tag.
 fn sanitize_css_value(s: &str) -> String {
     s.chars()
         .filter(|c| {
             !matches!(
                 c,
-                ';' | ':' | '{' | '}' | '<' | '>' | '\\' | '\r' | '\n' | '\0'
+                ';' | ':'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '\\'
+                    | '"'
+                    | '\''
+                    | '/'
+                    | '*'
+                    | '\r'
+                    | '\n'
+                    | '\0'
             )
         })
         .collect()
@@ -1785,22 +1824,31 @@ mod tests {
         assert!(!html_inline.contains("background:url(x)"));
 
         let html_classes = HtmlExporter {
-            class_prefix: "x}</style><script>".into(),
-            font_family: "mono</style><script>alert(1)</script>".into(),
-            font_size: "14px}body{display:none".into(),
+            class_prefix: "123}</style><script>".into(),
+            font_family: "mono\" /*</style><script>alert(1)</script>".into(),
+            font_size: "14px'}body{display:none".into(),
             inline_styles: false,
         }
         .export(&buf, &pool);
         assert!(!html_classes.contains("<script>"));
+        assert!(!html_classes.contains("/*"));
+        assert!(!html_classes.contains("mono\""));
+        assert!(html_classes.contains(".ftui-123"));
         assert_eq!(html_classes.matches("</style>").count(), 1);
 
         let svg = SvgExporter {
+            cell_width: f32::NAN,
+            cell_height: f32::INFINITY,
+            font_size: -4.0,
             font_family: "Mono\" onload=\"alert(1)<script>".into(),
             ..SvgExporter::default()
         }
         .export(&buf, &pool);
         assert!(!svg.contains("onload=\"alert"));
         assert!(!svg.contains("<script>"));
+        assert!(!svg.contains("NaN"));
+        assert!(!svg.contains("inf"));
+        assert!(!svg.contains("-4"));
         assert!(svg.contains("&quot;"));
         assert!(svg.contains("&lt;script&gt;"));
     }

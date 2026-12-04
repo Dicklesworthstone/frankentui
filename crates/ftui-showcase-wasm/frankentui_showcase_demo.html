@@ -2424,6 +2424,7 @@ if ("PointerEvent" in window) {
 	  canvas.addEventListener("pointercancel", (e) => {
 	    cancelLongPressTracker();
 	    endTouchDrag();
+	    selectionActive = false;
 	    const pointerId = panePointerIdFromEvent(e);
 	    const hadMouseButtonsDown = e.pointerType === "mouse" && mouseButtonsDown !== 0;
 	    paneActivePointers.delete(pointerId);
@@ -2462,6 +2463,10 @@ if ("PointerEvent" in window) {
     paneDispatchLostPointerCapture(e);
     syncPaneOverlayFromRunner();
   });
+
+	  window.addEventListener("pointercancel", () => {
+	    selectionActive = false;
+	  });
 
 	  window.addEventListener("pointerup", (e) => {
 	    finishLongPressTracker();

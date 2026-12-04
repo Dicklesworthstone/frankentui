@@ -3141,6 +3141,7 @@ impl<W: Write> TerminalWriter<W> {
     fn advance_decstbm_col(&mut self, payload: &str) {
         if payload.ends_with('\n') {
             self.decstbm_col = 0;
+            self.decstbm_row_occupied = false;
             return;
         }
         let (tail, reset_col) = match payload.rsplit_once(['\n', '\r']) {
@@ -3897,11 +3898,14 @@ impl<W: Write> TerminalWriter<W> {
     /// Spare/clone buffers are reset or overwritten before reuse, so they are
     /// not roots. Unmanaged registries leave all IDs untouched.
     pub(crate) fn begin_link_frame(&mut self) {
+        let mut roots = Vec::with_capacity(2);
         if let Some(previous) = self.prev_buffer.as_ref() {
-            self.links.begin_frame(&[previous]);
-        } else {
-            self.links.begin_frame(&[]);
+            roots.push(previous);
         }
+        if let Some(stale) = self.stale_frame.as_ref() {
+            roots.push(stale);
+        }
+        self.links.begin_frame(&roots);
     }
 
     /// Borrow the grapheme pool and link registry together.
@@ -3934,8 +3938,11 @@ impl<W: Write> TerminalWriter<W> {
     /// This should be called periodically (e.g. every N frames) to prevent memory leaks
     /// in long-running applications with dynamic content.
     pub fn gc(&mut self, extra_buffer: Option<&Buffer>) {
-        let mut buffers = Vec::with_capacity(2);
+        let mut buffers = Vec::with_capacity(3);
         if let Some(ref buf) = self.prev_buffer {
+            buffers.push(buf);
+        }
+        if let Some(ref buf) = self.stale_frame {
             buffers.push(buf);
         }
         if let Some(buf) = extra_buffer {
@@ -3949,6 +3956,9 @@ impl<W: Write> TerminalWriter<W> {
         let mut total = 0;
         // Buffers (16 bytes per cell)
         if let Some(b) = &self.prev_buffer {
+            total += b.width() as usize * b.height() as usize * 16;
+        }
+        if let Some(b) = &self.stale_frame {
             total += b.width() as usize * b.height() as usize * 16;
         }
         if let Some(b) = &self.spare_buffer {
@@ -10812,6 +10822,79 @@ mod tests {
             !output[first_idx.saturating_sub(20)..first_idx].contains("\x1b[J"),
             "DECSTBM stream must not emit overlay ESC[J on UI row: {:?}",
             &output[first_idx.saturating_sub(20)..first_idx + 10]
+        );
+    }
+
+    #[test]
+    fn exact_width_terminated_pending_log_clears_decstbm_row_occupied() {
+        let mut caps = TerminalCapabilities::from_profile(
+            ftui_core::terminal_capabilities::TerminalProfile::Kitty,
+        );
+        caps.scroll_region = true;
+        let mut writer = TerminalWriter::new(
+            Vec::new(),
+            ScreenMode::InlineAuto {
+                min_height: 1,
+                max_height: 5,
+            },
+            UiAnchor::Bottom,
+            caps,
+        );
+        writer.set_size(5, 4);
+        writer.set_auto_ui_height(4);
+        let full = Buffer::new(5, 4);
+        writer.present_ui(&full, None, false).unwrap();
+        writer.flush().unwrap();
+
+        writer.set_auto_ui_height(1);
+        writer.write_log("12345\n").unwrap();
+        writer.write_log("next\n").unwrap();
+        writer.flush().unwrap();
+
+        let shrunk = Buffer::new(5, 1);
+        writer.present_ui(&shrunk, None, false).unwrap();
+        writer.flush().unwrap();
+        assert!(
+            !writer.decstbm_row_occupied,
+            "terminated exact-width log must clear decstbm_row_occupied"
+        );
+    }
+
+    #[test]
+    fn gc_preserves_graphemes_referenced_by_stale_frame() {
+        let mut writer = TerminalWriter::new(
+            Vec::new(),
+            ScreenMode::InlineAuto {
+                min_height: 2,
+                max_height: 6,
+            },
+            UiAnchor::Bottom,
+            TerminalCapabilities::basic(),
+        );
+        writer.set_size(20, 8);
+        writer.set_auto_ui_height(2);
+
+        let id = writer.pool_mut().intern("👨‍👩‍👧‍👦", 2);
+        let mut ui = Buffer::new(20, 2);
+        ui.set(
+            0,
+            0,
+            Cell::new(ftui_render::cell::CellContent::from_grapheme(id)),
+        );
+        writer.present_ui(&ui, None, false).unwrap();
+        writer.flush().unwrap();
+
+        // Resizing auto height moves prev_buffer into stale_frame.
+        writer.set_auto_ui_height(4);
+        assert!(writer.prev_buffer.is_none());
+        assert!(writer.stale_frame.is_some());
+
+        // GC must keep graphemes still needed to repaint stale_frame.
+        writer.gc(None);
+        assert_eq!(
+            writer.pool().get(id),
+            Some("👨‍👩‍👧‍👦"),
+            "gc must preserve graphemes referenced by stale_frame"
         );
     }
 }

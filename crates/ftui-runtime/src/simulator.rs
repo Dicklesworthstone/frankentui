@@ -638,12 +638,14 @@ impl<M: Model> ProgramSimulator<M> {
                 return first;
             }
             Cmd::Tick(duration) => {
-                self.tick_rate = Some(duration);
-                self.next_tick_at = if duration.is_zero() {
-                    None
-                } else {
-                    self.now.checked_add(duration)
-                };
+                if self.tick_rate != Some(duration) {
+                    self.tick_rate = Some(duration);
+                    self.next_tick_at = if duration.is_zero() {
+                        None
+                    } else {
+                        self.now.checked_add(duration)
+                    };
+                }
                 self.command_log.push(CmdRecord::Tick(duration));
             }
             Cmd::Log { text, mode } => {
@@ -2447,5 +2449,36 @@ mod tests {
             "ProgramSimulator must attach LinkRegistry to Frame"
         );
         assert_eq!(sim.links().get(link_id), Some("https://frankentui.dev"));
+    }
+
+    #[test]
+    fn repeated_same_tick_cmd_does_not_starve_simulator_tick() {
+        struct RepeatTickModel {
+            ticks: usize,
+        }
+        impl Model for RepeatTickModel {
+            type Message = Event;
+            fn init(&mut self) -> Cmd<Self::Message> {
+                Cmd::tick(Duration::from_millis(100))
+            }
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                if matches!(msg, Event::Tick) {
+                    self.ticks += 1;
+                }
+                Cmd::tick(Duration::from_millis(100))
+            }
+            fn view(&self, _frame: &mut Frame) {}
+        }
+
+        let mut sim = ProgramSimulator::new(RepeatTickModel { ticks: 0 });
+        sim.init();
+        sim.advance_time(Duration::from_millis(60));
+        sim.inject_event(Event::Focus(true));
+        sim.advance_time(Duration::from_millis(60));
+        assert_eq!(
+            sim.model().ticks,
+            1,
+            "repeating Cmd::tick with the same interval must not reset next_tick_at"
+        );
     }
 }

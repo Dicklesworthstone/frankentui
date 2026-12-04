@@ -919,11 +919,23 @@ fn capture_env() -> String {
 }
 
 fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Default deterministic seed used when neither `STORM_SEED` nor `FTUI_SEED` is set.
@@ -2037,5 +2049,11 @@ mod tests {
         let second = compute_output_checksum(&bytes);
         assert_eq!(first, second);
         assert_eq!(first.len(), 16);
+    }
+
+    #[test]
+    fn escape_json_escapes_all_control_chars() {
+        let escaped = escape_json("a\x00b\x08c\x0cd\x1be");
+        assert_eq!(escaped, r"a\u0000b\bc\fd\u001be");
     }
 }

@@ -2160,7 +2160,14 @@ impl<'t> RenderState<'t> {
             return (styled, total_width);
         }
 
-        let content_limit = max_width.saturating_sub(1);
+        let ellipsis = Span::styled("…", base_style);
+        let ellipsis_width = ellipsis.width();
+        let append_ellipsis = ellipsis_width <= max_width;
+        let content_limit = if append_ellipsis {
+            max_width.saturating_sub(ellipsis_width)
+        } else {
+            max_width
+        };
         let mut out = Vec::new();
         let mut used = 0usize;
 
@@ -2182,10 +2189,12 @@ impl<'t> RenderState<'t> {
             }
         }
 
-        let ellipsis = Span::styled("…", base_style);
-        let ellipsis_width = ellipsis.width();
-        out.push(ellipsis);
-        (out, used + ellipsis_width)
+        if append_ellipsis {
+            out.push(ellipsis);
+            (out, used + ellipsis_width)
+        } else {
+            (out, used)
+        }
     }
 
     fn apply_table_cell_style(

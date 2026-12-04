@@ -148,10 +148,22 @@ impl<'a> Sparkline<'a> {
         self
     }
 
-    fn compute_bounds(&self) -> (f64, f64) {
-        let data_min = self.data.iter().copied().fold(f64::INFINITY, f64::min);
-        let data_max = self.data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        (self.min.unwrap_or(data_min), self.max.unwrap_or(data_max))
+    fn compute_bounds(&self) -> Option<(f64, f64)> {
+        let mut data_min = f64::INFINITY;
+        let mut data_max = f64::NEG_INFINITY;
+        for &v in self.data {
+            if v.is_finite() {
+                data_min = data_min.min(v);
+                data_max = data_max.max(v);
+            }
+        }
+        let min = self.min.filter(|v| v.is_finite()).unwrap_or(data_min);
+        let max = self.max.filter(|v| v.is_finite()).unwrap_or(data_max);
+        if min.is_finite() && max.is_finite() {
+            Some((min, max))
+        } else {
+            None
+        }
     }
 }
 
@@ -161,7 +173,9 @@ impl Widget for Sparkline<'_> {
             return;
         }
 
-        let (min, max) = self.compute_bounds();
+        let Some((min, max)) = self.compute_bounds() else {
+            return;
+        };
         let range = max - min;
 
         // Render on the last row of the area.
@@ -169,6 +183,9 @@ impl Widget for Sparkline<'_> {
         let width = area.width as usize;
 
         for (i, &value) in self.data.iter().enumerate().take(width) {
+            if !value.is_finite() {
+                continue;
+            }
             let x = area.x.saturating_add(i as u16);
 
             let normalized = if range > 0.0 {
@@ -573,11 +590,11 @@ impl BarChart<'_> {
                     if gw == 0 {
                         continue;
                     }
-                    if x_off + gw > render_width {
+                    if x_off.saturating_add(gw) > render_width {
                         break;
                     }
                     let label_x = start_x.saturating_add(x_off);
-                    if label_x >= area.right() {
+                    if label_x.saturating_add(gw) > area.right() {
                         break;
                     }
                     let content = if gw > 1 || grapheme.chars().count() > 1 {
@@ -936,13 +953,21 @@ impl Widget for LineChart<'_> {
         let px_h = f64::from(chart_area.height) * f64::from(Mode::Braille.rows_per_cell());
 
         let to_px = |x: f64, y: f64| -> (i32, i32) {
+            let to_i32 = |v: f64| -> i32 {
+                if v.is_nan() {
+                    0
+                } else if v >= f64::from(i32::MAX) {
+                    i32::MAX
+                } else if v <= f64::from(i32::MIN) {
+                    i32::MIN
+                } else {
+                    v.round() as i32
+                }
+            };
             let px = (x - x_min) / x_range * (px_w - 1.0);
             let py = (y_max - y) / y_range * (px_h - 1.0);
 
-            let px = if px.is_finite() { px } else { 0.0 };
-            let py = if py.is_finite() { py } else { 0.0 };
-
-            (px.round() as i32, py.round() as i32)
+            (to_i32(px), to_i32(py))
         };
 
         for series in &self.series {
@@ -2242,5 +2267,38 @@ mod tests {
         let mut pool = GraphemePool::new();
         let mut frame = Frame::new(20, 10, &mut pool);
         chart.render(Rect::new(0, 0, 20, 10), &mut frame);
+    }
+
+    #[test]
+    fn sparkline_skips_non_finite_values_without_poisoning_bounds() {
+        let mut pool = GraphemePool::new();
+
+        // All-NaN sparkline must render nothing (no full-block bar).
+        let mut frame = Frame::new(5, 1, &mut pool);
+        Sparkline::new(&[f64::NAN, f64::INFINITY]).render(Rect::new(0, 0, 5, 1), &mut frame);
+        for x in 0..5 {
+            assert_eq!(frame.buffer.get(x, 0).unwrap().content.as_char(), None);
+        }
+
+        // Finite values alongside +Inf must scale normally and skip the +Inf column.
+        let mut frame = Frame::new(4, 1, &mut pool);
+        Sparkline::new(&[1.0, f64::INFINITY, 2.0, f64::NAN])
+            .render(Rect::new(0, 0, 4, 1), &mut frame);
+        assert_eq!(frame.buffer.get(1, 0).unwrap().content.as_char(), None);
+        assert_eq!(frame.buffer.get(2, 0).unwrap().content.as_char(), Some('█'));
+        assert_eq!(frame.buffer.get(3, 0).unwrap().content.as_char(), None);
+    }
+
+    #[test]
+    fn bar_chart_vertical_wide_label_never_spills_past_area_right() {
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 5, &mut pool);
+        frame.buffer.set_fast(5, 4, Cell::from_char('X'));
+        let chart = BarChart::new(vec![BarGroup::new("漢漢漢", vec![10.0])])
+            .direction(BarDirection::Vertical)
+            .bar_width(5);
+        // Area ends at right() == 5; column 5 belongs to the neighbor and must stay untouched.
+        chart.render(Rect::new(0, 0, 5, 5), &mut frame);
+        assert_eq!(frame.buffer.get(5, 4).unwrap().content.as_char(), Some('X'));
     }
 }

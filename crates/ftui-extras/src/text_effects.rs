@@ -3402,9 +3402,17 @@ impl StyledText {
                 let dx = (t - center.0) * aspect;
                 let dy = 0.5 - center.1; // y is always 0.5 for single-line
                 let dist = (dx * dx + dy * dy).sqrt();
-                // Max distance is from center to corner
-                let max_dist = (0.5_f64.powi(2) * aspect * aspect + 0.5_f64.powi(2)).sqrt();
-                let normalized = clamp_f64(dist / max_dist, 0.0, 1.0);
+                // Max distance is from center to farthest corner
+                let max_dist = {
+                    let corner_dx = center.0.abs().max((1.0 - center.0).abs()) * aspect.abs();
+                    let corner_dy = center.1.abs().max((1.0 - center.1).abs());
+                    (corner_dx * corner_dx + corner_dy * corner_dy).sqrt()
+                };
+                let normalized = if max_dist > 0.0 {
+                    clamp_f64(dist / max_dist, 0.0, 1.0)
+                } else {
+                    0.0
+                };
                 gradient.sample(normalized)
             }
 
