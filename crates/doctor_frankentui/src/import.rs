@@ -23,6 +23,7 @@ use crate::util::{
 const DEFAULT_IMPORT_RUN_ROOT: &str = "/tmp/doctor_frankentui/import";
 const SNAPSHOT_DIR_NAME: &str = "snapshot";
 const GIT_CLONE_STAGING_DIR_NAME: &str = "_source_clone";
+const GIT_EXTRACT_STAGING_DIR_NAME: &str = "_git_extract";
 const INTAKE_META_FILENAME: &str = "intake_meta.json";
 const SANDBOX_REPORT_FILENAME: &str = "sandbox_report.json";
 const MIGRATION_FORECAST_FILENAME: &str = "migration_forecast.json";
@@ -602,8 +603,8 @@ fn perform_intake(
     sandbox: &mut SandboxEnforcer,
 ) -> std::result::Result<(), IntakeFailure> {
     let resolved_commit = match source_kind {
-        SourceKind::LocalPath => intake_local_source(args, snapshot_dir)?,
-        SourceKind::GitUrl => intake_git_source(args, run_dir, snapshot_dir)?,
+        SourceKind::LocalPath => intake_local_source(args, snapshot_dir, sandbox)?,
+        SourceKind::GitUrl => intake_git_source(args, run_dir, snapshot_dir, sandbox)?,
     };
     metadata.resolved_commit = resolved_commit;
     enforce_snapshot_bounds(snapshot_dir, sandbox)?;
@@ -623,6 +624,7 @@ fn perform_intake(
 fn intake_local_source(
     args: &ImportArgs,
     snapshot_dir: &Path,
+    sandbox: &mut SandboxEnforcer,
 ) -> std::result::Result<Option<String>, IntakeFailure> {
     let source_path = PathBuf::from(&args.source);
 
@@ -639,29 +641,14 @@ fn intake_local_source(
         ));
     }
 
-    let pinned_commit_requested = args.pinned_commit.is_some();
-    let has_git_marker = source_path.join(".git").exists() || pinned_commit_requested;
-    let is_git_work_tree = if has_git_marker {
-        if !command_exists("git") {
-            if pinned_commit_requested {
-                return Err(IntakeFailure::new(
-                    IntakeErrorClass::IncompatibleRepo,
-                    "required command missing: git",
-                ));
-            }
-            false
-        } else {
-            is_git_work_tree(&source_path)?
-        }
-    } else {
-        false
-    };
-
-    if pinned_commit_requested {
+    if args.pinned_commit.is_some() {
+        sandbox
+            .check_subprocess("git")
+            .map_err(|violation| IntakeFailure::sandbox(&violation))?;
         ensure_required_command("git", IntakeErrorClass::IncompatibleRepo)?;
         ensure_required_command("tar", IntakeErrorClass::IncompatibleRepo)?;
 
-        if !is_git_work_tree {
+        if !is_git_work_tree(&source_path)? {
             return Err(IntakeFailure::new(
                 IntakeErrorClass::IncompatibleRepo,
                 "pinned commit requested for local source that is not a git work tree",
@@ -682,7 +669,20 @@ fn intake_git_source(
     args: &ImportArgs,
     run_dir: &Path,
     snapshot_dir: &Path,
+    sandbox: &mut SandboxEnforcer,
 ) -> std::result::Result<Option<String>, IntakeFailure> {
+    if args.source.trim_start().starts_with('-') {
+        return Err(IntakeFailure::new(
+            IntakeErrorClass::IncompatibleRepo,
+            format!(
+                "git source URL must not start with '-': {}",
+                args.source.trim()
+            ),
+        ));
+    }
+    sandbox
+        .check_subprocess("git")
+        .map_err(|violation| IntakeFailure::sandbox(&violation))?;
     ensure_required_command("git", IntakeErrorClass::IncompatibleRepo)?;
     ensure_required_command("tar", IntakeErrorClass::IncompatibleRepo)?;
 
@@ -700,6 +700,7 @@ fn intake_git_source(
             .arg("clone")
             .arg("--no-checkout")
             .arg("--filter=blob:none")
+            .arg("--")
             .arg(&args.source)
             .arg(&clone_dir);
         run_git_command_with_classification(clone, "git clone", IntakeErrorClass::Network)?;
@@ -719,12 +720,23 @@ fn resolve_git_commit(
     repo_dir: &Path,
     reference: &str,
 ) -> std::result::Result<String, IntakeFailure> {
+    if reference.trim_start().starts_with('-') {
+        return Err(IntakeFailure::new(
+            IntakeErrorClass::IncompatibleRepo,
+            format!(
+                "git commit reference must not start with '-': {}",
+                reference.trim()
+            ),
+        ));
+    }
+
     let mut rev_parse = Command::new("git");
     rev_parse
         .arg("-C")
         .arg(repo_dir)
         .arg("rev-parse")
         .arg("--verify")
+        .arg("--end-of-options")
         .arg(format!("{reference}^{{commit}}"));
     let output = run_git_command_with_classification(
         rev_parse,
@@ -747,136 +759,160 @@ fn materialize_git_snapshot(
     commit: &str,
     snapshot_dir: &Path,
 ) -> std::result::Result<(), IntakeFailure> {
-    // Bound the `git archive | tar` pipeline so a stalled or malformed
-    // repository cannot hang the importer indefinitely. `tar` drives the
-    // pipeline (it pulls git's stdout), so we wait on `tar` first and tear down
-    // the whole pipeline on timeout, then reap `git`. Both children are killed
-    // and reaped on every error path to avoid leaking processes.
-    let timeout = Duration::from_secs(GIT_SNAPSHOT_TIMEOUT_SECONDS);
-    let command_cwd = stable_command_cwd();
-
-    let mut git_child = Command::new("git")
-        .current_dir(&command_cwd)
-        .arg("-C")
-        .arg(repo_dir)
-        .arg("archive")
-        .arg("--format=tar")
-        .arg(commit)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            IntakeFailure::new(
-                IntakeErrorClass::Unknown,
-                format!("failed to spawn git archive: {error}"),
-            )
-        })?;
-
-    let git_stdout = match git_child.stdout.take() {
-        Some(stdout) => stdout,
-        None => {
-            reap(&mut git_child);
-            return Err(IntakeFailure::new(
-                IntakeErrorClass::Unknown,
-                "git archive did not expose stdout for tar pipeline",
-            ));
-        }
-    };
-
-    let mut tar_child = match Command::new("tar")
-        .current_dir(&command_cwd)
-        .arg("-xf")
-        .arg("-")
-        .arg("-C")
-        .arg(snapshot_dir)
-        .stdin(Stdio::from(git_stdout))
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            reap(&mut git_child);
-            return Err(IntakeFailure::new(
-                IntakeErrorClass::Unknown,
-                format!("failed to spawn tar extraction: {error}"),
-            ));
-        }
-    };
-
-    let tar_status = match tar_child.wait_timeout(timeout) {
-        Ok(Some(status)) => status,
-        Ok(None) => {
-            reap(&mut tar_child);
-            reap(&mut git_child);
-            return Err(IntakeFailure::new(
-                IntakeErrorClass::Unknown,
-                format!(
-                    "tar extraction timed out after {}s for commit {commit}",
-                    timeout.as_secs()
-                ),
-            ));
-        }
-        Err(error) => {
-            reap(&mut tar_child);
-            reap(&mut git_child);
-            return Err(IntakeFailure::new(
-                IntakeErrorClass::Unknown,
-                format!("failed to wait for tar extraction: {error}"),
-            ));
-        }
-    };
-
-    // With tar finished, git's stdout has been fully consumed (or closed via
-    // EPIPE if tar died early), so git is finished or about to be; the timeout
-    // here is just a backstop.
-    let git_status = match git_child.wait_timeout(timeout) {
-        Ok(Some(status)) => status,
-        Ok(None) => {
-            reap(&mut git_child);
-            return Err(IntakeFailure::new(
-                IntakeErrorClass::Unknown,
-                format!(
-                    "git archive timed out after {}s for commit {commit}",
-                    timeout.as_secs()
-                ),
-            ));
-        }
-        Err(error) => {
-            reap(&mut git_child);
-            return Err(IntakeFailure::new(
-                IntakeErrorClass::Unknown,
-                format!("failed to wait for git archive completion: {error}"),
-            ));
-        }
-    };
-
-    // Both children have exited, so the remaining stderr is bounded and can be
-    // drained without risk of blocking.
-    let git_stderr = drain_stderr(git_child.stderr.take());
-    let tar_stderr = drain_stderr(tar_child.stderr.take());
-
-    if !git_status.success() {
-        return Err(IntakeFailure::new(
-            classify_git_stderr(&git_stderr),
-            format!(
-                "git archive failed for commit {commit}: {}",
-                normalize_stderr(&git_stderr)
-            ),
-        ));
-    }
-
-    if !tar_status.success() {
+    if commit.is_empty() || !commit.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(IntakeFailure::new(
             IntakeErrorClass::IncompatibleRepo,
-            format!(
-                "tar extraction failed for commit {commit}: {}",
-                normalize_stderr(&tar_stderr)
-            ),
+            format!("invalid resolved git commit hash: {commit}"),
         ));
     }
 
-    Ok(())
+    // Extract into an isolated staging directory first, then materialize into
+    // `snapshot_dir` via `copy_tree_snapshot` so escaping/broken/cyclic
+    // symlinks inside the git tree are rejected identically to local imports.
+    let extract_dir = snapshot_dir.with_file_name(GIT_EXTRACT_STAGING_DIR_NAME);
+    ensure_dir(&extract_dir).map_err(|error| {
+        IntakeFailure::new(
+            IntakeErrorClass::Unknown,
+            format!("unable to create git extract staging dir: {error}"),
+        )
+    })?;
+
+    let result = (|| {
+        // Bound the `git archive | tar` pipeline so a stalled or malformed
+        // repository cannot hang the importer indefinitely. `tar` drives the
+        // pipeline (it pulls git's stdout), so we wait on `tar` first and tear down
+        // the whole pipeline on timeout, then reap `git`. Both children are killed
+        // and reaped on every error path to avoid leaking processes.
+        let timeout = Duration::from_secs(GIT_SNAPSHOT_TIMEOUT_SECONDS);
+        let command_cwd = stable_command_cwd();
+
+        let mut git_child = Command::new("git")
+            .current_dir(&command_cwd)
+            .arg("-C")
+            .arg(repo_dir)
+            .arg("archive")
+            .arg("--format=tar")
+            .arg(commit)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                IntakeFailure::new(
+                    IntakeErrorClass::Unknown,
+                    format!("failed to spawn git archive: {error}"),
+                )
+            })?;
+
+        let git_stdout = match git_child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                reap(&mut git_child);
+                return Err(IntakeFailure::new(
+                    IntakeErrorClass::Unknown,
+                    "git archive did not expose stdout for tar pipeline",
+                ));
+            }
+        };
+
+        let mut tar_child = match Command::new("tar")
+            .current_dir(&command_cwd)
+            .arg("-xf")
+            .arg("-")
+            .arg("-C")
+            .arg(&extract_dir)
+            .stdin(Stdio::from(git_stdout))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                reap(&mut git_child);
+                return Err(IntakeFailure::new(
+                    IntakeErrorClass::Unknown,
+                    format!("failed to spawn tar extraction: {error}"),
+                ));
+            }
+        };
+
+        let tar_status = match tar_child.wait_timeout(timeout) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                reap(&mut tar_child);
+                reap(&mut git_child);
+                return Err(IntakeFailure::new(
+                    IntakeErrorClass::Unknown,
+                    format!(
+                        "tar extraction timed out after {}s for commit {commit}",
+                        timeout.as_secs()
+                    ),
+                ));
+            }
+            Err(error) => {
+                reap(&mut tar_child);
+                reap(&mut git_child);
+                return Err(IntakeFailure::new(
+                    IntakeErrorClass::Unknown,
+                    format!("failed to wait for tar extraction: {error}"),
+                ));
+            }
+        };
+
+        // With tar finished, git's stdout has been fully consumed (or closed via
+        // EPIPE if tar died early), so git is finished or about to be; the timeout
+        // here is just a backstop.
+        let git_status = match git_child.wait_timeout(timeout) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                reap(&mut git_child);
+                return Err(IntakeFailure::new(
+                    IntakeErrorClass::Unknown,
+                    format!(
+                        "git archive timed out after {}s for commit {commit}",
+                        timeout.as_secs()
+                    ),
+                ));
+            }
+            Err(error) => {
+                reap(&mut git_child);
+                return Err(IntakeFailure::new(
+                    IntakeErrorClass::Unknown,
+                    format!("failed to wait for git archive completion: {error}"),
+                ));
+            }
+        };
+
+        // Both children have exited, so the remaining stderr is bounded and can be
+        // drained without risk of blocking.
+        let git_stderr = drain_stderr(git_child.stderr.take());
+        let tar_stderr = drain_stderr(tar_child.stderr.take());
+
+        if !git_status.success() {
+            return Err(IntakeFailure::new(
+                classify_git_stderr(&git_stderr),
+                format!(
+                    "git archive failed for commit {commit}: {}",
+                    normalize_stderr(&git_stderr)
+                ),
+            ));
+        }
+
+        if !tar_status.success() {
+            return Err(IntakeFailure::new(
+                IntakeErrorClass::IncompatibleRepo,
+                format!(
+                    "tar extraction failed for commit {commit}: {}",
+                    normalize_stderr(&tar_stderr)
+                ),
+            ));
+        }
+
+        copy_tree_snapshot(&extract_dir, snapshot_dir)
+    })();
+
+    let _ = fs::remove_dir_all(&extract_dir);
+
+    result
 }
 
 /// Kill a child and reap it so we never leak a process or zombie on an error or
@@ -2385,6 +2421,15 @@ fn enforce_snapshot_bounds(
             let file_type = entry
                 .file_type()
                 .map_err(|e| io_failure("read the file type of", &path, e))?;
+            if file_type.is_symlink() {
+                return Err(IntakeFailure::new(
+                    IntakeErrorClass::IncompatibleRepo,
+                    format!(
+                        "snapshot contains disallowed symbolic link: {}",
+                        path.display()
+                    ),
+                ));
+            }
             if file_type.is_dir() {
                 stack.push((path, depth + 1));
             } else if file_type.is_file() {
@@ -2735,9 +2780,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        FORECAST_SCHEMA_VERSION, GIT_CLONE_STAGING_DIR_NAME, ImportArgs, IntakeErrorClass,
-        SandboxProfile, WATCH_PIPELINE_STAGES, WATCH_SCHEMA_VERSION, classify_git_stderr,
-        detect_source_kind, parse_package_manager_field, run_import,
+        FORECAST_SCHEMA_VERSION, GIT_CLONE_STAGING_DIR_NAME, GIT_EXTRACT_STAGING_DIR_NAME,
+        ImportArgs, IntakeErrorClass, SandboxEnforcer, SandboxProfile, WATCH_PIPELINE_STAGES,
+        WATCH_SCHEMA_VERSION, classify_git_stderr, detect_source_kind, parse_package_manager_field,
+        run_import,
     };
 
     fn run_git(repo: &Path, args: &[&str]) {
@@ -3707,5 +3753,157 @@ export function App() {
                 .as_str()
                 .is_some_and(|value| value.len() == 64)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_import_git_snapshot_rejects_escaping_symlink_and_cleans_staging() {
+        use std::os::unix::fs::symlink;
+
+        if !super::command_exists("git") || !super::command_exists("tar") {
+            return;
+        }
+
+        let temp = tempdir().expect("tempdir");
+        let source = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        let run_root = temp.path().join("runs");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        fs::write(outside.join("secret.txt"), "top-secret\n").expect("write outside secret");
+
+        let (_first_commit, _second_commit) = create_git_repo(&source);
+        symlink(outside.join("secret.txt"), source.join(".nvmrc"))
+            .expect("create escaping symlink in git repo");
+        run_git(&source, &["add", ".nvmrc"]);
+        run_git(&source, &["commit", "-m", "add escaping symlink"]);
+
+        let head_output = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("resolve HEAD");
+        assert!(head_output.status.success());
+        let head = String::from_utf8_lossy(&head_output.stdout)
+            .trim()
+            .to_string();
+
+        let args = ImportArgs {
+            source: format!("file://{}", source.display()),
+            pinned_commit: Some(head),
+            run_root: run_root.clone(),
+            run_name: Some("git_symlink_escape".to_string()),
+            allow_non_opentui: false,
+            dry_run: false,
+            watch: false,
+            incremental_from: None,
+            sandbox_profile: SandboxProfile::Standard,
+        };
+
+        let error = run_import(args).expect_err("escaping symlink in git repo should fail import");
+        assert!(
+            error.to_string().contains("class=incompatible_repo"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !run_root
+                .join("git_symlink_escape")
+                .join(GIT_CLONE_STAGING_DIR_NAME)
+                .exists()
+        );
+        assert!(
+            !run_root
+                .join("git_symlink_escape")
+                .join(GIT_EXTRACT_STAGING_DIR_NAME)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn run_import_rejects_option_injection_in_pinned_commit_and_git_url() {
+        if !super::command_exists("git") || !super::command_exists("tar") {
+            return;
+        }
+
+        let temp = tempdir().expect("tempdir");
+        let source = temp.path().join("repo");
+        let run_root = temp.path().join("runs");
+        let (_first_commit, _second_commit) = create_git_repo(&source);
+
+        let bad_ref = run_import(ImportArgs {
+            source: source.display().to_string(),
+            pinned_commit: Some("--all".to_string()),
+            run_root: run_root.clone(),
+            run_name: Some("bad_ref".to_string()),
+            allow_non_opentui: false,
+            dry_run: false,
+            watch: false,
+            incremental_from: None,
+            sandbox_profile: SandboxProfile::Standard,
+        })
+        .expect_err("leading-dash pinned_commit must be rejected");
+        assert!(
+            bad_ref.to_string().contains("class=incompatible_repo"),
+            "unexpected error: {bad_ref}"
+        );
+
+        let bad_url = super::intake_git_source(
+            &ImportArgs {
+                source: "--upload-pack=touch /tmp/should-not-run".to_string(),
+                pinned_commit: None,
+                run_root: run_root.clone(),
+                run_name: Some("bad_url".to_string()),
+                allow_non_opentui: false,
+                dry_run: false,
+                watch: false,
+                incremental_from: None,
+                sandbox_profile: SandboxProfile::Standard,
+            },
+            &run_root.join("bad_url"),
+            &run_root.join("bad_url/snapshot"),
+            &mut SandboxEnforcer::from_profile(SandboxProfile::Standard, "bad_url"),
+        )
+        .expect_err("leading-dash git URL must be rejected");
+        assert_eq!(bad_url.class, IntakeErrorClass::IncompatibleRepo);
+    }
+
+    #[test]
+    fn run_import_strict_sandbox_blocks_git_subprocess_for_git_url_and_pinned_commit() {
+        if !super::command_exists("git") || !super::command_exists("tar") {
+            return;
+        }
+
+        let temp = tempdir().expect("tempdir");
+        let source = temp.path().join("repo");
+        let run_root = temp.path().join("runs");
+        let (first_commit, _second_commit) = create_git_repo(&source);
+
+        let git_err = run_import(ImportArgs {
+            source: format!("file://{}", source.display()),
+            pinned_commit: Some(first_commit.clone()),
+            run_root: run_root.clone(),
+            run_name: Some("strict_git_url".to_string()),
+            allow_non_opentui: false,
+            dry_run: false,
+            watch: false,
+            incremental_from: None,
+            sandbox_profile: SandboxProfile::Strict,
+        })
+        .expect_err("strict sandbox should forbid git subprocess on git url");
+        assert_eq!(git_err.exit_code(), 52, "{git_err}");
+
+        let pinned_err = run_import(ImportArgs {
+            source: source.display().to_string(),
+            pinned_commit: Some(first_commit),
+            run_root: run_root.clone(),
+            run_name: Some("strict_local_pinned".to_string()),
+            allow_non_opentui: false,
+            dry_run: false,
+            watch: false,
+            incremental_from: None,
+            sandbox_profile: SandboxProfile::Strict,
+        })
+        .expect_err("strict sandbox should forbid git subprocess on local pinned commit");
+        assert_eq!(pinned_err.exit_code(), 52, "{pinned_err}");
     }
 }

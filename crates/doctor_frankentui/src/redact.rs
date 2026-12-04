@@ -269,6 +269,20 @@ pub struct RedactionResult {
     pub map: RedactionMap,
 }
 
+fn severity_rank(severity: &str) -> u8 {
+    if severity.eq_ignore_ascii_case("critical") {
+        4
+    } else if severity.eq_ignore_ascii_case("high") {
+        3
+    } else if severity.eq_ignore_ascii_case("medium") {
+        2
+    } else if severity.eq_ignore_ascii_case("low") {
+        1
+    } else {
+        0
+    }
+}
+
 /// Redact all secrets from content, producing deterministic placeholder tokens.
 ///
 /// The placeholder format is `[REDACTED:<8-char-hex>]` where the hex is derived
@@ -281,85 +295,121 @@ pub fn redact_content(
     patterns: &[SecretPattern],
     run_id: &str,
 ) -> RedactionResult {
-    let mut result_content = content.to_string();
     let mut records = Vec::new();
     let mut map = RedactionMap::new(run_id);
 
-    // Collect all findings first, sorted by position (reverse order for replacement).
-    let mut findings = scan_content(content, file_path, patterns);
-
-    // Sort by line_number desc, then col_start desc — so we can replace from end to start
-    // without invalidating earlier positions.
-    findings.sort_by(|a, b| {
-        b.line_number
-            .cmp(&a.line_number)
-            .then(b.col_start.cmp(&a.col_start))
-    });
-
-    // Deduplicate overlapping findings (keep the one with higher severity).
-    let mut applied_ranges: Vec<(usize, usize, usize)> = Vec::new(); // (line, start, end)
-
-    for finding in &findings {
-        // Check for overlap with already-applied redactions.
-        let overlaps = applied_ranges.iter().any(|(line, start, end)| {
-            *line == finding.line_number && finding.col_start < *end && finding.col_end > *start
-        });
-        if overlaps {
-            continue;
-        }
-
-        // Generate deterministic placeholder.
-        let placeholder_hash = sha256_hex(
-            format!(
-                "{}:{}:{}:{}",
-                file_path, finding.line_number, finding.col_start, finding.value_hash
-            )
-            .as_bytes(),
-        );
-        let placeholder = format!("[REDACTED:{}]", &placeholder_hash[..8]);
-
-        // Extract the original value from the content.
-        let lines: Vec<&str> = result_content.lines().collect();
-        if finding.line_number <= lines.len() {
-            let line = lines[finding.line_number - 1];
-            if finding.col_end <= line.len() {
-                let original_value = &line[finding.col_start..finding.col_end];
-
-                // Store in the reverse map.
-                map.entries
-                    .insert(placeholder.clone(), original_value.to_string());
-
-                // Apply the replacement.
-                let mut new_lines: Vec<String> = result_content.lines().map(String::from).collect();
-                let target_line = &mut new_lines[finding.line_number - 1];
-                *target_line = format!(
-                    "{}{}{}",
-                    &target_line[..finding.col_start],
-                    placeholder,
-                    &target_line[finding.col_end..]
-                );
-                result_content = new_lines.join("\n");
-                // Preserve trailing newline if original had one.
-                if content.ends_with('\n') && !result_content.ends_with('\n') {
-                    result_content.push('\n');
-                }
-
-                records.push(RedactionRecord {
-                    placeholder: placeholder.clone(),
-                    value_hash: finding.value_hash.clone(),
-                    value_length: finding.value_length,
-                    pattern_id: finding.pattern_id.clone(),
-                    file_path: file_path.to_string(),
-                    line_number: finding.line_number,
-                });
-
-                applied_ranges.push((finding.line_number, finding.col_start, finding.col_end));
-            }
-        }
+    // Group findings by 1-indexed line number so each line can be rewritten in a
+    // single linear pass while preserving exact line endings (`\r\n` vs `\n`).
+    let findings = scan_content(content, file_path, patterns);
+    if findings.is_empty() {
+        return RedactionResult {
+            content: content.to_string(),
+            records,
+            map,
+        };
     }
 
-    // Sort records by line number ascending for readability.
-    records.sort_by_key(|r| r.line_number);
+    let mut by_line: BTreeMap<usize, Vec<&SecretFinding>> = BTreeMap::new();
+    for finding in &findings {
+        by_line
+            .entry(finding.line_number)
+            .or_default()
+            .push(finding);
+    }
+
+    struct MergedSpan {
+        start: usize,
+        end: usize,
+        pattern_id: String,
+        severity_rank: u8,
+    }
+
+    let mut result_content = String::with_capacity(content.len());
+
+    for (line_idx, raw_line) in content.split_inclusive('\n').enumerate() {
+        let line_num = line_idx + 1;
+        let Some(line_findings) = by_line.get_mut(&line_num) else {
+            result_content.push_str(raw_line);
+            continue;
+        };
+
+        let (line_body, line_ending) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (raw_line, "")
+        };
+
+        // Sort ascending by span start, wider spans first, then higher severity,
+        // then pattern_id so overlapping spans merge deterministically into their
+        // union without leaking uncovered prefixes or suffixes.
+        line_findings.sort_by(|a, b| {
+            a.col_start
+                .cmp(&b.col_start)
+                .then(b.col_end.cmp(&a.col_end))
+                .then(severity_rank(&b.severity).cmp(&severity_rank(&a.severity)))
+                .then(a.pattern_id.cmp(&b.pattern_id))
+        });
+
+        let mut merged: Vec<MergedSpan> = Vec::new();
+        for finding in line_findings.iter() {
+            if finding.col_start >= finding.col_end
+                || finding.col_end > line_body.len()
+                || !line_body.is_char_boundary(finding.col_start)
+                || !line_body.is_char_boundary(finding.col_end)
+            {
+                continue;
+            }
+            let rank = severity_rank(&finding.severity);
+            if let Some(last) = merged.last_mut()
+                && finding.col_start < last.end
+            {
+                if finding.col_end > last.end {
+                    last.end = finding.col_end;
+                }
+                if rank > last.severity_rank {
+                    last.severity_rank = rank;
+                    last.pattern_id = finding.pattern_id.clone();
+                }
+            } else {
+                merged.push(MergedSpan {
+                    start: finding.col_start,
+                    end: finding.col_end,
+                    pattern_id: finding.pattern_id.clone(),
+                    severity_rank: rank,
+                });
+            }
+        }
+
+        let mut cursor = 0;
+        for span in merged {
+            result_content.push_str(&line_body[cursor..span.start]);
+            let original_value = &line_body[span.start..span.end];
+            let value_hash = sha256_hex(original_value.as_bytes());
+            let placeholder_hash = sha256_hex(
+                format!("{file_path}:{line_num}:{}:{value_hash}", span.start).as_bytes(),
+            );
+            let placeholder = format!("[REDACTED:{}]", &placeholder_hash[..8]);
+
+            map.entries
+                .insert(placeholder.clone(), original_value.to_string());
+            result_content.push_str(&placeholder);
+
+            records.push(RedactionRecord {
+                placeholder,
+                value_hash,
+                value_length: original_value.len(),
+                pattern_id: span.pattern_id,
+                file_path: file_path.to_string(),
+                line_number: line_num,
+            });
+
+            cursor = span.end;
+        }
+        result_content.push_str(&line_body[cursor..]);
+        result_content.push_str(line_ending);
+    }
 
     RedactionResult {
         content: result_content,
@@ -771,5 +821,51 @@ key=AKIAIOSFODNN7EXAMPLE";
         for f in &findings {
             assert_eq!(f.file_path, "/project/src/config.ts");
         }
+    }
+
+    #[test]
+    fn overlapping_findings_merge_union_without_leaking_fragments() {
+        let content = "MY_SECRET=supersecret_AKIAIOSFODNN7EXAMPLE_tail\n";
+        let result = redact_content(content, ".env", &builtin_patterns(), "run-overlap");
+        assert!(
+            !result.content.contains("supersecret_"),
+            "prefix fragment leaked: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("AKIAIOSFODNN7EXAMPLE"),
+            "inner secret leaked: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("_tail"),
+            "suffix fragment leaked: {}",
+            result.content
+        );
+        assert_eq!(result.records.len(), 1);
+        assert_eq!(result.records[0].pattern_id, "aws-access-key");
+        assert_eq!(unredact_content(&result.content, &result.map), content);
+    }
+
+    #[test]
+    fn redaction_preserves_crlf_line_endings_and_round_trips() {
+        let content = "OK=1\r\nAWS_KEY=AKIAIOSFODNN7EXAMPLE\r\nTAIL=2";
+        let result = redact_content(content, "win.env", &builtin_patterns(), "run-crlf");
+        assert!(
+            result.content.starts_with("OK=1\r\n") && result.content.contains("[REDACTED:"),
+            "unexpected redacted output: {:?}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("AKIAIOSFODNN7EXAMPLE"),
+            "secret was not redacted: {:?}",
+            result.content
+        );
+        assert!(
+            result.content.ends_with("]\r\nTAIL=2"),
+            "CRLF endings were not preserved: {:?}",
+            result.content
+        );
+        assert_eq!(unredact_content(&result.content, &result.map), content);
     }
 }

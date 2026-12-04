@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ftui_pty::ws_bridge::{WsPtyBridgeConfig, run_ws_pty_bridge};
+use ftui_pty::ws_bridge::{FlowControlBridgeConfig, WsPtyBridgeConfig, run_ws_pty_bridge};
 
 fn main() -> io::Result<()> {
     let config = parse_args(env::args().skip(1))?;
@@ -80,6 +80,9 @@ where
             "--idle-ms" => {
                 let value = next_value(&mut iter, "--idle-ms")?;
                 config.idle_sleep = Duration::from_millis(parse_u64(&value, "--idle-ms")?);
+            }
+            "--flow-control" => {
+                config.flow_control = Some(FlowControlBridgeConfig::default());
             }
             "--serve-forever" => {
                 config.accept_once = false;
@@ -210,6 +213,7 @@ Options:
   --telemetry <path>           Append JSONL telemetry at path
   --max-message-bytes <n>      Max websocket frame/message size
   --idle-ms <n>                Idle loop sleep (default: 5 ms)
+  --flow-control               Enable adaptive credit/backpressure flow control
   --accept-once                Handle one client then exit (default)
   --serve-forever              Accept clients continuously
   -h, --help                   Show this help
@@ -253,5 +257,14 @@ mod tests {
         assert!(parse(&["--origin", "http://localhost:3000"]).is_ok());
         assert!(parse(&["--no-auth", "--token", "t0k3n"]).is_err());
         assert!(parse(&["--origin", "http://localhost:3000", "--no-auth"]).is_err());
+    }
+
+    #[test]
+    fn flow_control_flag_enables_default_policy() {
+        let off = parse(&["--no-auth"]).unwrap();
+        assert!(off.flow_control.is_none());
+
+        let on = parse(&["--no-auth", "--flow-control"]).unwrap();
+        assert!(on.flow_control.is_some());
     }
 }

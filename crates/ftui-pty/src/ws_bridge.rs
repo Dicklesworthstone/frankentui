@@ -374,14 +374,18 @@ fn run_single_session(
 
             emit_flow_control_stall_if_transitioned(telemetry, fc, was_paused)?;
 
-            // Drain output queue per budget
+            // Drain output queue per budget, chunking to `max_message_bytes` so
+            // flow-control batches never exceed the configured WebSocket frame cap.
             let batch = fc.drain_output(decision.output_batch_budget_bytes);
             if !batch.is_empty() {
                 progressed = true;
                 counters.ws_out_bytes = counters
                     .ws_out_bytes
                     .saturating_add(u64::try_from(batch.len()).unwrap_or(u64::MAX));
-                send_ws_message(&mut websocket, Message::binary(batch))?;
+                let max_frame_bytes = config.max_message_bytes.max(1);
+                for chunk in batch.chunks(max_frame_bytes) {
+                    send_ws_message(&mut websocket, Message::binary(chunk.to_vec()))?;
+                }
             }
 
             // Send replenishment if needed
@@ -1255,7 +1259,9 @@ impl PtyBridgeSession {
             })
             .map_err(portable_pty_error)?;
 
-        let child = pair.slave.spawn_command(cmd).map_err(portable_pty_error)?;
+        let child_guard = crate::SpawnedChildGuard::new(
+            pair.slave.spawn_command(cmd).map_err(portable_pty_error)?,
+        );
         let mut reader = pair.master.try_clone_reader().map_err(portable_pty_error)?;
         let mut writer = pair.master.take_writer().map_err(portable_pty_error)?;
 
@@ -1312,7 +1318,7 @@ impl PtyBridgeSession {
             })?;
 
         Ok(Self {
-            child,
+            child: child_guard.into_inner(),
             master: pair.master,
             input_tx: Some(input_tx),
             writer_thread: Some(writer_thread),
@@ -2964,5 +2970,85 @@ mod tests {
             "PtyBridgeSession drop should not wait for background descendants to close the PTY"
         );
         drop_thread.join().expect("drop thread join");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flow_control_output_chunks_respect_max_message_bytes() {
+        let listener =
+            TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind ephemeral port");
+        let bind_addr = listener.local_addr().expect("local addr");
+        drop(listener);
+
+        let max_message_bytes = 32;
+        let config = WsPtyBridgeConfig {
+            bind_addr,
+            accept_once: true,
+            command: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf '0123456789abcdef%.0s' 1 2 3 4 5 6 7 8; printf 'END_MARKER\\n'".to_string(),
+            ],
+            idle_sleep: Duration::from_millis(1),
+            max_message_bytes,
+            flow_control: Some(FlowControlBridgeConfig::default()),
+            ..WsPtyBridgeConfig::default()
+        };
+
+        let handle = thread::spawn(move || run_ws_pty_bridge(config));
+        thread::sleep(Duration::from_millis(75));
+
+        let url = format!("ws://{bind_addr}/ws");
+        let (mut client, _response) = connect(url).expect("connect websocket");
+        if let MaybeTlsStream::Plain(stream) = client.get_mut() {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("set read timeout");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut observed = Vec::new();
+        let mut max_frame_seen = 0_usize;
+        let mut frame_count = 0_usize;
+        while Instant::now() < deadline {
+            match client.read() {
+                Ok(Message::Binary(bytes)) => {
+                    frame_count += 1;
+                    max_frame_seen = max_frame_seen.max(bytes.len());
+                    observed.extend_from_slice(bytes.as_ref());
+                    if observed
+                        .windows(b"END_MARKER".len())
+                        .any(|window| window == b"END_MARKER")
+                    {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(WsError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+
+        let _ = client.send(Message::Text(r#"{"type":"close"}"#.to_string().into()));
+        handle
+            .join()
+            .expect("bridge thread join")
+            .expect("bridge result");
+
+        assert!(
+            observed
+                .windows(b"END_MARKER".len())
+                .any(|window| window == b"END_MARKER"),
+            "expected full payload with END_MARKER"
+        );
+        assert!(frame_count >= 2, "expected output to span multiple frames");
+        assert!(
+            max_frame_seen <= max_message_bytes,
+            "flow-control emitted frame of {max_frame_seen} bytes > max_message_bytes ({max_message_bytes})"
+        );
     }
 }

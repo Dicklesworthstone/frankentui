@@ -367,6 +367,30 @@ impl fmt::Debug for PtySession {
 /// Spawn a command into a new PTY.
 ///
 /// `config.term` and `config.env` are applied to the `CommandBuilder` before spawn.
+/// Guard that kills and reaps a freshly spawned PTY child if any post-spawn
+/// setup step (cloning the reader, taking the writer, spawning I/O threads)
+/// returns an error before ownership moves into the session wrapper.
+pub(crate) struct SpawnedChildGuard(Option<Box<dyn portable_pty::Child + Send + Sync>>);
+
+impl SpawnedChildGuard {
+    pub(crate) fn new(child: Box<dyn portable_pty::Child + Send + Sync>) -> Self {
+        Self(Some(child))
+    }
+
+    pub(crate) fn into_inner(mut self) -> Box<dyn portable_pty::Child + Send + Sync> {
+        self.0.take().expect("spawned child guard already disarmed")
+    }
+}
+
+impl Drop for SpawnedChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 pub fn spawn_command(mut config: PtyConfig, mut cmd: CommandBuilder) -> io::Result<PtySession> {
     if let Some(name) = config.test_name.as_ref() {
         log_event(config.log_events, "PTY_TEST_START", name);
@@ -389,35 +413,39 @@ pub fn spawn_command(mut config: PtyConfig, mut cmd: CommandBuilder) -> io::Resu
         })
         .map_err(portable_pty_error)?;
 
-    let child = pair.slave.spawn_command(cmd).map_err(portable_pty_error)?;
+    let child_guard =
+        SpawnedChildGuard::new(pair.slave.spawn_command(cmd).map_err(portable_pty_error)?);
     let mut reader = pair.master.try_clone_reader().map_err(portable_pty_error)?;
     let writer = pair.master.take_writer().map_err(portable_pty_error)?;
     let input_writer = PtyInputWriter::spawn(writer, "ftui-pty-session-writer")?;
 
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
-    let reader_thread = thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    let _ = tx.send(ReaderMsg::Eof);
-                    break;
-                }
-                Ok(n) => {
-                    let _ = tx.send(ReaderMsg::Data(buf[..n].to_vec()));
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    let _ = tx.send(ReaderMsg::Err(err));
-                    break;
+    let reader_thread = thread::Builder::new()
+        .name("ftui-pty-session-reader".to_string())
+        .spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(ReaderMsg::Eof);
+                        break;
+                    }
+                    Ok(n) => {
+                        let _ = tx.send(ReaderMsg::Data(buf[..n].to_vec()));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let _ = tx.send(ReaderMsg::Err(err));
+                        break;
+                    }
                 }
             }
-        }
-    });
+        })
+        .map_err(|err| io::Error::other(format!("failed to spawn PTY reader thread: {err}")))?;
 
     Ok(PtySession {
         master: pair.master,
-        child,
+        child: child_guard.into_inner(),
         input_writer,
         rx,
         reader_thread: Some(reader_thread),

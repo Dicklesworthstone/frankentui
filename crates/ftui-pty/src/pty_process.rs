@@ -319,11 +319,13 @@ impl PtyProcess {
             })
             .map_err(|e| io::Error::other(e.to_string()))?;
 
-        // Spawn the child
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        // Spawn the child under a cleanup guard so any subsequent setup error
+        // kills and reaps the child instead of leaking an orphan process.
+        let child_guard = crate::SpawnedChildGuard::new(
+            pair.slave
+                .spawn_command(cmd)
+                .map_err(|e| io::Error::other(e.to_string()))?,
+        );
 
         // Set up I/O
         let mut reader = pair
@@ -338,26 +340,30 @@ impl PtyProcess {
 
         // Start reader thread
         let (tx, rx) = mpsc::channel::<ReaderMsg>();
-        let reader_thread = thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        let _ = tx.send(ReaderMsg::Eof);
-                        break;
-                    }
-                    Ok(n) => {
-                        let _ = tx.send(ReaderMsg::Data(buf[..n].to_vec()));
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        let _ = tx.send(ReaderMsg::Err(err));
-                        break;
+        let reader_thread = thread::Builder::new()
+            .name("ftui-pty-process-reader".to_string())
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = tx.send(ReaderMsg::Eof);
+                            break;
+                        }
+                        Ok(n) => {
+                            let _ = tx.send(ReaderMsg::Data(buf[..n].to_vec()));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            let _ = tx.send(ReaderMsg::Err(err));
+                            break;
+                        }
                     }
                 }
-            }
-        });
+            })
+            .map_err(|err| io::Error::other(format!("failed to spawn PTY reader thread: {err}")))?;
 
+        let child = child_guard.into_inner();
         if config.log_events {
             log_event(
                 "PTY_PROCESS_STARTED",

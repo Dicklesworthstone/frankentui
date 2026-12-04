@@ -799,6 +799,13 @@ impl VirtualTerminal {
     }
 
     fn ground(&mut self, byte: u8) {
+        // Any byte outside the UTF-8 continuation range aborts an incomplete
+        // multi-byte sequence so stray ASCII or escape sequences cannot combine
+        // an earlier lead byte with a later unrelated continuation byte.
+        if !(0x80..=0xbf).contains(&byte) {
+            self.utf8_len = 0;
+            self.utf8_expected = 0;
+        }
         match byte {
             0x1b => {
                 self.parse_state = ParseState::Escape;
@@ -1610,6 +1617,9 @@ impl VirtualTerminal {
         if char_width == 2 && self.cursor_x + 1 >= self.width {
             if self.autowrap {
                 let idx = self.idx(self.cursor_x, self.cursor_y);
+                if self.grid[idx].ch == WIDE_CONTINUATION && self.cursor_x > 0 {
+                    self.grid[idx - 1] = VCell::default();
+                }
                 self.grid[idx] = VCell::default();
                 self.cursor_x = 0;
                 self.linefeed();
@@ -1630,8 +1640,32 @@ impl VirtualTerminal {
             let cx = usize::from(self.cursor_x);
             let shift = usize::from(u16::try_from(char_width).unwrap_or(1));
             let row = &mut self.grid[row_start..row_start + w];
+            // If inserting directly onto the continuation cell of a wide character,
+            // clear both halves first so neither the lead nor the shifted continuation
+            // becomes orphaned.
+            if row[cx].ch == WIDE_CONTINUATION && cx > 0 {
+                row[cx - 1] = VCell::default();
+                row[cx] = VCell::default();
+            }
             if cx + shift <= w {
-                row[cx..].rotate_right(shift.min(w - cx));
+                for i in (cx + shift..w).rev() {
+                    row[i] = row[i - shift].clone();
+                }
+                for cell in &mut row[cx..cx + shift] {
+                    *cell = VCell::default();
+                }
+            } else {
+                for cell in &mut row[cx..w] {
+                    *cell = VCell::default();
+                }
+            }
+            // If shifting pushed a wide lead onto the rightmost column without
+            // room for its continuation cell, clear the orphaned lead.
+            if w > 0
+                && row[w - 1].ch != WIDE_CONTINUATION
+                && UnicodeWidthChar::width(row[w - 1].ch) == Some(2)
+            {
+                row[w - 1] = VCell::default();
             }
         }
 
@@ -3649,5 +3683,63 @@ mod tests {
         assert_eq!(vt.char_at(3, 0), Some('B'));
         assert_eq!(vt.row_text(0), "文 B");
         assert_invariants(&vt);
+    }
+
+    #[test]
+    fn incomplete_utf8_aborts_on_ascii_and_escape_sequences() {
+        let mut vt = VirtualTerminal::new(10, 1);
+        vt.feed(b"\xc3A\xa9");
+        assert_eq!(vt.row_text(0), "A");
+        assert_invariants(&vt);
+
+        let mut vt2 = VirtualTerminal::new(10, 1);
+        vt2.feed(b"\xc3\x1b[1;31m\xa9Z");
+        assert_eq!(vt2.row_text(0), "Z");
+        let style = vt2.style_at(0, 0).expect("cell (0,0)");
+        assert!(style.bold && style.fg.is_some());
+        assert_invariants(&vt2);
+    }
+
+    #[test]
+    fn insert_mode_preserves_wide_character_invariants_and_never_wraps_from_right_edge() {
+        // Case 1: wide char sits at the right edge; inserting at col 1 must NOT
+        // rotate its continuation cell onto col 1 (which previously wiped col 0)
+        // and must blank the orphaned wide lead at the right edge.
+        let mut vt = VirtualTerminal::new(6, 1);
+        vt.feed("ABCD中".as_bytes());
+        vt.feed(b"\x1b[4h\x1b[1;2HX");
+        assert_eq!(vt.char_at(0, 0), Some('A'));
+        assert_eq!(vt.char_at(1, 0), Some('X'));
+        assert_eq!(vt.char_at(2, 0), Some('B'));
+        assert_eq!(vt.char_at(3, 0), Some('C'));
+        assert_eq!(vt.char_at(4, 0), Some('D'));
+        assert_eq!(vt.char_at(5, 0), Some(' '));
+        assert_eq!(vt.row_text(0), "AXBCD");
+        assert_invariants(&vt);
+
+        // Case 2: inserting directly onto the continuation cell of a wide char
+        // clears both halves before shifting so neither becomes orphaned.
+        let mut vt2 = VirtualTerminal::new(6, 1);
+        vt2.feed("中AB".as_bytes());
+        vt2.feed(b"\x1b[4h\x1b[1;2HX");
+        assert_eq!(vt2.char_at(0, 0), Some(' '));
+        assert_eq!(vt2.char_at(1, 0), Some('X'));
+        assert_eq!(vt2.char_at(2, 0), Some(' '));
+        assert_eq!(vt2.char_at(3, 0), Some('A'));
+        assert_eq!(vt2.char_at(4, 0), Some('B'));
+        assert_invariants(&vt2);
+
+        // Case 3: inserting a wide char shifts an existing wide char cleanly.
+        let mut vt3 = VirtualTerminal::new(6, 1);
+        vt3.feed("A中BCD".as_bytes());
+        vt3.feed("\x1b[4h\x1b[1;2H文".as_bytes());
+        assert_eq!(vt3.char_at(0, 0), Some('A'));
+        assert_eq!(vt3.char_at(1, 0), Some('文'));
+        assert_eq!(vt3.char_at(2, 0), Some(WIDE_CONTINUATION));
+        assert_eq!(vt3.char_at(3, 0), Some('中'));
+        assert_eq!(vt3.char_at(4, 0), Some(WIDE_CONTINUATION));
+        assert_eq!(vt3.char_at(5, 0), Some('B'));
+        assert_eq!(vt3.row_text(0), "A文中B");
+        assert_invariants(&vt3);
     }
 }
