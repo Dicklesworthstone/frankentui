@@ -205,13 +205,17 @@ impl<T: Clone + PartialEq + 'static> Observable<T> {
 
         if super::batch::is_batching() {
             super::batch::record_rows_changed(1);
-            // Defer each callback to the batch queue.
+            // Defer each callback to the batch queue via Weak so dropping a
+            // Subscription before flush prevents post-unsubscribe invocation.
             for cb in callbacks {
                 let callback_key = Rc::as_ptr(&cb) as *const () as usize;
+                let weak_cb = Rc::downgrade(&cb);
                 let source = self.clone();
                 super::batch::defer_or_run_keyed(callback_key, move || {
-                    let latest = source.get();
-                    cb(&latest);
+                    if let Some(cb) = weak_cb.upgrade() {
+                        let latest = source.get();
+                        cb(&latest);
+                    }
                 });
             }
             return;
@@ -761,5 +765,23 @@ mod tests {
 
         assert_eq!(changes.get(), 2);
         assert_eq!(obs.version(), 2);
+    }
+
+    #[test]
+    fn dropped_subscription_does_not_fire_on_batch_flush() {
+        let obs = Observable::new(0);
+        let called = Rc::new(Cell::new(false));
+        let called_clone = Rc::clone(&called);
+
+        let sub = obs.subscribe(move |_| called_clone.set(true));
+        {
+            let _batch = crate::reactive::BatchScope::new();
+            obs.set(1);
+            drop(sub);
+        }
+        assert!(
+            !called.get(),
+            "dropping Subscription before BatchScope flush must cancel deferred callback"
+        );
     }
 }

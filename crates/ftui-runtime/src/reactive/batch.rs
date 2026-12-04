@@ -144,22 +144,18 @@ pub fn record_rows_changed(rows: u64) {
     });
 }
 
-/// Flush all deferred notifications. Called internally by `BatchScope::drop`.
-fn flush() {
-    let (rows_changed, deferred): (u64, Vec<DeferredNotify>) = BATCH_CTX.with(|ctx| {
-        let mut guard = ctx.borrow_mut();
-        if let Some(ref mut batch) = *guard {
-            let rows = batch.rows_changed;
-            batch.rows_changed = 0;
-            let deferred = std::mem::take(&mut batch.deferred)
-                .into_iter()
-                .map(|entry| entry.notify)
-                .collect();
-            (rows, deferred)
-        } else {
-            (0, Vec::new())
-        }
-    });
+/// Flush all deferred notifications from a detached batch context.
+///
+/// Called by `BatchScope::drop` **after** `BATCH_CTX` has been cleared to
+/// `None`, so callbacks that mutate other `Observable`s propagate normally
+/// and panicking callbacks can never leave `BATCH_CTX` poisoned.
+fn flush(batch: BatchContext) {
+    let rows_changed = batch.rows_changed;
+    let deferred: Vec<DeferredNotify> = batch
+        .deferred
+        .into_iter()
+        .map(|entry| entry.notify)
+        .collect();
 
     if deferred.is_empty() {
         return;
@@ -255,22 +251,18 @@ impl Default for BatchScope {
 
 impl Drop for BatchScope {
     fn drop(&mut self) {
-        let should_flush = BATCH_CTX.with(|ctx| {
+        let taken = BATCH_CTX.with(|ctx| {
             let mut guard = ctx.borrow_mut();
             if let Some(ref mut batch) = *guard {
                 batch.depth -= 1;
-                batch.depth == 0
+                if batch.depth == 0 { guard.take() } else { None }
             } else {
-                false
+                None
             }
         });
 
-        if should_flush {
-            flush();
-            // Clear the context after flush.
-            BATCH_CTX.with(|ctx| {
-                *ctx.borrow_mut() = None;
-            });
+        if let Some(batch) = taken {
+            flush(batch);
         }
     }
 }
@@ -552,5 +544,57 @@ mod tests {
         // Without subscribers, set doesn't enqueue notifications
         assert_eq!(batch.pending_count(), 0);
         drop(batch);
+    }
+
+    #[test]
+    fn cascaded_notifications_propagate_during_flush() {
+        use crate::reactive::{Computed, TwoWayBinding};
+
+        let a = Observable::new(1);
+        let b = Observable::new(1);
+        let _tw = TwoWayBinding::new(&a, &b);
+        let c = Computed::from_observable(&b, |v| *v * 10);
+        assert_eq!(c.get(), 10);
+
+        {
+            let _batch = BatchScope::new();
+            a.set(2);
+        }
+
+        assert!(!is_batching());
+        assert_eq!(a.get(), 2);
+        assert_eq!(b.get(), 2);
+        assert_eq!(
+            c.get(),
+            20,
+            "cascaded Observable update from batch flush must invalidate downstream Computed"
+        );
+    }
+
+    #[test]
+    fn panicking_callback_during_flush_does_not_poison_thread_batch_state() {
+        let obs = Observable::new(0);
+        let _panic_sub = obs.subscribe(|_| panic!("boom during flush"));
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _batch = BatchScope::new();
+            obs.set(1);
+        }));
+        assert!(res.is_err());
+        assert!(
+            !is_batching(),
+            "BATCH_CTX must be cleared before flush so panics never poison the thread"
+        );
+
+        let after = Observable::new(0);
+        let seen = Rc::new(Cell::new(0));
+        let seen_clone = Rc::clone(&seen);
+        let _sub = after.subscribe(move |v| seen_clone.set(*v));
+        after.set(7);
+        assert_eq!(
+            seen.get(),
+            7,
+            "subsequent unbatched Observable notifications must fire normally"
+        );
     }
 }

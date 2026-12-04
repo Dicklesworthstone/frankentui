@@ -5446,9 +5446,9 @@ impl PaneTree {
         let tuned_snap = pressure.apply_to_tuning(PaneSnapTuning::default());
         let mut operations = Vec::with_capacity(2);
 
-        if let Some(_toward_max) = grip.horizontal_edge() {
+        if let Some(toward_max) = grip.horizontal_edge() {
             let split_id = self
-                .nearest_axis_split_for_node(leaf, SplitAxis::Horizontal)
+                .nearest_axis_split_for_edge(leaf, SplitAxis::Horizontal, toward_max)
                 .ok_or(PaneEdgeResizePlanError::NoAxisSplit {
                     leaf,
                     axis: SplitAxis::Horizontal,
@@ -5484,9 +5484,9 @@ impl PaneTree {
             });
         }
 
-        if let Some(_toward_max) = grip.vertical_edge() {
+        if let Some(toward_max) = grip.vertical_edge() {
             let split_id = self
-                .nearest_axis_split_for_node(leaf, SplitAxis::Vertical)
+                .nearest_axis_split_for_edge(leaf, SplitAxis::Vertical, toward_max)
                 .ok_or(PaneEdgeResizePlanError::NoAxisSplit {
                     leaf,
                     axis: SplitAxis::Vertical,
@@ -5791,9 +5791,9 @@ impl PaneTree {
         let tuned_snap = pressure.apply_to_tuning(PaneSnapTuning::default());
         let mut operations = Vec::with_capacity(2);
 
-        if grip.horizontal_edge().is_some() {
+        if let Some(toward_max) = grip.horizontal_edge() {
             let split_id = self
-                .nearest_axis_split_for_node(cluster_root, SplitAxis::Horizontal)
+                .nearest_axis_split_for_edge(cluster_root, SplitAxis::Horizontal, toward_max)
                 .ok_or(PaneEdgeResizePlanError::NoAxisSplit {
                     leaf: proxy_leaf,
                     axis: SplitAxis::Horizontal,
@@ -5829,9 +5829,9 @@ impl PaneTree {
             });
         }
 
-        if grip.vertical_edge().is_some() {
+        if let Some(toward_max) = grip.vertical_edge() {
             let split_id = self
-                .nearest_axis_split_for_node(cluster_root, SplitAxis::Vertical)
+                .nearest_axis_split_for_edge(cluster_root, SplitAxis::Vertical, toward_max)
                 .ok_or(PaneEdgeResizePlanError::NoAxisSplit {
                     leaf: proxy_leaf,
                     axis: SplitAxis::Vertical,
@@ -6094,7 +6094,12 @@ impl PaneTree {
         candidates
     }
 
-    fn nearest_axis_split_for_node(&self, node: PaneId, axis: SplitAxis) -> Option<PaneId> {
+    fn nearest_axis_split_for_edge(
+        &self,
+        node: PaneId,
+        axis: SplitAxis,
+        toward_max: bool,
+    ) -> Option<PaneId> {
         let mut cursor = Some(node);
         while let Some(node_id) = cursor {
             let parent = self.nodes.get(&node_id).and_then(|record| record.parent)?;
@@ -6102,7 +6107,14 @@ impl PaneTree {
             if let PaneNodeKind::Split(split) = &parent_record.kind
                 && split.axis == axis
             {
-                return Some(parent);
+                let owns_edge = if toward_max {
+                    split.first == node_id
+                } else {
+                    split.second == node_id
+                };
+                if owns_edge {
+                    return Some(parent);
+                }
             }
             cursor = Some(parent);
         }
@@ -11768,6 +11780,91 @@ mod tests {
         assert!(matches!(
             PaneTree::from_snapshot(snap),
             Err(PaneModelError::ZeroPaneId)
+        ));
+    }
+
+    #[test]
+    fn edge_resize_in_three_pane_layout_selects_divider_matching_edge_side() {
+        // Root(1) = Horizontal(Split_AB(2) = Horizontal(A(3), B(4)), C(5))
+        let snap = PaneTreeSnapshot {
+            schema_version: PANE_TREE_SCHEMA_VERSION,
+            root: id(1),
+            next_id: id(6),
+            nodes: vec![
+                PaneNodeRecord::split(
+                    id(1),
+                    None,
+                    PaneSplit {
+                        axis: SplitAxis::Horizontal,
+                        ratio: PaneSplitRatio::new(2, 1).unwrap(),
+                        first: id(2),
+                        second: id(5),
+                    },
+                ),
+                PaneNodeRecord::split(
+                    id(2),
+                    Some(id(1)),
+                    PaneSplit {
+                        axis: SplitAxis::Horizontal,
+                        ratio: PaneSplitRatio::new(1, 1).unwrap(),
+                        first: id(3),
+                        second: id(4),
+                    },
+                ),
+                PaneNodeRecord::leaf(id(3), Some(id(2)), PaneLeaf::new("A")),
+                PaneNodeRecord::leaf(id(4), Some(id(2)), PaneLeaf::new("B")),
+                PaneNodeRecord::leaf(id(5), Some(id(1)), PaneLeaf::new("C")),
+            ],
+            extensions: Default::default(),
+        };
+        let tree = PaneTree::from_snapshot(snap).unwrap();
+        let layout = tree.solve_layout(Rect::new(0, 0, 90, 40)).unwrap();
+
+        let pressure = PanePressureSnapProfile {
+            strength_bps: 8_000,
+            hysteresis_bps: 250,
+        };
+
+        // Dragging B's Right edge must adjust Root(1) (divider between B and C), not Split_AB(2).
+        let right_plan = tree
+            .plan_edge_resize(
+                id(4),
+                &layout,
+                PaneResizeGrip::Right,
+                PanePointerPosition::new(70, 20),
+                pressure,
+            )
+            .expect("B right edge owns Root divider");
+        assert!(matches!(
+            right_plan.operations.as_slice(),
+            [PaneOperation::SetSplitRatio { split, .. }] if *split == id(1)
+        ));
+
+        // Dragging B's Left edge must adjust Split_AB(2) (divider between A and B).
+        let left_plan = tree
+            .plan_edge_resize(
+                id(4),
+                &layout,
+                PaneResizeGrip::Left,
+                PanePointerPosition::new(20, 20),
+                pressure,
+            )
+            .expect("B left edge owns Split_AB divider");
+        assert!(matches!(
+            left_plan.operations.as_slice(),
+            [PaneOperation::SetSplitRatio { split, .. }] if *split == id(2)
+        ));
+
+        // Dragging A's outer Left edge has no divider to its left and must fail with NoAxisSplit.
+        assert!(matches!(
+            tree.plan_edge_resize(
+                id(3),
+                &layout,
+                PaneResizeGrip::Left,
+                PanePointerPosition::new(5, 20),
+                pressure,
+            ),
+            Err(PaneEdgeResizePlanError::NoAxisSplit { .. })
         ));
     }
 }

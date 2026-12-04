@@ -130,6 +130,8 @@ pub struct BidiSegment {
     pub visual_to_logical: Vec<usize>,
     /// Inverse permutation: `logical_to_visual[logical_idx] == visual_idx`.
     pub logical_to_visual: Vec<usize>,
+    /// Resolved paragraph base direction (detected or forced).
+    base_dir: Direction,
 }
 
 impl BidiSegment {
@@ -149,11 +151,23 @@ impl BidiSegment {
                 runs: Vec::new(),
                 visual_to_logical: Vec::new(),
                 logical_to_visual: Vec::new(),
+                base_dir: base.unwrap_or(Direction::Ltr),
             };
         }
 
         let level_opt = direction_to_level(base);
         let bidi_info = BidiInfo::new(text, level_opt);
+        let base_dir = bidi_info
+            .paragraphs
+            .first()
+            .map(|p| {
+                if p.level.is_rtl() {
+                    Direction::Rtl
+                } else {
+                    Direction::Ltr
+                }
+            })
+            .unwrap_or_else(|| base.unwrap_or(Direction::Ltr));
 
         // Map byte-level levels to char-level levels. Each character's level
         // is taken from the level at its first byte offset.
@@ -169,6 +183,7 @@ impl BidiSegment {
             runs,
             visual_to_logical,
             logical_to_visual,
+            base_dir,
         }
     }
 
@@ -206,6 +221,7 @@ impl BidiSegment {
         if n == 0 {
             return 0;
         }
+        let logical = logical.min(n);
 
         let base_level = if self.base_direction() == Direction::Ltr {
             0
@@ -343,12 +359,7 @@ impl BidiSegment {
 
     /// The base paragraph direction detected or forced for this segment.
     pub fn base_direction(&self) -> Direction {
-        let min_level = self.levels.iter().map(|l| l.number()).min().unwrap_or(0);
-        if min_level % 2 == 1 {
-            Direction::Rtl
-        } else {
-            Direction::Ltr
-        }
+        self.base_dir
     }
 
     /// Get the character at a visual position.
@@ -1142,5 +1153,18 @@ mod tests {
                 proptest::prop_assert_eq!(l, i, "roundtrip failed for logical {} -> visual {} -> logical {}", i, v, l);
             }
         });
+    }
+
+    #[test]
+    fn forced_rtl_base_direction_and_out_of_bounds_cursor_clamp() {
+        let seg = BidiSegment::new("hello", Some(Direction::Rtl));
+        assert_eq!(seg.base_direction(), Direction::Rtl);
+        assert_eq!(seg.visual_cursor_pos(0), 5);
+        assert_eq!(seg.visual_cursor_pos(5), 0);
+        // Out-of-bounds logical indices must clamp instead of panicking.
+        assert_eq!(seg.visual_cursor_pos(99), 0);
+
+        let empty_rtl = BidiSegment::new("", Some(Direction::Rtl));
+        assert_eq!(empty_rtl.base_direction(), Direction::Rtl);
     }
 }

@@ -214,20 +214,22 @@ impl TextView {
     /// Scroll by a line delta (positive or negative).
     #[must_use]
     pub fn scroll_by_lines(&self, scroll_y: usize, delta: isize, viewport_height: usize) -> usize {
-        let next = (scroll_y as i64) + (delta as i64);
-        let next = if next < 0 { 0 } else { next as usize };
+        let next = scroll_y.saturating_add_signed(delta);
         self.clamp_scroll(next, viewport_height)
     }
 
     /// Scroll by a page delta (positive or negative).
     #[must_use]
     pub fn scroll_by_pages(&self, scroll_y: usize, pages: isize, viewport_height: usize) -> usize {
-        if viewport_height == 0 {
+        if viewport_height == 0 || pages == 0 {
             return self.clamp_scroll(scroll_y, viewport_height);
         }
-        let delta = (viewport_height as i64) * (pages as i64);
-        let next = (scroll_y as i64) + delta;
-        let next = if next < 0 { 0 } else { next as usize };
+        let magnitude = viewport_height.saturating_mul(pages.unsigned_abs());
+        let next = if pages > 0 {
+            scroll_y.saturating_add(magnitude)
+        } else {
+            scroll_y.saturating_sub(magnitude)
+        };
         self.clamp_scroll(next, viewport_height)
     }
 
@@ -701,5 +703,16 @@ mod tests {
     fn viewport_equality() {
         assert_eq!(Viewport::new(80, 24), Viewport::new(80, 24));
         assert_ne!(Viewport::new(80, 24), Viewport::new(120, 24));
+    }
+
+    #[test]
+    fn scroll_by_lines_and_pages_saturate_on_extreme_bounds() {
+        let view = TextView::new("a\nb\nc\nd\ne", 20, WrapMode::None);
+        assert_eq!(view.scroll_by_lines(usize::MAX, 0, 2), 3);
+        assert_eq!(view.scroll_by_lines(i64::MAX as usize, 1, 2), 3);
+        assert_eq!(view.scroll_by_lines(0, isize::MIN, 2), 0);
+        assert_eq!(view.scroll_by_pages(0, isize::MAX, 2), 3);
+        assert_eq!(view.scroll_by_pages(3, isize::MIN, 2), 0);
+        assert_eq!(view.scroll_by_pages(0, 1, usize::MAX), 0);
     }
 }

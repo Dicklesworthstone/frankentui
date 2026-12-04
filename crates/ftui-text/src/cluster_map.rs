@@ -255,7 +255,7 @@ impl ClusterMap {
     ///
     /// Returns `None` for empty maps or offsets past the end.
     pub fn byte_to_entry(&self, byte_offset: usize) -> Option<&ClusterEntry> {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() || byte_offset >= self.total_bytes as usize {
             return None;
         }
 
@@ -383,12 +383,16 @@ impl ClusterMap {
         let end_byte = if cell_end >= self.total_cells as usize {
             self.total_bytes as usize
         } else {
-            // Find the cluster containing the last included cell and use its
-            // byte_end as the exclusive bound. This ensures wide characters
-            // partially covered by the cell range are fully included.
-            match self.cell_to_entry(cell_end.saturating_sub(1)) {
-                Some(entry) => entry.byte_end as usize,
-                None => self.total_bytes as usize,
+            // Upper bound: last cluster starting before `cell_end`. This includes
+            // both any visible cluster preceded by zero-width clusters at
+            // `cell_end - 1` and any wide character partially covered by the range.
+            let idx = self
+                .entries
+                .partition_point(|e| (e.cell_start as usize) < cell_end);
+            if idx > 0 {
+                self.entries[idx - 1].byte_end as usize
+            } else {
+                0
             }
         };
 
@@ -1147,5 +1151,21 @@ mod tests {
 
         // Copy extraction over the ligature cluster preserves canonical text.
         assert_eq!(map.extract_text_for_cells(text, 0, 2), "fi");
+    }
+
+    #[test]
+    fn cell_range_includes_visible_cluster_after_zero_width_prefix() {
+        let text = "a\u{200B}bc";
+        let map = ClusterMap::from_text(text);
+        assert_eq!(map.extract_text_for_cells(text, 1, 2), "\u{200B}b");
+        assert_eq!(map.extract_text_for_cells(text, 0, 2), "a\u{200B}b");
+
+        let cjk = "世\u{200B}界x";
+        let cjk_map = ClusterMap::from_text(cjk);
+        assert_eq!(cjk_map.extract_text_for_cells(cjk, 2, 3), "\u{200B}界");
+        assert_eq!(cjk_map.extract_text_for_cells(cjk, 0, 2), "世");
+
+        // Large offsets past u32::MAX must return None rather than truncating.
+        assert!(map.byte_to_entry(usize::MAX).is_none());
     }
 }

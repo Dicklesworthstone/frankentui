@@ -342,7 +342,7 @@ impl MarkupParser {
             link_url: self.current_link.clone(),
         };
 
-        self.current_style = self.current_style.merge(&style_delta);
+        self.current_style = style_delta.merge(&self.current_style);
 
         self.style_stack.push(entry);
         Ok(())
@@ -373,7 +373,7 @@ impl MarkupParser {
         // `previous_style` so popping them later cannot resurrect the removed tag.
         for remaining in &mut self.style_stack[entry_idx..] {
             remaining.previous_style = self.current_style;
-            self.current_style = self.current_style.merge(&remaining.style_delta);
+            self.current_style = remaining.style_delta.merge(&self.current_style);
         }
 
         // Derive link state from remaining entries on the stack.
@@ -1391,5 +1391,19 @@ mod tests {
             "trailing text after closing all interleaved tags must have no style, got {:?}",
             last_span.style
         );
+    }
+
+    #[test]
+    fn nested_style_tags_override_outer_colors() {
+        let text = parse_markup("[fg=red]outer [fg=blue]inner[/fg] back[/fg]").unwrap();
+        let line = &text.lines()[0];
+        let spans = line.spans();
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].as_str(), "outer ");
+        assert_eq!(spans[0].style.unwrap().fg, Some(PackedRgba::rgb(255, 0, 0)));
+        assert_eq!(spans[1].as_str(), "inner");
+        assert_eq!(spans[1].style.unwrap().fg, Some(PackedRgba::rgb(0, 0, 255)));
+        assert_eq!(spans[2].as_str(), " back");
+        assert_eq!(spans[2].style.unwrap().fg, Some(PackedRgba::rgb(255, 0, 0)));
     }
 }
