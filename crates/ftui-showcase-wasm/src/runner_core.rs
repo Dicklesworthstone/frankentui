@@ -219,8 +219,9 @@ impl RunnerCore {
             high_contrast,
             forced_colors,
         );
-        self.inner.set_a11y_preferences(prefs);
         self.inner.model_mut().apply_host_a11y_preferences(prefs);
+        let effective = self.inner.model().runtime_a11y_preferences();
+        self.inner.set_a11y_preferences(effective);
         self.inner.request_redraw();
     }
 

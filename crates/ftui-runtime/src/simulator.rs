@@ -140,8 +140,10 @@ pub struct ProgramSimulator<M: Model> {
     errors: Vec<String>,
     /// Optional state registry for persistence integration.
     state_registry: Option<Arc<StateRegistry>>,
-    /// Locale context governing `frame.text_direction` (defaults to global).
+    /// Locale context governing `frame.text_direction` (isolated `"en"` by default).
     locale_context: LocaleContext,
+    /// Monotonic count of rendered frames (not reset by `clear_frames`).
+    frame_idx: u64,
     /// Opt-in, local accessibility channel. No builder is allocated when off.
     accessibility: Option<ScreenReaderPolicy>,
     /// Host accessibility preferences (reduced motion, high contrast, forced colors).
@@ -179,6 +181,7 @@ impl<M: Model> ProgramSimulator<M> {
             errors: Vec::new(),
             state_registry: None,
             locale_context: LocaleContext::new("en"),
+            frame_idx: 0,
             accessibility: None,
             a11y_preferences: AccessibilityPreferences::none(),
             a11y_tree: A11yTree::empty(),
@@ -604,7 +607,8 @@ impl<M: Model> ProgramSimulator<M> {
     /// and dispatches [`Model::on_accessibility`] when the tree changed.
     /// Returns a reference to the captured buffer.
     pub fn capture_frame(&mut self, width: u16, height: u16) -> &Buffer {
-        let rendered_frame_idx = self.frames.len() as u64;
+        let rendered_frame_idx = self.frame_idx;
+        self.frame_idx = self.frame_idx.wrapping_add(1);
         let mut a11y_builder = self.accessibility.map(|_| A11yTreeBuilder::new());
         let (rendered_buffer, a11y_order) = {
             let mut frame = Frame::new(width, height, &mut self.pool);
@@ -2666,6 +2670,7 @@ mod tests {
         struct A11yLocaleModel {
             directions: RefCell<Vec<TextDirection>>,
             callbacks: usize,
+            frame_indices: Vec<u64>,
             label: &'static str,
             saw_callback_msg: bool,
         }
@@ -2717,6 +2722,7 @@ mod tests {
 
             fn on_accessibility(&mut self, frame: AccessibilityFrame<'_>) -> Cmd<Self::Message> {
                 self.callbacks += 1;
+                self.frame_indices.push(frame.frame_idx);
                 assert_eq!(frame.tree.focused_id(), Some(1));
                 Cmd::msg(Msg::AckCallback)
             }
@@ -2725,6 +2731,7 @@ mod tests {
         let mut sim = ProgramSimulator::new(A11yLocaleModel {
             directions: RefCell::new(Vec::new()),
             callbacks: 0,
+            frame_indices: Vec::new(),
             label: "Save",
             saw_callback_msg: false,
         })
@@ -2748,12 +2755,14 @@ mod tests {
         sim.send(Msg::SetReducedMotion);
         assert!(sim.a11y_preferences().reduced_motion);
         sim.model_mut().label = "Saved";
+        sim.clear_frames();
         let _ = sim.capture_frame(20, 5);
         assert_eq!(
             *sim.model().directions.borrow(),
             vec![TextDirection::Rtl, TextDirection::Ltr]
         );
         assert_eq!(sim.model().callbacks, 2);
+        assert_eq!(sim.model().frame_indices, vec![0, 1]);
 
         // After shutdown/cancel, capturing a frame must not invoke on_accessibility.
         sim.cancel();

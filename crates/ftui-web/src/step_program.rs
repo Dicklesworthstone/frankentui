@@ -134,6 +134,7 @@ pub struct StepProgram<M: Model> {
     running: bool,
     initialized: bool,
     shutdown_called: bool,
+    handling_error: bool,
     dirty: bool,
     frame_idx: u64,
     tick_rate: Option<Duration>,
@@ -178,6 +179,7 @@ impl<M: Model> StepProgram<M> {
             running: true,
             initialized: false,
             shutdown_called: false,
+            handling_error: false,
             dirty: true,
             frame_idx: 0,
             tick_rate: None,
@@ -219,6 +221,7 @@ impl<M: Model> StepProgram<M> {
             running: true,
             initialized: false,
             shutdown_called: false,
+            handling_error: false,
             dirty: true,
             frame_idx: 0,
             tick_rate: None,
@@ -272,8 +275,11 @@ impl<M: Model> StepProgram<M> {
     pub fn set_locale(&mut self, locale: impl Into<Locale>) {
         let locale = locale.into();
         if self.uses_default_global_locale {
-            let changed = self.locale_context.current_locale() != locale;
-            self.locale_context = LocaleContext::new(locale);
+            let new_context = LocaleContext::new(locale);
+            let changed = self.locale_context.version() != self.locale_version
+                || new_context.current_locale() != self.locale_context.current_locale()
+                || new_context.direction() != self.locale_context.direction();
+            self.locale_context = new_context;
             self.uses_default_global_locale = false;
             self.locale_version = self.locale_context.version();
             if changed {
@@ -562,6 +568,9 @@ impl<M: Model> StepProgram<M> {
                     let cmd = self.model.update(msg);
                     self.dirty = true;
                     self.execute_cmd(cmd);
+                    if self.running {
+                        self.check_screen_transition();
+                    }
                 }
             }
         }
@@ -925,6 +934,9 @@ impl<M: Model> StepProgram<M> {
                     dropped: self.a11y_dropped,
                 });
                 self.execute_cmd(cmd);
+                if self.running {
+                    self.check_screen_transition();
+                }
             }
         }
         Ok(())
@@ -982,6 +994,16 @@ impl<M: Model> StepProgram<M> {
             };
             next = self.execute_one_cmd(cmd, &mut batches);
         }
+    }
+
+    fn invoke_error_hook(&mut self, msg: &str) {
+        if self.handling_error || self.shutdown_called {
+            return;
+        }
+        self.handling_error = true;
+        let cmd = self.model.on_error(msg);
+        self.execute_cmd(cmd);
+        self.handling_error = false;
     }
 
     /// Execute `cmd` for [`Self::execute_cmd`], returning the command to run
@@ -1045,7 +1067,7 @@ impl<M: Model> StepProgram<M> {
                 {
                     let msg = format!("state save failed: {error}");
                     let _ = self.backend.presenter_mut().write_log(&msg);
-                    return Some(self.model.on_error(&msg));
+                    self.invoke_error_hook(&msg);
                 }
             }
             Cmd::RestoreState => {
@@ -1057,7 +1079,7 @@ impl<M: Model> StepProgram<M> {
                         Err(error) => {
                             let msg = format!("state restore failed: {error}");
                             let _ = self.backend.presenter_mut().write_log(&msg);
-                            return Some(self.model.on_error(&msg));
+                            self.invoke_error_hook(&msg);
                         }
                     }
                 }
@@ -2545,6 +2567,68 @@ mod tests {
         assert_eq!(
             *prog_b.model().directions.borrow().last().unwrap(),
             b_initial_dir
+        );
+    }
+
+    #[test]
+    fn step_program_on_error_is_non_reentrant_on_failing_state_save() {
+        use ftui_runtime::state_persistence::{
+            StateRegistry, StorageBackend, StorageError, StorageResult, StoredEntry,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        struct FailingBackend;
+        impl StorageBackend for FailingBackend {
+            fn name(&self) -> &'static str {
+                "failing"
+            }
+            fn load_all(&self) -> StorageResult<HashMap<String, StoredEntry>> {
+                Err(StorageError::Io(std::io::Error::other(
+                    "simulated load failure",
+                )))
+            }
+            fn save_all(&self, _entries: &HashMap<String, StoredEntry>) -> StorageResult<()> {
+                Err(StorageError::Io(std::io::Error::other(
+                    "simulated save failure",
+                )))
+            }
+            fn clear(&self) -> StorageResult<()> {
+                Ok(())
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        struct RetryOnErrorModel {
+            error_calls: usize,
+        }
+
+        impl Model for RetryOnErrorModel {
+            type Message = Event;
+            fn init(&mut self) -> Cmd<Self::Message> {
+                Cmd::restore_state()
+            }
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                Cmd::none()
+            }
+            fn view(&self, _frame: &mut Frame) {}
+            fn on_error(&mut self, _error: &str) -> Cmd<Self::Message> {
+                self.error_calls += 1;
+                // Returning Cmd::restore_state() again must NOT re-enter on_error.
+                Cmd::restore_state()
+            }
+        }
+
+        let registry = Arc::new(StateRegistry::new(Box::new(FailingBackend)));
+        let mut prog =
+            StepProgram::new(RetryOnErrorModel { error_calls: 0 }, 20, 5).with_registry(registry);
+        prog.init().unwrap();
+        assert_eq!(
+            prog.model().error_calls,
+            1,
+            "re-entrant error during on_error must not cause infinite recursion"
         );
     }
 }

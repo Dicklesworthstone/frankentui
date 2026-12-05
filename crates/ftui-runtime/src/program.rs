@@ -5514,6 +5514,8 @@ pub struct Program<
     running: bool,
     /// Whether the model shutdown hook and runtime teardown have completed.
     shutdown_complete: bool,
+    /// Re-entrancy guard preventing recursive `Model::on_error` loops.
+    handling_error: bool,
     /// Current tick rate (if any).
     tick_rate: Option<Duration>,
     /// Total commands actually executed by the runtime.
@@ -5899,6 +5901,7 @@ impl<M: Model> Program<M, CrosstermEventSource, TerminalPresenter<Stdout>> {
             backend_features: initial_features,
             running: true,
             shutdown_complete: false,
+            handling_error: false,
             tick_rate: None,
             executed_cmd_count: 0,
             last_tick: Instant::now(),
@@ -6119,6 +6122,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             backend_features,
             running: true,
             shutdown_complete: false,
+            handling_error: false,
             tick_rate: None,
             executed_cmd_count: 0,
             last_tick: Instant::now(),
@@ -7514,15 +7518,21 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
 
     /// Invoke the model error hook and execute its recovery command.
     fn invoke_error_hook(&mut self, error: &str, during_lifecycle: bool) -> io::Result<()> {
+        if self.handling_error {
+            return Ok(());
+        }
+        self.handling_error = true;
         let cmd = {
             let _span = info_span!(crate::telemetry_schema::span::PROGRAM_ERROR, error).entered();
             self.model.on_error(error)
         };
-        if during_lifecycle {
+        let result = if during_lifecycle {
             self.execute_lifecycle_cmd(cmd)
         } else {
             self.execute_cmd(cmd)
-        }
+        };
+        self.handling_error = false;
+        result
     }
 
     /// Execute a lifecycle command even after the normal loop stopped.
@@ -13997,6 +14007,7 @@ mod tests {
             backend_features: initial_features,
             running: true,
             shutdown_complete: false,
+            handling_error: false,
             tick_rate: None,
             executed_cmd_count: 0,
             last_tick: Instant::now(),

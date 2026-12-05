@@ -557,6 +557,15 @@ impl MiniBar {
             self.colors.critical
         }
     }
+    fn push_a11y_if_visible(&self, area: Rect, frame: &mut Frame) {
+        if frame.a11y_enabled() && self.aria_label.is_some() {
+            let row = Rect::new(area.x, area.y, area.width, 1);
+            let visible = row.intersection(&frame.buffer.current_scissor());
+            if !visible.is_empty() {
+                frame.push_a11y_nodes(ftui_a11y::Accessible::accessibility_nodes(self, visible));
+            }
+        }
+    }
 }
 
 impl Widget for MiniBar {
@@ -574,10 +583,6 @@ impl Widget for MiniBar {
 
         if area.is_empty() {
             return;
-        }
-
-        if frame.a11y_enabled() && self.aria_label.is_some() {
-            frame.push_a11y_nodes(ftui_a11y::Accessible::accessibility_nodes(self, area));
         }
 
         let deg = frame.buffer.degradation;
@@ -618,6 +623,7 @@ impl Widget for MiniBar {
                         area.right(),
                     );
                 }
+                self.push_a11y_if_visible(area, frame);
             }
             return;
         }
@@ -654,6 +660,7 @@ impl Widget for MiniBar {
                     Style::default(),
                     area.right(),
                 );
+                self.push_a11y_if_visible(area, frame);
             }
             return;
         }
@@ -692,6 +699,7 @@ impl Widget for MiniBar {
                 area.right(),
             );
         }
+        self.push_a11y_if_visible(area, frame);
     }
 }
 
@@ -1684,5 +1692,44 @@ mod tests {
         assert_eq!(node.role, A11yRole::ProgressBar);
         assert_eq!(node.name.as_deref(), Some("CPU usage"));
         assert_eq!(node.state.value_text.as_deref(), Some("65%"));
+        assert_eq!(node.bounds, Rect::new(0, 0, 15, 1));
+
+        // Zero-width MiniBar without percent draws nothing and must not emit a11y.
+        let hidden = MiniBar::new(0.5, 0).aria_label("Hidden");
+        let mut builder_hidden = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(20, 3, &mut pool);
+            frame.set_a11y(&mut builder_hidden);
+            hidden.render(Rect::new(0, 0, 10, 2), &mut frame);
+            frame.finish_a11y();
+        }
+        assert_eq!(builder_hidden.build().node_count(), 0);
+
+        // Fully scissored-out MiniBar must not emit an off-screen a11y node.
+        let mut builder_clipped = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(20, 3, &mut pool);
+            frame.set_a11y(&mut builder_clipped);
+            frame.buffer.push_scissor(Rect::new(0, 2, 20, 1));
+            bar.render(Rect::new(0, 0, 15, 2), &mut frame);
+            frame.buffer.pop_scissor();
+            frame.finish_a11y();
+        }
+        assert_eq!(builder_clipped.build().node_count(), 0);
+
+        // Tall area clamps emitted bounds to the single rendered row.
+        let mut builder_row = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(20, 4, &mut pool);
+            frame.set_a11y(&mut builder_row);
+            bar.render(Rect::new(1, 1, 12, 3), &mut frame);
+            frame.finish_a11y();
+        }
+        let row_tree = builder_row.build();
+        assert_eq!(row_tree.node_count(), 1);
+        assert_eq!(
+            row_tree.nodes().next().unwrap().bounds,
+            Rect::new(1, 1, 12, 1)
+        );
     }
 }

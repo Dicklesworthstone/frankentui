@@ -3021,6 +3021,8 @@ pub struct AppModel {
     pub a11y: theme::A11ySettings,
     /// Host `forced-colors: active` preference reported by browser/platform.
     host_forced_colors: bool,
+    /// Last host accessibility preference snapshot received from the platform.
+    last_host_a11y_prefs: Option<ftui_runtime::AccessibilityPreferences>,
     /// Whether the accessibility panel is visible.
     pub a11y_panel_visible: bool,
     /// Base theme before accessibility overrides.
@@ -3135,6 +3137,7 @@ impl AppModel {
             mouse_capture_policy: MouseCapturePolicy::Auto,
             a11y: theme::A11ySettings::default(),
             host_forced_colors: false,
+            last_host_a11y_prefs: None,
             a11y_panel_visible: false,
             base_theme,
             stylesheet,
@@ -4212,7 +4215,10 @@ impl AppModel {
             AppMsg::ToggleHighContrast => {
                 self.a11y.high_contrast = !self.a11y.high_contrast;
                 if self.a11y.high_contrast {
-                    self.base_theme = theme::current_theme();
+                    let active_theme = theme::current_theme();
+                    if active_theme != theme::ThemeId::HighContrast {
+                        self.base_theme = active_theme;
+                    }
                 }
                 self.apply_a11y_settings();
                 let state = if self.a11y.high_contrast { "on" } else { "off" };
@@ -6285,7 +6291,7 @@ impl AppModel {
     }
 
     /// Convert the showcase's accessibility toggles into runtime host preferences.
-    const fn runtime_a11y_preferences(&self) -> ftui_runtime::AccessibilityPreferences {
+    pub const fn runtime_a11y_preferences(&self) -> ftui_runtime::AccessibilityPreferences {
         ftui_runtime::AccessibilityPreferences {
             reduced_motion: self.a11y.reduced_motion,
             high_contrast: self.a11y.high_contrast,
@@ -6295,10 +6301,42 @@ impl AppModel {
 
     /// Apply host accessibility preferences (e.g. from browser media queries in
     /// WASM) into the showcase's accessibility settings, theme, and motion scale.
+    ///
+    /// After the initial host report, only dimensions that changed relative to
+    /// the previous host snapshot overwrite local `AccessibilityPanel` settings,
+    /// preserving manual user overrides on unchanged dimensions.
     pub fn apply_host_a11y_preferences(&mut self, prefs: ftui_runtime::AccessibilityPreferences) {
+        let prev = self.last_host_a11y_prefs;
+        self.last_host_a11y_prefs = Some(prefs);
         self.host_forced_colors = prefs.forced_colors;
-        self.a11y.reduced_motion = prefs.reduced_motion;
-        self.a11y.high_contrast = prefs.high_contrast || prefs.forced_colors;
+        let next_host_hc = prefs.high_contrast || prefs.forced_colors;
+        match prev {
+            None => {
+                if !self.a11y.high_contrast && next_host_hc {
+                    let active_theme = theme::current_theme();
+                    if active_theme != theme::ThemeId::HighContrast {
+                        self.base_theme = active_theme;
+                    }
+                }
+                self.a11y.reduced_motion = prefs.reduced_motion;
+                self.a11y.high_contrast = next_host_hc;
+            }
+            Some(prev) => {
+                if prefs.reduced_motion != prev.reduced_motion {
+                    self.a11y.reduced_motion = prefs.reduced_motion;
+                }
+                let prev_host_hc = prev.high_contrast || prev.forced_colors;
+                if next_host_hc != prev_host_hc {
+                    if !self.a11y.high_contrast && next_host_hc {
+                        let active_theme = theme::current_theme();
+                        if active_theme != theme::ThemeId::HighContrast {
+                            self.base_theme = active_theme;
+                        }
+                    }
+                    self.a11y.high_contrast = next_host_hc;
+                }
+            }
+        }
         self.apply_a11y_settings();
     }
 
@@ -11714,6 +11752,27 @@ mod tests {
                 high_contrast: true,
                 forced_colors: true,
             }
+        );
+
+        // Clearing host forced-colors restores base_theme.
+        app.apply_host_a11y_preferences(ftui_runtime::AccessibilityPreferences::none());
+        assert!(!app.a11y.reduced_motion);
+        assert!(!app.a11y.high_contrast);
+        assert_eq!(theme::current_theme(), theme::ThemeId::CyberpunkAurora);
+
+        // Manual high-contrast override via AccessibilityPanel must survive an
+        // unrelated host reduced-motion toggle.
+        app.update(AppMsg::ToggleHighContrast);
+        assert!(app.a11y.high_contrast);
+        app.apply_host_a11y_preferences(ftui_runtime::AccessibilityPreferences {
+            reduced_motion: true,
+            high_contrast: false,
+            forced_colors: false,
+        });
+        assert!(app.a11y.reduced_motion);
+        assert!(
+            app.a11y.high_contrast,
+            "unchanged host contrast flag must not clobber manual high-contrast override"
         );
     }
 
