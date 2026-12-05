@@ -669,7 +669,7 @@ fn apply_latex_fallbacks(text: &str) -> String {
                     replacement,
                     &result[full_end..]
                 );
-                search_start = abs_start + replacement.len();
+                search_start = abs_start;
                 continue;
             }
         }
@@ -689,7 +689,7 @@ fn apply_latex_fallbacks(text: &str) -> String {
                 replacement,
                 &result[abs_start + 7 + end..]
             );
-            search_start = abs_start + replacement.len();
+            search_start = abs_start;
         } else {
             search_start = abs_start + 6;
         }
@@ -1303,6 +1303,11 @@ struct RenderState<'t> {
     current_footnote_lines: Vec<Line>,
     /// Table state (if currently parsing a table).
     table_state: Option<TableState>,
+    /// Inline HTML state for split `<kbd>`, `<sub>`, and `<sup>` tags.
+    in_kbd: bool,
+    kbd_buffer: String,
+    in_sub: bool,
+    in_sup: bool,
 }
 
 #[cfg(feature = "diagram")]
@@ -1344,6 +1349,10 @@ impl<'t> RenderState<'t> {
             current_footnote: None,
             current_footnote_lines: Vec::new(),
             table_state: None,
+            in_kbd: false,
+            kbd_buffer: String::new(),
+            in_sub: false,
+            in_sup: false,
         }
     }
 
@@ -1517,6 +1526,8 @@ impl<'t> RenderState<'t> {
             }
             TagEnd::Item => {
                 self.flush_line();
+                self.pending_list_prefix = false;
+                self.pending_task_marker = None;
             }
             TagEnd::FootnoteDefinition => {
                 self.style_stack.pop();
@@ -1580,22 +1591,16 @@ impl<'t> RenderState<'t> {
         }
     }
 
-    fn text(&mut self, text: &str) {
-        if self.in_code_block {
-            self.code_block_lines.push(text.to_string());
-            return;
-        }
-
+    fn prepare_inline_content(&mut self) {
         self.push_blockquote_prefix_if_needed();
 
-        // Handle deferred list item prefix
-        // Task markers take precedence over bullet points
+        // Handle deferred list item prefix.
+        // Task markers take precedence over bullet points.
         if self.pending_list_prefix {
             self.pending_list_prefix = false;
             let indent = "  ".repeat(self.list_stack.len().saturating_sub(1));
 
             if let Some(checked) = self.pending_task_marker.take() {
-                // Task list item - use checkbox instead of bullet
                 let (marker, style) = if checked {
                     ("✓ ", self.theme.task_done)
                 } else {
@@ -1604,7 +1609,6 @@ impl<'t> RenderState<'t> {
                 self.current_spans
                     .push(Span::styled(format!("{indent}{marker}"), style));
             } else {
-                // Regular list item - use bullet
                 let prefix = self.list_prefix();
                 self.current_spans.push(Span::styled(
                     format!("{indent}{prefix}"),
@@ -1612,7 +1616,6 @@ impl<'t> RenderState<'t> {
                 ));
             }
         } else if let Some(checked) = self.pending_task_marker.take() {
-            // Task marker without pending prefix (shouldn't happen normally)
             let indent = "  ".repeat(self.list_stack.len().saturating_sub(1));
             let (marker, style) = if checked {
                 ("✓ ", self.theme.task_done)
@@ -1622,10 +1625,30 @@ impl<'t> RenderState<'t> {
             self.current_spans
                 .push(Span::styled(format!("{indent}{marker}"), style));
         }
+    }
+
+    fn text(&mut self, text: &str) {
+        if self.in_code_block {
+            self.code_block_lines.push(text.to_string());
+            return;
+        }
+
+        self.prepare_inline_content();
+
+        if self.in_kbd {
+            self.kbd_buffer.push_str(text);
+            return;
+        }
 
         let style = self.current_style();
         let link = self.current_link();
-        let content = text.to_string();
+        let content = if self.in_sub {
+            to_unicode_subscript(text)
+        } else if self.in_sup {
+            to_unicode_superscript(text)
+        } else {
+            text.to_string()
+        };
 
         let mut span = match style {
             Some(s) => Span::styled(content, s),
@@ -1657,6 +1680,7 @@ impl<'t> RenderState<'t> {
     }
 
     fn inline_code(&mut self, code: &str) {
+        self.prepare_inline_content();
         let mut span = Span::styled(format!("`{code}`"), self.theme.code_inline);
         if let Some(url) = self.current_link() {
             span = span.link(url);
@@ -1690,12 +1714,14 @@ impl<'t> RenderState<'t> {
     }
 
     fn footnote_reference(&mut self, label: &str) {
+        self.prepare_inline_content();
         let reference = format!("[^{label}]");
         self.current_spans
             .push(Span::styled(reference, self.theme.footnote_ref));
     }
 
     fn inline_math(&mut self, latex: &str) {
+        self.prepare_inline_content();
         let unicode = cached_latex_to_unicode(self.math_cache, latex);
         self.current_spans
             .push(Span::styled(unicode, self.theme.math_inline));
@@ -1735,10 +1761,11 @@ impl<'t> RenderState<'t> {
             return;
         }
 
-        // Keyboard key styling
+        // Keyboard key styling (supports both single-chunk and pulldown-cmark
+        // split `InlineHtml("<kbd>")` / `Text` / `InlineHtml("</kbd>")` streams).
         if let Some(start_pos) = html_lower.find("<kbd>") {
-            // Extract content between <kbd> and </kbd> if on same line
             if let Some(end_rel) = html_lower[start_pos..].find("</kbd>") {
+                self.prepare_inline_content();
                 let end_pos = start_pos + end_rel;
                 let content = &html[start_pos + 5..end_pos];
                 let styled = format!("[{content}]");
@@ -1746,6 +1773,21 @@ impl<'t> RenderState<'t> {
                     .push(Span::styled(styled, self.theme.code_inline));
                 return;
             }
+            if html_trimmed == "<kbd>" {
+                self.prepare_inline_content();
+                self.in_kbd = true;
+                self.kbd_buffer.clear();
+                return;
+            }
+        }
+        if html_trimmed == "</kbd>" {
+            if self.in_kbd {
+                self.in_kbd = false;
+                let content = std::mem::take(&mut self.kbd_buffer);
+                self.current_spans
+                    .push(Span::styled(format!("[{content}]"), self.theme.code_inline));
+            }
+            return;
         }
 
         // Details/Summary - show as collapsible indicator
@@ -1812,36 +1854,58 @@ impl<'t> RenderState<'t> {
             if let Some(text) = alt_text
                 && !text.is_empty()
             {
+                self.prepare_inline_content();
                 self.current_spans
                     .push(Span::styled(format!("[{text}]"), self.theme.emphasis));
                 return;
             }
 
             // Fallback: show [image]
+            self.prepare_inline_content();
             self.current_spans
                 .push(Span::styled(String::from("[image]"), self.theme.emphasis));
             return;
         }
 
         // Subscript - convert to Unicode subscript if possible
-        if let Some(start_pos) = html_lower.find("<sub>")
-            && let Some(end_rel) = html_lower[start_pos..].find("</sub>")
-        {
-            let end_pos = start_pos + end_rel;
-            let content = &html[start_pos + 5..end_pos];
-            let subscript = to_unicode_subscript(content);
-            self.current_spans.push(Span::raw(subscript));
+        if let Some(start_pos) = html_lower.find("<sub>") {
+            if let Some(end_rel) = html_lower[start_pos..].find("</sub>") {
+                self.prepare_inline_content();
+                let end_pos = start_pos + end_rel;
+                let content = &html[start_pos + 5..end_pos];
+                let subscript = to_unicode_subscript(content);
+                self.current_spans.push(Span::raw(subscript));
+                return;
+            }
+            if html_trimmed == "<sub>" {
+                self.prepare_inline_content();
+                self.in_sub = true;
+                return;
+            }
+        }
+        if html_trimmed == "</sub>" {
+            self.in_sub = false;
             return;
         }
 
         // Superscript - convert to Unicode superscript if possible
-        if let Some(start_pos) = html_lower.find("<sup>")
-            && let Some(end_rel) = html_lower[start_pos..].find("</sup>")
-        {
-            let end_pos = start_pos + end_rel;
-            let content = &html[start_pos + 5..end_pos];
-            let superscript = to_unicode_superscript(content);
-            self.current_spans.push(Span::raw(superscript));
+        if let Some(start_pos) = html_lower.find("<sup>") {
+            if let Some(end_rel) = html_lower[start_pos..].find("</sup>") {
+                self.prepare_inline_content();
+                let end_pos = start_pos + end_rel;
+                let content = &html[start_pos + 5..end_pos];
+                let superscript = to_unicode_superscript(content);
+                self.current_spans.push(Span::raw(superscript));
+                return;
+            }
+            if html_trimmed == "<sup>" {
+                self.prepare_inline_content();
+                self.in_sup = true;
+                return;
+            }
+        }
+        if html_trimmed == "</sup>" {
+            self.in_sup = false;
         }
 
         // Other HTML is ignored in terminal output
@@ -2217,6 +2281,16 @@ impl<'t> RenderState<'t> {
     }
 
     fn flush_line(&mut self) {
+        if self.in_kbd {
+            self.in_kbd = false;
+            let content = std::mem::take(&mut self.kbd_buffer);
+            if !content.is_empty() {
+                self.current_spans
+                    .push(Span::styled(format!("[{content}]"), self.theme.code_inline));
+            }
+        }
+        self.in_sub = false;
+        self.in_sup = false;
         if self.in_table() {
             return;
         }
