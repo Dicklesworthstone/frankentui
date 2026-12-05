@@ -2764,4 +2764,20 @@ mod tests {
         assert_eq!(flags[1], LineFlag::HardNewline);
         assert_eq!(flags[2], LineFlag::HardNewline);
     }
+
+    #[test]
+    fn extract_text_preserves_soft_wrapped_trailing_space_and_clamps_before_ordering() {
+        let mut grid = Grid::new(6, 2);
+        for (x, ch) in "hello ".chars().enumerate() {
+            grid.cell_mut(x as u16, 0).unwrap().ch = ch;
+        }
+        grid.set_line_flag(0, LineFlag::SoftWrap);
+        for (x, ch) in "world".chars().enumerate() {
+            grid.cell_mut(x as u16, 1).unwrap().ch = ch;
+        }
+        assert_eq!(grid.extract_text(0, 0, 4, 1), "hello world");
+
+        // Out-of-bounds y clamped onto the same final row must still order x ascending.
+        assert_eq!(grid.extract_text(4, 1, 1, 99), "orld");
+    }
 }

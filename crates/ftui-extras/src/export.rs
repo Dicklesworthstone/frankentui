@@ -1852,4 +1852,16 @@ mod tests {
         assert!(svg.contains("&quot;"));
         assert!(svg.contains("&lt;script&gt;"));
     }
+
+    #[test]
+    fn svg_exporter_sets_white_default_text_fill_for_dark_background() {
+        let mut buf = Buffer::new(5, 1);
+        let pool = GraphemePool::new();
+        buf.set(0, 0, Cell::from_char('H').with_fg(PackedRgba::WHITE));
+        let svg = SvgExporter::default().export(&buf, &pool);
+        assert!(
+            svg.contains("fill=\"#ffffff\""),
+            "default SVG text group must set white fill so white text is visible on black bg: {svg}"
+        );
+    }
 }

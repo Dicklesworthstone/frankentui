@@ -4105,4 +4105,25 @@ The time complexity is **O(2^n)** which can be improved with memoization."#;
         assert_eq!(rendered, "│漢字│");
         assert_eq!(display_width(&rendered), 6);
     }
+
+    #[test]
+    fn inline_code_math_and_html_preserve_list_and_blockquote_prefixes() {
+        let renderer = MarkdownRenderer::new(MarkdownTheme::default());
+
+        let list_code = plain(&renderer.render("- `alpha`\n- $x^2$\n- [ ] `task`"));
+        assert!(list_code.contains("• `alpha`"), "got: {list_code:?}");
+        assert!(list_code.contains("☐ `task`"), "got: {list_code:?}");
+
+        let quote_code = plain(&renderer.render("> `quoted`"));
+        assert!(quote_code.contains("│ `quoted`"), "got: {quote_code:?}");
+
+        let nested_math = apply_latex_fallbacks(r"\frac{\frac{a}{b}}{c} + \sqrt{\sqrt{x}}");
+        assert_eq!(nested_math, "a/b/c + √√x");
+
+        let inline_html =
+            plain(&renderer.render("Press <kbd>Ctrl</kbd>, H<sub>2</sub>O, x<sup>2</sup>"));
+        assert!(inline_html.contains("[Ctrl]"), "got: {inline_html:?}");
+        assert!(inline_html.contains("H₂O"), "got: {inline_html:?}");
+        assert!(inline_html.contains("x²"), "got: {inline_html:?}");
+    }
 }

@@ -396,9 +396,7 @@ impl PaneAccessibilityPreferences {
         if !self.large_target {
             return base;
         }
-        let scaled = (u32::from(base) * 3)
-            .div_ceil(2)
-            .min(u32::from(u16::MAX)) as u16;
+        let scaled = (u32::from(base) * 3).div_ceil(2).min(u32::from(u16::MAX)) as u16;
         scaled.max(base.saturating_add(1))
     }
 }
@@ -1721,5 +1719,17 @@ mod tests {
         // Offering None does not disturb state.
         announcer.offer(None);
         assert!(announcer.take().is_none());
+    }
+
+    #[test]
+    fn enlarge_target_is_monotonic_and_saturates_for_large_bases() {
+        let prefs = PaneAccessibilityPreferences {
+            large_target: true,
+            ..PaneAccessibilityPreferences::default()
+        };
+        assert_eq!(prefs.enlarge_target(43_690), 65_535);
+        assert_eq!(prefs.enlarge_target(43_691), u16::MAX);
+        assert_eq!(prefs.enlarge_target(60_000), u16::MAX);
+        assert_eq!(prefs.enlarge_target(u16::MAX), u16::MAX);
     }
 }

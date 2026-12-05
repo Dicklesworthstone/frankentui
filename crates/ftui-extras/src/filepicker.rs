@@ -1197,4 +1197,17 @@ mod tests {
         let cell = frame.buffer.get(0, 0).unwrap();
         assert_eq!(cell.content.as_char(), Some('/'));
     }
+
+    #[test]
+    fn extension_filter_rejects_extensionless_and_dotfile_names() {
+        let filter = FilePickerFilter {
+            allowed_extensions: vec!["rs".into()],
+            show_hidden: true,
+        };
+        assert!(filter.matches(&FileEntry::new("main.rs", FileKind::File)));
+        assert!(filter.matches(&FileEntry::new("lib.RS", FileKind::File)));
+        assert!(!filter.matches(&FileEntry::new("rs", FileKind::File)));
+        assert!(!filter.matches(&FileEntry::new(".rs", FileKind::File)));
+        assert!(!filter.matches(&FileEntry::new("Makefile", FileKind::File)));
+    }
 }

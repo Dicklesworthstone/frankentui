@@ -1261,4 +1261,52 @@ mod tests {
             "cursor must not leak to un-offset frame coordinates (2, 1)"
         );
     }
+
+    #[test]
+    fn wide_cjk_chars_preserved_in_grid_and_scrollback_without_pua_corruption() {
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let widget = TerminalEmulator::new().show_cursor(false);
+        let mut state = TerminalEmulatorState::with_scrollback(8, 2, 10);
+        state.terminal_mut().put_char('漢');
+        state.terminal_mut().put_char('字');
+        state.terminal_mut().put_char('A');
+        // Push row 0 into scrollback and write another wide char on active grid.
+        state.terminal_mut().scroll_up(1);
+        state.terminal_mut().move_cursor(0, 0);
+        state.terminal_mut().put_char('中');
+        state.terminal_mut().put_char('B');
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(8, 2, &mut pool);
+        let area = Rect::new(0, 0, 8, 2);
+        StatefulWidget::render(&widget, area, &mut frame, &mut state);
+
+        assert_eq!(
+            frame.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('中')
+        );
+        assert!(frame.buffer.get(1, 0).unwrap().is_continuation());
+        assert_eq!(frame.buffer.get(2, 0).unwrap().content.as_char(), Some('B'));
+
+        // Now scroll up to verify scrollback wide-char preservation too, plus saturating scroll.
+        state.scroll_up(usize::MAX);
+        assert_eq!(state.scroll_offset, 1);
+        let mut sb_frame = Frame::new(8, 2, &mut pool);
+        StatefulWidget::render(&widget, area, &mut sb_frame, &mut state);
+        assert_eq!(
+            sb_frame.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('漢')
+        );
+        assert!(sb_frame.buffer.get(1, 0).unwrap().is_continuation());
+        assert_eq!(
+            sb_frame.buffer.get(2, 0).unwrap().content.as_char(),
+            Some('字')
+        );
+        assert!(sb_frame.buffer.get(3, 0).unwrap().is_continuation());
+        assert_eq!(
+            sb_frame.buffer.get(4, 0).unwrap().content.as_char(),
+            Some('A')
+        );
+    }
 }

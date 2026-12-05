@@ -2240,4 +2240,74 @@ mod tests {
             PersistentApplyStrategy::Rebuild
         );
     }
+
+    #[test]
+    fn try_from_snapshot_rejects_missing_duplicate_and_cyclic_nodes() {
+        let valid = build_demo().to_snapshot();
+        assert!(VersionedPaneTree::try_from_snapshot(&valid).is_ok());
+
+        // Missing root
+        let mut missing_root = valid.clone();
+        missing_root.root = PaneId::new(999).unwrap();
+        assert!(matches!(
+            VersionedPaneTree::try_from_snapshot(&missing_root),
+            Err(PaneModelError::MissingRoot { .. })
+        ));
+
+        // Duplicate node ID
+        let mut dup = valid.clone();
+        dup.nodes.push(dup.nodes[0].clone());
+        assert!(matches!(
+            VersionedPaneTree::try_from_snapshot(&dup),
+            Err(PaneModelError::DuplicateNodeId { .. })
+        ));
+
+        // Cyclic split graph (node 1 -> node 2 -> node 1)
+        let id1 = PaneId::new(1).unwrap();
+        let id2 = PaneId::new(2).unwrap();
+        let id3 = PaneId::new(3).unwrap();
+        let cycle = PaneTreeSnapshot {
+            schema_version: PANE_TREE_SCHEMA_VERSION,
+            root: id1,
+            next_id: PaneId::new(4).unwrap(),
+            nodes: vec![
+                PaneNodeRecord {
+                    id: id1,
+                    parent: None,
+                    constraints: PaneConstraints::default(),
+                    kind: PaneNodeKind::Split(PaneSplit {
+                        axis: SplitAxis::Horizontal,
+                        ratio: PaneSplitRatio::new(1, 2).unwrap(),
+                        first: id2,
+                        second: id3,
+                    }),
+                    extensions: BTreeMap::new(),
+                },
+                PaneNodeRecord {
+                    id: id2,
+                    parent: Some(id1),
+                    constraints: PaneConstraints::default(),
+                    kind: PaneNodeKind::Split(PaneSplit {
+                        axis: SplitAxis::Vertical,
+                        ratio: PaneSplitRatio::new(1, 2).unwrap(),
+                        first: id1,
+                        second: id3,
+                    }),
+                    extensions: BTreeMap::new(),
+                },
+                PaneNodeRecord {
+                    id: id3,
+                    parent: Some(id1),
+                    constraints: PaneConstraints::default(),
+                    kind: PaneNodeKind::Leaf(PaneLeaf::new("leaf")),
+                    extensions: BTreeMap::new(),
+                },
+            ],
+            extensions: BTreeMap::new(),
+        };
+        assert!(matches!(
+            VersionedPaneTree::try_from_snapshot(&cycle),
+            Err(PaneModelError::CycleDetected { .. })
+        ));
+    }
 }
