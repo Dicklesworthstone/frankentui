@@ -520,15 +520,13 @@ fn kill_tmux_session(session_name: &str) {
 /// finalized/killed on early `?` returns or unwinds unless already finalized.
 struct TmuxObserverGuard {
     artifacts: Option<TmuxObserveArtifacts>,
-    keep_open: bool,
     finalized: bool,
 }
 
 impl TmuxObserverGuard {
-    fn new(artifacts: Option<TmuxObserveArtifacts>, keep_open: bool) -> Self {
+    fn new(artifacts: Option<TmuxObserveArtifacts>) -> Self {
         Self {
             artifacts,
-            keep_open,
             finalized: false,
         }
     }
@@ -537,17 +535,19 @@ impl TmuxObserverGuard {
         self.artifacts.as_ref()
     }
 
-    fn finalize(&mut self) {
+    fn finalize(&mut self, keep_open: bool) {
         if !self.finalized {
             self.finalized = true;
-            finalize_tmux_observer(self.artifacts.as_ref(), self.keep_open);
+            finalize_tmux_observer(self.artifacts.as_ref(), keep_open);
         }
     }
 }
 
 impl Drop for TmuxObserverGuard {
     fn drop(&mut self) {
-        self.finalize();
+        // On early `?` return, error, or unwind, always kill the observer
+        // session even if `--tmux-keep-open` was requested for normal capture.
+        self.finalize(false);
     }
 }
 
@@ -2385,10 +2385,7 @@ pub fn run_capture(args: CaptureArgs) -> Result<()> {
         None
     };
 
-    let mut tmux_observer = TmuxObserverGuard::new(
-        start_tmux_observer(&cfg, &run_dir, &ui)?,
-        cfg.tmux_keep_open,
-    );
+    let mut tmux_observer = TmuxObserverGuard::new(start_tmux_observer(&cfg, &run_dir, &ui)?);
     if tmux_observer.as_ref().is_some() {
         let observed_server_cmd =
             capture_server_command(&cfg, tmux_observer.as_ref(), &database_url, &storage_root);
@@ -2514,7 +2511,7 @@ pub fn run_capture(args: CaptureArgs) -> Result<()> {
         Ok(outcome) => outcome,
         Err(error) => {
             cancel_seed_demo_thread(seed_thread.take());
-            tmux_observer.finalize();
+            tmux_observer.finalize(false);
             return Err(error);
         }
     };
@@ -2529,7 +2526,7 @@ pub fn run_capture(args: CaptureArgs) -> Result<()> {
     let vhs_docker_log = vhs_outcome.vhs_docker_log;
     let vhs_docker_supervision = vhs_outcome.vhs_docker_supervision;
 
-    tmux_observer.finalize();
+    tmux_observer.finalize(cfg.tmux_keep_open);
 
     // Preserve the pre-refactor success-path semantics: once capture finishes
     // normally, wait for any in-flight seed-demo work to complete instead of
@@ -4403,6 +4400,35 @@ mod tests {
         assert_eq!(artifacts.session_name, session_name);
         assert!(artifacts.session_file.exists());
         super::finalize_tmux_observer(Some(&artifacts), false);
+
+        // 3b. Dropping TmuxObserverGuard without explicit finalize always kills
+        // the live tmux session (fail-closed cleanup on early `?` returns).
+        let drop_session_name = format!("capture-drop-{}", std::process::id());
+        let mut drop_cfg = super::ResolvedCaptureConfig::defaults("analytics-empty");
+        drop_cfg.project_dir = temp.path().to_path_buf();
+        drop_cfg.observe = super::ObserveMode::Tmux;
+        drop_cfg.tmux_keep_open = true;
+        drop_cfg.tmux_session_name = Some(drop_session_name.clone());
+        drop_cfg.app_command = Some("sleep 5".to_string());
+        {
+            let guard = super::TmuxObserverGuard::new(
+                super::start_tmux_observer(&drop_cfg, &run_dir, &ui).expect("start drop observer"),
+            );
+            assert!(guard.as_ref().is_some());
+        }
+        let still_alive = std::process::Command::new("tmux")
+            .args([
+                "has-session",
+                "-t",
+                &super::tmux_session_target(&drop_session_name),
+            ])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert!(
+            !still_alive,
+            "dropping TmuxObserverGuard must kill session even when tmux_keep_open was set"
+        );
 
         // 4. build_docker_mounts with non-existent run_root and legacy binary parent
         let mut docker_cfg = super::ResolvedCaptureConfig::defaults("analytics-empty");

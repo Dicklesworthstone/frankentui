@@ -672,18 +672,7 @@ impl SandboxEnforcer {
                 .any(|pattern| glob_match(pattern, path))
     }
 
-    fn resolved_read_path(path: &Path) -> Option<String> {
-        let resolved = fs::canonicalize(path).ok()?;
-        let resolved_str = resolved.to_string_lossy().to_string();
-        let path_str = path.to_string_lossy();
-        if resolved_str == path_str {
-            None
-        } else {
-            Some(resolved_str)
-        }
-    }
-
-    fn resolved_write_path(path: &Path) -> Result<Option<String>, String> {
+    fn resolve_fs_path(path: &Path) -> Result<Option<String>, String> {
         use std::collections::VecDeque;
         use std::path::Component;
 
@@ -776,7 +765,7 @@ impl SandboxEnforcer {
                             missing_depth = 1;
                         }
                         Err(err) => {
-                            return Err(format!("unable to inspect write path metadata: {err}"));
+                            return Err(format!("unable to inspect path metadata: {err}"));
                         }
                     }
                 }
@@ -828,35 +817,47 @@ impl SandboxEnforcer {
             return Err(Box::new(v));
         }
 
-        if let Some(resolved_path) = Self::resolved_read_path(path) {
-            if let Some(pattern) = self.read_deny_pattern(&resolved_path) {
+        match Self::resolve_fs_path(path) {
+            Ok(Some(resolved_path)) if resolved_path != path_str => {
+                if let Some(pattern) = self.read_deny_pattern(&resolved_path) {
+                    let v = SandboxViolation::new(
+                        ViolationKind::FsReadDenied,
+                        format!(
+                            "read resolves to denied path by pattern '{pattern}': {path_str} -> {resolved_path}"
+                        ),
+                    )
+                    .with_path(path_str.clone());
+                    self.audit.record_violation("fs", &v);
+                    return Err(Box::new(v));
+                }
+
+                if !self.read_allowed(&resolved_path) {
+                    let v = SandboxViolation::new(
+                        ViolationKind::FsReadDenied,
+                        format!("read resolves outside allow list: {path_str} -> {resolved_path}"),
+                    )
+                    .with_path(path_str.clone());
+                    self.audit.record_violation("fs", &v);
+                    return Err(Box::new(v));
+                }
+
+                self.audit.record(
+                    "fs",
+                    "allow",
+                    &format!("read: {path_str} -> {resolved_path}"),
+                );
+                return Ok(());
+            }
+            Err(reason) => {
                 let v = SandboxViolation::new(
                     ViolationKind::FsReadDenied,
-                    format!(
-                        "read resolves to denied path by pattern '{pattern}': {path_str} -> {resolved_path}"
-                    ),
+                    format!("read path resolution failed ({reason}): {path_str}"),
                 )
                 .with_path(path_str.clone());
                 self.audit.record_violation("fs", &v);
                 return Err(Box::new(v));
             }
-
-            if !self.read_allowed(&resolved_path) {
-                let v = SandboxViolation::new(
-                    ViolationKind::FsReadDenied,
-                    format!("read resolves outside allow list: {path_str} -> {resolved_path}"),
-                )
-                .with_path(path_str.clone());
-                self.audit.record_violation("fs", &v);
-                return Err(Box::new(v));
-            }
-
-            self.audit.record(
-                "fs",
-                "allow",
-                &format!("read: {path_str} -> {resolved_path}"),
-            );
-            return Ok(());
+            Ok(_) => {}
         }
 
         self.audit
@@ -901,7 +902,7 @@ impl SandboxEnforcer {
             return Err(Box::new(v));
         }
 
-        match Self::resolved_write_path(path) {
+        match Self::resolve_fs_path(path) {
             Ok(Some(resolved_path))
                 if resolved_path != path_str && !self.write_allowed(&resolved_path) =>
             {
@@ -1957,6 +1958,32 @@ mod tests {
             .check_read(&snapshot_dir.join("escape.txt"))
             .expect_err("symlink escape should be denied");
         assert_eq!(error.kind, ViolationKind::FsReadDenied);
+
+        // Dangling symlink pointing outside the allowed prefix must also fail closed.
+        symlink(
+            outside_dir.join("missing.txt"),
+            snapshot_dir.join("dangling.txt"),
+        )
+        .unwrap();
+        let dangling_err = enforcer
+            .check_read(&snapshot_dir.join("dangling.txt"))
+            .expect_err("dangling symlink read escape should be denied");
+        assert_eq!(dangling_err.kind, ViolationKind::FsReadDenied);
+
+        // Symlinked parent with a missing child must fail closed too.
+        symlink(&outside_dir, snapshot_dir.join("outside_dir")).unwrap();
+        let missing_child_err = enforcer
+            .check_read(&snapshot_dir.join("outside_dir/future.txt"))
+            .expect_err("symlinked parent read escape should be denied");
+        assert_eq!(missing_child_err.kind, ViolationKind::FsReadDenied);
+
+        // Symlink cycle must fail closed with FsReadDenied.
+        symlink(snapshot_dir.join("loop_b"), snapshot_dir.join("loop_a")).unwrap();
+        symlink(snapshot_dir.join("loop_a"), snapshot_dir.join("loop_b")).unwrap();
+        let loop_err = enforcer
+            .check_read(&snapshot_dir.join("loop_a"))
+            .expect_err("symlink loop read should be denied");
+        assert_eq!(loop_err.kind, ViolationKind::FsReadDenied);
     }
 
     #[cfg(unix)]
