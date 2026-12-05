@@ -169,20 +169,45 @@ impl VersionedPaneTree {
         Self::from_snapshot(&tree.to_snapshot())
     }
 
-    /// Build a versioned tree from a canonical snapshot.
-    #[must_use]
-    pub fn from_snapshot(snapshot: &PaneTreeSnapshot) -> Self {
+    /// Build a versioned tree from a canonical snapshot, validating structure
+    /// without panicking on missing, duplicate, or cyclic node references.
+    pub fn try_from_snapshot(snapshot: &PaneTreeSnapshot) -> Result<Self, PaneModelError> {
         let mut records: BTreeMap<PaneId, &PaneNodeRecord> = BTreeMap::new();
         for record in &snapshot.nodes {
-            let _ = records.insert(record.id, record);
+            if records.insert(record.id, record).is_some() {
+                return Err(PaneModelError::DuplicateNodeId { node_id: record.id });
+            }
         }
-        let root = build_persistent(&records, snapshot.root);
-        Self {
+        if !records.contains_key(&snapshot.root) {
+            return Err(PaneModelError::MissingRoot {
+                root: snapshot.root,
+            });
+        }
+        let mut visiting = HashSet::new();
+        let mut seen_parent = BTreeMap::new();
+        let root = build_persistent_checked(
+            &records,
+            snapshot.root,
+            None,
+            &mut visiting,
+            &mut seen_parent,
+        )?;
+        Ok(Self {
             schema_version: snapshot.schema_version,
             root,
             next_id: snapshot.next_id,
             extensions: snapshot.extensions.clone(),
-        }
+        })
+    }
+
+    /// Build a versioned tree from a canonical snapshot.
+    ///
+    /// # Panics
+    /// Panics if `snapshot` is malformed (missing/duplicate/cyclic ids).
+    /// Prefer [`Self::try_from_snapshot`] for untrusted snapshots.
+    #[must_use]
+    pub fn from_snapshot(snapshot: &PaneTreeSnapshot) -> Self {
+        Self::try_from_snapshot(snapshot).expect("snapshot references only valid acyclic ids")
     }
 
     /// Root node of this version.
@@ -1126,31 +1151,85 @@ fn replace_two(
     }
 }
 
-fn build_persistent(
+fn build_persistent_checked(
     records: &BTreeMap<PaneId, &PaneNodeRecord>,
     id: PaneId,
-) -> Arc<PersistentNode> {
-    let record = records
-        .get(&id)
-        .copied()
-        .expect("snapshot references only existing ids");
-    match &record.kind {
+    parent: Option<PaneId>,
+    visiting: &mut HashSet<PaneId>,
+    seen_parent: &mut BTreeMap<PaneId, PaneId>,
+) -> Result<Arc<PersistentNode>, PaneModelError> {
+    if !visiting.insert(id) {
+        return Err(PaneModelError::CycleDetected { node_id: id });
+    }
+    if let Some(parent_id) = parent
+        && let Some(&first_parent) = seen_parent.get(&id)
+    {
+        visiting.remove(&id);
+        return Err(PaneModelError::MultipleParents {
+            child: id,
+            first_parent,
+            second_parent: parent_id,
+        });
+    }
+    let Some(&record) = records.get(&id) else {
+        visiting.remove(&id);
+        return Err(match parent {
+            Some(parent_id) => PaneModelError::MissingChild {
+                parent: parent_id,
+                child: id,
+            },
+            None => PaneModelError::MissingRoot { root: id },
+        });
+    };
+    if let Some(parent_id) = parent {
+        seen_parent.insert(id, parent_id);
+    }
+    let node = match &record.kind {
         PaneNodeKind::Leaf(leaf) => Arc::new(PersistentNode::Leaf {
             id: record.id,
             constraints: record.constraints,
             node_extensions: record.extensions.clone(),
             leaf: leaf.clone(),
         }),
-        PaneNodeKind::Split(split) => Arc::new(PersistentNode::Split {
-            id: record.id,
-            constraints: record.constraints,
-            node_extensions: record.extensions.clone(),
-            axis: split.axis,
-            ratio: split.ratio,
-            first: build_persistent(records, split.first),
-            second: build_persistent(records, split.second),
-        }),
-    }
+        PaneNodeKind::Split(split) => {
+            if split.first == record.id || split.second == record.id {
+                visiting.remove(&id);
+                return Err(PaneModelError::SelfReferentialSplit { node_id: record.id });
+            }
+            if split.first == split.second {
+                visiting.remove(&id);
+                return Err(PaneModelError::DuplicateSplitChildren {
+                    node_id: record.id,
+                    child: split.first,
+                });
+            }
+            let first = build_persistent_checked(
+                records,
+                split.first,
+                Some(record.id),
+                visiting,
+                seen_parent,
+            )?;
+            let second = build_persistent_checked(
+                records,
+                split.second,
+                Some(record.id),
+                visiting,
+                seen_parent,
+            )?;
+            Arc::new(PersistentNode::Split {
+                id: record.id,
+                constraints: record.constraints,
+                node_extensions: record.extensions.clone(),
+                axis: split.axis,
+                ratio: split.ratio,
+                first,
+                second,
+            })
+        }
+    };
+    visiting.remove(&id);
+    Ok(node)
 }
 
 fn flatten_persistent(
