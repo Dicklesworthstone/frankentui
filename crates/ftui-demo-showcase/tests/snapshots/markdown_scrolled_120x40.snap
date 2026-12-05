@@ -8,33 +8,33 @@
 │┃ Information note with rich emphasis. │ │                                       │ ╰──────────────────────────────────╯
 │                                       │ │                                       │                                     
 │?? TIP                                 │ │                                       │ ╭─────────Unicode Showcase─────────╮
-│┃ Use Tab and Shift+Tab to navigate.   │ │                                       │ │Text         │Type         │Cells │
-│                                       │ │                                       │ │Hello        │ASCII        │5     │
-│⚠  WARNING                             │ │                                       │ │????????     │CJK          │8     │
-│┃ Unsafe mode is forbidden in this     │ │                                       │ │??????????   │Hiragana     │10    │
-│┃ project.                             │ │                                       │ │??????       │Emoji        │6     │
-│                                       │ │                                       │ │café         │Latin+accent │4     │
-│Task Lists + Links                     │ │                                       │ │α β γ δ      │Greek        │7     │
-│✓ Inline mode + scrollback             │ │                                       │ │→ ← ↑ ↓      │Arrows       │7     │
-│✓ Deterministic output                 │ │                                       │ ╰──────────────────────────────────╯
-│☐ Time-travel diff heatmap             │ │                                       │                                     
-│☐ Conformal frame-time predictor       │ │                                       │ ╭─────Wrap: Word | Align: Left─────╮
-│                                       │ │                                       │ │w: cycle wrap | a: cycle alignment│
-│Link: https://example.com              │ │                                       │ │The quick brown fox jumps over the│
-│                                       │ │                                       │ │lazy dog.                         │
-│Code Blocks                            │ │                                       │ │Supercalifragilisticexpialidocious│
-│                                       │ │                                       │ │is quite a long word that tests   │
-│─── rust ───                           │ │                                       │ │character-level wrapping behavior.│
-│  #[derive(Debug, Clone)]              │ │                                       │ │???????? contains CJK characters  │
-│  pub enum Strategy { Full, DirtyRows, │ │                                       │ │that are double-width. ?? Ferris  │
-│Redraw }                               │ │                                       │ │says hello!                       │
+│┃ Use [Tab] and [Shift+Tab] to         │ │                                       │ │Text         │Type         │Cells │
+│┃ navigate.                            │ │                                       │ │Hello        │ASCII        │5     │
+│                                       │ │                                       │ │????????     │CJK          │8     │
+│⚠  WARNING                             │ │                                       │ │??????????   │Hiragana     │10    │
+│┃ Unsafe mode is forbidden in this     │ │                                       │ │??????       │Emoji        │6     │
+│┃ project.                             │ │                                       │ │café         │Latin+accent │4     │
+│                                       │ │                                       │ │α β γ δ      │Greek        │7     │
+│Task Lists + Links                     │ │                                       │ │→ ← ↑ ↓      │Arrows       │7     │
+│✓ Inline mode + scrollback             │ │                                       │ ╰──────────────────────────────────╯
+│✓ Deterministic output                 │ │                                       │                                     
+│☐ Time-travel diff heatmap             │ │                                       │ ╭─────Wrap: Word | Align: Left─────╮
+│☐ Conformal frame-time predictor       │ │                                       │ │w: cycle wrap | a: cycle alignment│
+│                                       │ │                                       │ │The quick brown fox jumps over the│
+│Link: https://example.com              │ │                                       │ │lazy dog.                         │
+│                                       │ │                                       │ │Supercalifragilisticexpialidocious│
+│Code Blocks                            │ │                                       │ │is quite a long word that tests   │
+│                                       │ │                                       │ │character-level wrapping behavior.│
+│─── rust ───                           │ │                                       │ │???????? contains CJK characters  │
+│  #[derive(Debug, Clone)]              │ │                                       │ │that are double-width. ?? Ferris  │
+│  pub enum Strategy { Full, DirtyRows, │ │                                       │ │says hello!                       │
+│Redraw }                               │ │                                       │ │                                  │
 │                                       │ │                                       │ │                                  │
 │  pub fn choose(costs: &[f64; 3]) ->   │ │                                       │ │                                  │
 │Strategy {                             │ │                                       │ │                                  │
 │      let (idx, _) =                   │ │                                       │ │                                  │
-│costs.iter().enumerate().min_by(|a, b| │ │                                       │ │                                  │
-│a.1.total_cmp(b.1)).unwrap();          │ │  [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]│ │                                  │
-│      match idx { 0 => Strategy::Full, │ │  Detection: 0 indicators | Uncertain  │ │                                  │
-│1 => Strategy::DirtyRows, _ =>         │ │  Confidence: 0% | Chars: 0/2955       │ │                                  │
-│Strategy::Redraw }                     │ │  Space: play/pause | r: restart | f: t│ │                                  │
+│costs.iter().enumerate().min_by(|a, b| │ │  [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░]│ │                                  │
+│a.1.total_cmp(b.1)).unwrap();          │ │  Detection: 0 indicators | Uncertain  │ │                                  │
+│      match idx { 0 => Strategy::Full, │ │  Confidence: 0% | Chars: 0/2955       │ │                                  │
+│1 => Strategy::DirtyRows, _ =>         │ │  Space: play/pause | r: restart | f: t│ │                                  │
 ╰───────────────────────────────────────╯ ╰───────────────────────────────────────╯ ╰──────────────────────────────────╯

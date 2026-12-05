@@ -7,16 +7,16 @@
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│> [App] Quit  Exit the application            │              ││
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [View] Toggle Help  Show or hide the keyboa…│re::event::Eve││
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [View] Cycle Theme  Switch to the next colo…│e Explorer    ││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [View] Toggle Debug Overlay  Show or hide t…│──────────────╯│
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [Input] Toggle Mouse Capture  Enable or dis…│nfo───────────╮│
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [View] Toggle Performance HUD  Show or hide…│NAL FPS:0     ││
-││Click → Visual│  [View] Toggle Widget Bounds Overlay  Show o…│formance      ││
-│╰──────────────│  [View] Toggle Explainability Cockpit  Show …│──────────────╯│
-│╭Text FX · 2-Up│  [View] Toggle Sinkhorn Morph Transitions    │treaming… 0%─╮ │
-││Sample 1 of 3 ╰──────────────────────────────────────────────╯             │ │
-││1 · None · S1    ││ INFO  00:02   CPU spike dete││                         │ │
-││2 · FadeIn · S2  ⋮│                             ⋮│                         │ │
-││                 ││                             ││                         │ │
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [Edit] Undo Last Action  Undo the most rece…│──────────────╯│
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [Edit] Redo Last Action  Redo the most rece…│nfo───────────╮│
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [View] Toggle Debug Overlay  Show or hide t…│NAL FPS:0     ││
+││Click → Visual│  [Input] Toggle Mouse Capture  Enable or dis…│formance      ││
+│╰──────────────│  [Accessibility] Toggle Reduced Motion       │──────────────╯│
+│╭Text FX · 2-Up│  [View] Toggle Performance HUD  Show or hide…│treaming… 0%─╮ │
+││Sample 1 of 3 │  [Accessibility] Toggle Large Text Mode      │             │ │
+││1 · None · S1 │  [Accessibility] Toggle High Contrast Mode   │             │ │
+││2 · FadeIn · S│  [Accessibility] Toggle Accessibility Panel  │             │ │
+││              ╰──────────────────────────────────────────────╯             │ │
 ││drag panes in das││Click → Action Timeline      ││Click → Markdown         │ │
 │╰─────────────────│╰─────────────────────────────│╰─────────────────────────╯ │
 │g:charts c:code e:fx m:md | drag bottom dividers: resize | 1-9:screens | t:the│

@@ -9,16 +9,16 @@
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││OUT ▁│> [App] Quit  Exit the application                                    │       ││            │││
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││EPS 7│  [View] Toggle Help  Show or hide the keyboard shortcuts overlay     │       ││            │││
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Cycle Theme  Switch to the next color theme                  │       ││            │││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Edit] Undo Last Action  Undo the most recent reversible edit (Ctrl…│       ││            │││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Edit] Redo Last Action  Redo the most recently undone edit (Ctrl+Y)│       ││            │││
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Debug Overlay  Show or hide the debug information pan…│       ││            │││
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Input] Toggle Mouse Capture  Enable or disable terminal mouse repo…│       ││            │││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Performance HUD  Show or hide the performance metrics…│       ││            │││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Widget Bounds Overlay  Show or hide widget bounding b…│       ││            │││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Explainability Cockpit  Show diff/resize/budget decis…│       ■│            │││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Sinkhorn Morph Transitions  Enable or disable optimal…│■■───────────■■■──────││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     ╰──────────────────────────────────────────────────────────────────────╯ane-3──■╭──7 pane-4──╮││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││                        ││}                       ││NET ░░░░░░   8%│  ││            ■│            │││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││                        ││                        ││FRM         n/a│  ││ 14x14  @90 ■│ 14x14  @10 │││
-││Click → Visual ││Click → Data Viz        ││Click → Code Explorer   ││Click → Perform│  ││            ││            │││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Accessibility] Toggle Reduced Motion  Reduce or restore showcase a…│       ■│            │││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Performance HUD  Show or hide the performance metrics…│■■───────────■■■──────││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Accessibility] Toggle Large Text Mode  Toggle spacious high-readab…│ane-3──■╭──7 pane-4──╮││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Accessibility] Toggle High Contrast Mode  Switch high-contrast acc…│       ■│            │││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Accessibility] Toggle Accessibility Panel  Show or hide the access…│4  @90 ■│ 14x14  @10 │││
+││Click → Visual ││Click╰──────────────────────────────────────────────────────────────────────╯       ││            │││
 │╰───────────────╯╰────────────────────────╯╰────────────────────────╯╰───────────────╯  ││            ││            │││
 │╭Text FX · 3-Up (1/2│╭────────────Activity────────────│╭─Markdown · Streaming… 0%──╮    ││            ││            │││
 ││Sample 1 of 3 · 3-U││SEV TIME  COMP  MESSAGE         ││▌                          │    ││            ││            │││

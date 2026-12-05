@@ -10,12 +10,12 @@
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [Tour] Inline Mode  Inline mode story and s…│──────────────╯│
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [View] Toggle Help  Show or hide the keyboa…│nfo───────────╮│
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│  [View] Cycle Theme  Switch to the next colo…│NAL FPS:0     ││
-││Click → Visual│  [View] Toggle Debug Overlay  Show or hide t…│formance      ││
-│╰──────────────│  [Input] Toggle Mouse Capture  Enable or dis…│──────────────╯│
-│╭Text FX · 2-Up│  [View] Toggle Performance HUD  Show or hide…│treaming… 0%─╮ │
-││Sample 1 of 3 │  [View] Toggle Widget Bounds Overlay  Show o…│             │ │
-││1 · None · S1 │  [View] Toggle Explainability Cockpit  Show …│             │ │
-││2 · FadeIn · S│  [View] Toggle Sinkhorn Morph Transitions    │             │ │
+││Click → Visual│  [Edit] Undo Last Action  Undo the most rece…│formance      ││
+│╰──────────────│  [Edit] Redo Last Action  Redo the most rece…│──────────────╯│
+│╭Text FX · 2-Up│  [View] Toggle Debug Overlay  Show or hide t…│treaming… 0%─╮ │
+││Sample 1 of 3 │  [Input] Toggle Mouse Capture  Enable or dis…│             │ │
+││1 · None · S1 │  [Accessibility] Toggle Reduced Motion       │             │ │
+││2 · FadeIn · S│  [View] Toggle Performance HUD  Show or hide…│             │ │
 ││              ╰──────────────────────────────────────────────╯             │ │
 ││drag panes in das││Click → Action Timeline      ││Click → Markdown         │ │
 │╰─────────────────│╰─────────────────────────────│╰─────────────────────────╯ │

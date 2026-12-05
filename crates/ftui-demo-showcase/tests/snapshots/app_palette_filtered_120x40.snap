@@ -12,12 +12,12 @@
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Tour] Inline Mode  Inline mode story and scrollback preservation.  │       ││            │││
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Help  Show or hide the keyboard shortcuts overlay     │       ││            │││
 ││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Cycle Theme  Switch to the next color theme                  │       ││            │││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Debug Overlay  Show or hide the debug information pan…│       ││            │││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Input] Toggle Mouse Capture  Enable or disable terminal mouse repo…│       ■│            │││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Performance HUD  Show or hide the performance metrics…│■■───────────■■■──────││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Widget Bounds Overlay  Show or hide widget bounding b…│ane-3──■╭──7 pane-4──╮││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Explainability Cockpit  Show diff/resize/budget decis…│       ■│            │││
-││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Sinkhorn Morph Transitions  Enable or disable optimal…│4  @90 ■│ 14x14  @10 │││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Edit] Undo Last Action  Undo the most recent reversible edit (Ctrl…│       ││            │││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Edit] Redo Last Action  Redo the most recently undone edit (Ctrl+Y)│       ■│            │││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Debug Overlay  Show or hide the debug information pan…│■■───────────■■■──────││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Input] Toggle Mouse Capture  Enable or disable terminal mouse repo…│ane-3──■╭──7 pane-4──╮││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [Accessibility] Toggle Reduced Motion  Reduce or restore showcase a…│       ■│            │││
+││⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿││     │  [View] Toggle Performance HUD  Show or hide the performance metrics…│4  @90 ■│ 14x14  @10 │││
 ││Click → Visual ││Click╰──────────────────────────────────────────────────────────────────────╯       ││            │││
 │╰───────────────╯╰────────────────────────╯╰────────────────────────╯╰───────────────╯  ││            ││            │││
 │╭Text FX · 3-Up (1/2│╭────────────Activity────────────│╭─Markdown · Streaming… 0%──╮    ││            ││            │││
