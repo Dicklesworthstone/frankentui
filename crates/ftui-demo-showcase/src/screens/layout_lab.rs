@@ -721,6 +721,38 @@ impl Screen for LayoutLab {
         matches!(key, '1'..='5' | 'm')
     }
 
+    fn can_undo(&self) -> bool {
+        self.pane_timeline.timeline().cursor > 0
+    }
+
+    fn can_redo(&self) -> bool {
+        let timeline = self.pane_timeline.timeline();
+        timeline.cursor < timeline.entries.len()
+    }
+
+    fn next_undo_description(&self) -> Option<&str> {
+        self.can_undo().then_some("Pane layout")
+    }
+
+    fn undo(&mut self) -> bool {
+        let before = self.pane_timeline.timeline().cursor;
+        if before == 0 {
+            return false;
+        }
+        self.pane_undo();
+        self.pane_timeline.timeline().cursor != before
+    }
+
+    fn redo(&mut self) -> bool {
+        let timeline = self.pane_timeline.timeline();
+        let before = timeline.cursor;
+        if before >= timeline.entries.len() {
+            return false;
+        }
+        self.pane_redo();
+        self.pane_timeline.timeline().cursor != before
+    }
+
     fn keybindings(&self) -> Vec<HelpEntry> {
         vec![
             HelpEntry {

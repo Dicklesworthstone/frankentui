@@ -392,6 +392,14 @@ impl KanbanBoard {
         false
     }
 
+    /// True when `(x, y)` sits on a draggable card.
+    #[must_use]
+    pub fn is_drag_handle_hit(&self, x: u16, y: u16) -> bool {
+        self.hit_test_column(x, y)
+            .and_then(|col_idx| self.hit_test_card(col_idx, y))
+            .is_some()
+    }
+
     /// Returns true if a mouse drag is currently active.
     pub fn is_dragging(&self) -> bool {
         self.mouse_drag.is_some()

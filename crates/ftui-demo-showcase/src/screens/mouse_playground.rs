@@ -806,6 +806,12 @@ impl MousePlayground {
         }
     }
 
+    /// True when `(x, y)` lies inside the interactive hit-test/gesture grid.
+    #[must_use]
+    pub fn is_drag_handle_hit(&self, x: u16, y: u16) -> bool {
+        self.last_grid_area.get().contains(x, y)
+    }
+
     /// Hit test against last rendered grid area.
     fn hit_test(&self, x: u16, y: u16) -> Option<u64> {
         let grid_area = self.last_grid_area.get();

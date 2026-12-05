@@ -989,7 +989,7 @@ and proper Unicode handling throughout.
     /// undo, redo, or clipboard paste) without moving the user's cursor.
     fn sync_search_results_after_edit(&mut self) {
         let query = self.search_input.value().to_string();
-        if query.is_empty() || (!self.search_visible && self.search_results.is_empty()) {
+        if query.is_empty() {
             self.search_results.clear();
             self.current_match = None;
             return;
@@ -1017,7 +1017,8 @@ and proper Unicode handling throughout.
             return;
         };
 
-        // Convert byte offset to line/grapheme/visual column position safely.
+        // Convert byte offset to line/grapheme/visual column position safely,
+        // preserving exact byte offsets for both LF and CRLF line endings.
         let text = self.editor.text();
         let target_byte = result.range.start.min(text.len());
         let mut line = 0;
@@ -1025,9 +1026,13 @@ and proper Unicode handling throughout.
         let mut visual_col = 0;
         let mut byte = 0;
 
-        for (line_idx, line_text) in text.lines().enumerate() {
-            let line_end = byte + line_text.len();
-            if target_byte <= line_end {
+        for (line_idx, raw_line) in text.split_inclusive('\n').enumerate() {
+            let line_text = raw_line
+                .strip_suffix("\r\n")
+                .or_else(|| raw_line.strip_suffix('\n'))
+                .unwrap_or(raw_line);
+            let next_byte = byte + raw_line.len();
+            if target_byte < next_byte || next_byte == text.len() {
                 line = line_idx;
                 let mut offset_in_line = target_byte.saturating_sub(byte).min(line_text.len());
                 while offset_in_line > 0 && !line_text.is_char_boundary(offset_in_line) {
@@ -1038,7 +1043,7 @@ and proper Unicode handling throughout.
                 visual_col = ftui_text::display_width(prefix);
                 break;
             }
-            byte = line_end + 1; // +1 for newline
+            byte = next_byte;
         }
 
         // Set cursor position
@@ -1092,15 +1097,18 @@ and proper Unicode handling throughout.
             return;
         };
 
+        let query = self.search_input.value().to_string();
         let replacement = self.replace_input.value().to_string();
         let text = self.editor.text();
-        if result.range.start > result.range.end
+        if query.is_empty()
+            || result.range.start > result.range.end
             || result.range.end > text.len()
             || !text.is_char_boundary(result.range.start)
             || !text.is_char_boundary(result.range.end)
+            || !text[result.range.start..result.range.end].eq_ignore_ascii_case(&query)
         {
             // Cached match offsets are stale relative to the current document;
-            // refresh cleanly instead of panicking on an out-of-bounds slice.
+            // refresh cleanly instead of splicing unrelated text or panicking.
             self.do_search();
             return;
         }
@@ -2742,5 +2750,30 @@ mod tests {
         assert_eq!(cursor.line, 0);
         assert_eq!(cursor.grapheme, 2);
         assert_eq!(cursor.visual_col, 4);
+
+        // CRLF line endings must not drift subsequent line match columns.
+        screen.editor.set_text("line1\r\nline2\r\nabc target");
+        screen.search_input.set_value("target");
+        screen.do_search();
+        assert_eq!(screen.search_results.len(), 1);
+        let crlf_cursor = screen.editor.cursor();
+        assert_eq!(crlf_cursor.line, 2);
+        assert_eq!(crlf_cursor.grapheme, 4);
+        assert_eq!(crlf_cursor.visual_col, 4);
+
+        // In-bounds stale slice whose content no longer matches the query must
+        // refresh instead of overwriting unrelated text.
+        screen.editor.set_text("line1\r\nline2\r\nabc OTHER!");
+        screen.replace_input.set_value("REPL");
+        screen.replace_current();
+        assert_eq!(screen.editor.text(), "line1\r\nline2\r\nabc OTHER!");
+        assert!(screen.search_results.is_empty());
+
+        // Closing the search panel after matches become empty and then restoring
+        // matching text must re-populate search_results on sync.
+        screen.search_visible = false;
+        screen.editor.set_text("restored target");
+        screen.sync_search_results_after_edit();
+        assert_eq!(screen.search_results.len(), 1);
     }
 }

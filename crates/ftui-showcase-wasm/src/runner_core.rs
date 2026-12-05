@@ -214,13 +214,14 @@ impl RunnerCore {
         high_contrast: bool,
         forced_colors: bool,
     ) {
-        self.inner.set_a11y_preferences(
-            ftui_web::step_program::AccessibilityPreferences::from_media_queries(
-                reduced_motion,
-                high_contrast,
-                forced_colors,
-            ),
+        let prefs = ftui_web::step_program::AccessibilityPreferences::from_media_queries(
+            reduced_motion,
+            high_contrast,
+            forced_colors,
         );
+        self.inner.set_a11y_preferences(prefs);
+        self.inner.model_mut().apply_host_a11y_preferences(prefs);
+        self.inner.request_redraw();
     }
 
     /// Active host accessibility preferences.
@@ -2328,7 +2329,13 @@ mod tests {
 
     #[test]
     fn accessibility_preferences_update_runner_state() {
+        let _render_lock = ftui_demo_showcase::theme::ScopedRenderLock::new(
+            ftui_demo_showcase::theme::ThemeId::CyberpunkAurora,
+            false,
+            1.0,
+        );
         let mut runner = RunnerCore::new(80, 24);
+        runner.init();
         assert_eq!(
             runner.accessibility_preferences(),
             ftui_web::step_program::AccessibilityPreferences::none()
@@ -2338,5 +2345,12 @@ mod tests {
         assert!(prefs.reduced_motion);
         assert!(prefs.forced_colors);
         assert!(prefs.contrast_profile().high_contrast);
+        assert!(runner.inner.model().a11y.reduced_motion);
+        assert!(runner.inner.model().a11y.high_contrast);
+        let step = runner.step();
+        assert!(
+            step.rendered,
+            "updating host accessibility preferences must schedule a redraw"
+        );
     }
 }

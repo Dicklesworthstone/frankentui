@@ -397,6 +397,7 @@ export async function mountShowcase({
   cols: explicitCols = 0,
   rows: explicitRows = 0,
   frames: maxFrames = 0,
+  accessibility = true,
   RunnerClass = null,
 } = {}) {
   if (!container) {
@@ -445,6 +446,10 @@ export async function mountShowcase({
 
   let destroyed = false;
   const runner = new ShowcaseRunner(geometry.cols, geometry.rows);
+
+  if (accessibility && typeof runner.setAccessibilityEnabled === "function") {
+    runner.setAccessibilityEnabled(true);
+  }
 
   const mediaCleanups = [];
   if (

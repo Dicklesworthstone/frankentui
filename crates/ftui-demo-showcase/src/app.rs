@@ -938,6 +938,14 @@ impl<T> LazyScreen<T> {
         f(guard.as_mut().expect("screen state should be initialized"))
     }
 
+    fn with_existing<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&T) -> R,
+    {
+        let guard = self.state.borrow();
+        guard.as_ref().map(f)
+    }
+
     fn with_existing_mut<F, R>(&self, f: F) -> Option<R>
     where
         F: FnOnce(&mut T) -> R,
@@ -1631,6 +1639,7 @@ impl ScreenStates {
         self.markdown_rich_text.apply_theme();
         self.advanced_text_editor.apply_theme();
         self.markdown_live_editor.apply_theme();
+        self.drag_drop.apply_theme();
         self.theme_studio.apply_theme();
     }
 
@@ -3010,6 +3019,8 @@ pub struct AppModel {
     pub mouse_capture_policy: MouseCapturePolicy,
     /// Accessibility settings (high contrast, reduced motion, large text).
     pub a11y: theme::A11ySettings,
+    /// Host `forced-colors: active` preference reported by browser/platform.
+    host_forced_colors: bool,
     /// Whether the accessibility panel is visible.
     pub a11y_panel_visible: bool,
     /// Base theme before accessibility overrides.
@@ -3123,6 +3134,7 @@ impl AppModel {
             mouse_capture_enabled: true,
             mouse_capture_policy: MouseCapturePolicy::Auto,
             a11y: theme::A11ySettings::default(),
+            host_forced_colors: false,
             a11y_panel_visible: false,
             base_theme,
             stylesheet,
@@ -5393,6 +5405,14 @@ impl AppModel {
         match self.display_screen() {
             ScreenId::Dashboard => self.screens.dashboard.is_splitter_hit(x, y),
             ScreenId::LayoutLab => self.screens.layout_lab.is_splitter_hit(x, y),
+            ScreenId::LayoutInspector => self.screens.layout_inspector.is_splitter_hit(x, y),
+            ScreenId::KanbanBoard => self.screens.kanban_board.is_drag_handle_hit(x, y),
+            ScreenId::SnapshotPlayer => self
+                .screens
+                .snapshot_player
+                .with_existing(|screen| screen.is_drag_handle_hit(x, y))
+                .unwrap_or(false),
+            ScreenId::MousePlayground => self.screens.mouse_playground.is_drag_handle_hit(x, y),
             _ => false,
         }
     }
@@ -5414,6 +5434,16 @@ impl AppModel {
                 self.screens.kanban_board.can_undo(),
                 self.screens.kanban_board.can_redo(),
                 self.screens.kanban_board.next_undo_description(),
+            ),
+            ScreenId::MarkdownLiveEditor => (
+                self.screens.markdown_live_editor.can_undo(),
+                self.screens.markdown_live_editor.can_redo(),
+                self.screens.markdown_live_editor.next_undo_description(),
+            ),
+            ScreenId::LayoutLab => (
+                self.screens.layout_lab.can_undo(),
+                self.screens.layout_lab.can_redo(),
+                self.screens.layout_lab.next_undo_description(),
             ),
             _ => (
                 self.history.can_undo(),
@@ -5932,6 +5962,14 @@ impl AppModel {
                 UndoAction::Undo => self.screens.kanban_board.undo(),
                 UndoAction::Redo => self.screens.kanban_board.redo(),
             },
+            ScreenId::MarkdownLiveEditor => match action {
+                UndoAction::Undo => self.screens.markdown_live_editor.undo(),
+                UndoAction::Redo => self.screens.markdown_live_editor.redo(),
+            },
+            ScreenId::LayoutLab => match action {
+                UndoAction::Undo => self.screens.layout_lab.undo(),
+                UndoAction::Redo => self.screens.layout_lab.redo(),
+            },
             _ => false,
         }
     }
@@ -6251,8 +6289,17 @@ impl AppModel {
         ftui_runtime::AccessibilityPreferences {
             reduced_motion: self.a11y.reduced_motion,
             high_contrast: self.a11y.high_contrast,
-            forced_colors: false,
+            forced_colors: self.host_forced_colors,
         }
+    }
+
+    /// Apply host accessibility preferences (e.g. from browser media queries in
+    /// WASM) into the showcase's accessibility settings, theme, and motion scale.
+    pub fn apply_host_a11y_preferences(&mut self, prefs: ftui_runtime::AccessibilityPreferences) {
+        self.host_forced_colors = prefs.forced_colors;
+        self.a11y.reduced_motion = prefs.reduced_motion;
+        self.a11y.high_contrast = prefs.high_contrast || prefs.forced_colors;
+        self.apply_a11y_settings();
     }
 
     /// Apply the current accessibility settings to theme/runtime globals.
@@ -11514,6 +11561,8 @@ mod tests {
 
     #[test]
     fn accessibility_panel_mouse_clicks_toggle_settings_and_emit_a11y_cmd() {
+        let _render_lock =
+            theme::ScopedRenderLock::new(theme::ThemeId::CyberpunkAurora, false, 1.0);
         fn find_a11y_prefs(cmd: &Cmd<AppMsg>) -> Option<ftui_runtime::AccessibilityPreferences> {
             match cmd {
                 Cmd::SetA11yPreferences(prefs) => Some(*prefs),
@@ -11634,12 +11683,147 @@ mod tests {
 
     #[test]
     fn global_cycle_theme_syncs_theme_studio_preset_index() {
+        let _render_lock =
+            theme::ScopedRenderLock::new(theme::ThemeId::CyberpunkAurora, false, 1.0);
         let mut app = AppModel::new();
         app.update(AppMsg::CycleTheme);
         let expected_index = theme::current_theme().index();
         assert_eq!(
             app.screens.theme_studio.preset_index_for_test(),
             expected_index
+        );
+    }
+
+    #[test]
+    fn host_a11y_preferences_update_showcase_and_preserve_forced_colors() {
+        let _render_lock =
+            theme::ScopedRenderLock::new(theme::ThemeId::CyberpunkAurora, false, 1.0);
+        let mut app = AppModel::new();
+        app.apply_host_a11y_preferences(ftui_runtime::AccessibilityPreferences {
+            reduced_motion: true,
+            high_contrast: false,
+            forced_colors: true,
+        });
+        assert!(app.a11y.reduced_motion);
+        assert!(app.a11y.high_contrast);
+        assert_eq!(theme::current_theme(), theme::ThemeId::HighContrast);
+        assert_eq!(
+            app.runtime_a11y_preferences(),
+            ftui_runtime::AccessibilityPreferences {
+                reduced_motion: true,
+                high_contrast: true,
+                forced_colors: true,
+            }
+        );
+    }
+
+    #[test]
+    fn markdown_live_editor_and_layout_lab_wire_into_global_undo_status() {
+        let mut app = AppModel::new();
+
+        // MarkdownLiveEditor: type a character then Ctrl+Z / Ctrl+Y.
+        app.current_screen = ScreenId::MarkdownLiveEditor;
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('x'),
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        })));
+        let (can_undo, can_redo, desc) = app.current_screen_undo_status();
+        assert!(
+            can_undo,
+            "MarkdownLiveEditor edit must report can_undo=true"
+        );
+        assert!(!can_redo);
+        assert_eq!(desc, Some("Edit markdown"));
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('z'),
+            modifiers: Modifiers::CTRL,
+            kind: KeyEventKind::Press,
+        })));
+        assert!(
+            app.current_screen_undo_status().1,
+            "Ctrl+Z must enable redo"
+        );
+
+        // LayoutLab: switch preset/pane operation then verify Screen undo/redo routing.
+        app.current_screen = ScreenId::LayoutLab;
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(120, 40, &mut pool);
+        app.view(&mut frame);
+        // Trigger a pane layout timeline mutation ('c' applies Compare mode).
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('c'),
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        })));
+        let (lab_undo, lab_redo, lab_desc) = app.current_screen_undo_status();
+        assert!(
+            lab_undo,
+            "LayoutLab pane mutation must report can_undo=true"
+        );
+        assert!(!lab_redo);
+        assert_eq!(lab_desc, Some("Pane layout"));
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('z'),
+            modifiers: Modifiers::CTRL,
+            kind: KeyEventKind::Press,
+        })));
+        assert!(
+            app.current_screen_undo_status().1,
+            "Ctrl+Z on LayoutLab must enable redo"
+        );
+    }
+
+    #[test]
+    fn shadowed_screen_keys_and_drag_handles_route_properly() {
+        let mut app = AppModel::new();
+
+        // TerminalCapabilities consumes digits 0..=5 instead of switching screens.
+        app.current_screen = ScreenId::TerminalCapabilities;
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('2'),
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        })));
+        assert_eq!(app.current_screen, ScreenId::TerminalCapabilities);
+
+        // TableThemeGallery consumes 'm'/'h'/'l' and returns Cmd::SetClipboard on 'e'.
+        app.current_screen = ScreenId::TableThemeGallery;
+        let initial_mouse = app.mouse_capture_enabled;
+        app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('m'),
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        })));
+        assert_eq!(app.mouse_capture_enabled, initial_mouse);
+        fn find_set_clipboard(cmd: &Cmd<AppMsg>) -> Option<&str> {
+            match cmd {
+                Cmd::SetClipboard(payload) => Some(payload.as_str()),
+                Cmd::Batch(cmds) | Cmd::Sequence(cmds) => cmds.iter().find_map(find_set_clipboard),
+                _ => None,
+            }
+        }
+        let export_cmd = app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('e'),
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        })));
+        assert!(
+            find_set_clipboard(&export_cmd).is_some_and(|payload| !payload.is_empty()),
+            "TableThemeGallery 'e' export must emit Cmd::SetClipboard"
+        );
+
+        // MousePlayground reports drag handles inside its interactive grid after render.
+        app.current_screen = ScreenId::MousePlayground;
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(100, 30, &mut pool);
+        app.view(&mut frame);
+        let content = app.last_content_area.get();
+        let any_drag_hit = (content.y..content.bottom())
+            .any(|y| (content.x..content.right()).any(|x| app.drag_handle_at(x, y)));
+        assert!(
+            any_drag_hit,
+            "MousePlayground must report draggable grid cells"
         );
     }
 }

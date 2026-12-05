@@ -1199,6 +1199,12 @@ impl SnapshotPlayer {
     // Mouse Handling
     // ========================================================================
 
+    /// True when `(x, y)` lies on the scrubbable timeline bar.
+    #[must_use]
+    pub fn is_drag_handle_hit(&self, x: u16, y: u16) -> bool {
+        self.layout_timeline.get().contains(x, y) && !self.time_travel.is_empty()
+    }
+
     fn frame_from_timeline_x(&self, timeline: Rect, x: u16) -> Option<usize> {
         if self.time_travel.is_empty() || timeline.is_empty() {
             return None;
@@ -1729,10 +1735,10 @@ impl Screen for SnapshotPlayer {
         self.render_main_layout(frame, area);
     }
 
-    // H toggles the heatmap (h steps back); the app would take it for the
-    // previous screen. M and A also have lowercase forms, so they need no claim.
+    // H toggles the heatmap and m/M toggle markers; the app would otherwise
+    // intercept H for previous screen and m/M for mouse capture / reduced motion.
     fn consumes_key(&self, key: char) -> bool {
-        key == 'H'
+        matches!(key, 'H' | 'm' | 'M')
     }
 
     fn keybindings(&self) -> Vec<HelpEntry> {

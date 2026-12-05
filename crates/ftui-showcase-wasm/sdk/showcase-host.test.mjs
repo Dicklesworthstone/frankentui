@@ -484,12 +484,16 @@ test("host_lifecycle_guards_resize_focus_preventDefault_clipboard_and_a11y_prefs
   });
 
   const a11yCalls = [];
+  const a11yEnabledCalls = [];
   const pushedInputs = [];
   class FullContractRunner extends ContractMockRunner {
     constructor(cols, rows) {
       super(cols, rows);
       this.rejectResize = false;
       this.pendingClipboard = [{ kind: "set", text: "copied" }, { kind: "get" }];
+    }
+    setAccessibilityEnabled(enabled) {
+      a11yEnabledCalls.push(Boolean(enabled));
     }
     setAccessibilityPreferences(r, hc, fc) {
       a11yCalls.push({ r, hc, fc });
@@ -508,6 +512,7 @@ test("host_lifecycle_guards_resize_focus_preventDefault_clipboard_and_a11y_prefs
   }
 
   const host = await mountShowcase({ container: dom.container, RunnerClass: FullContractRunner });
+  assert.deepEqual(a11yEnabledCalls, [true]);
   // Initial matchMedia sync happened on mount.
   assert.deepEqual(a11yCalls, [{ r: true, hc: false, fc: false }]);
   mqls.get("(prefers-contrast: more)").fire(true);

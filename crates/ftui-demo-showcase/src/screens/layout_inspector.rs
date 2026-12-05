@@ -127,6 +127,12 @@ impl LayoutInspector {
         &self.solver_debugger
     }
 
+    /// True when `(x, y)` sits on a draggable splitter handle inside the embedded pane workspace.
+    #[must_use]
+    pub fn is_splitter_hit(&self, x: u16, y: u16) -> bool {
+        self.pane_workspace_visible.get() && self.pane_workspace.is_splitter_hit(x, y)
+    }
+
     fn record_flex_solve(
         &self,
         name: &str,

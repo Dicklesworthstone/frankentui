@@ -763,6 +763,36 @@ impl Screen for MarkdownLiveEditor {
     fn tab_label(&self) -> &'static str {
         "MD Live"
     }
+
+    fn can_undo(&self) -> bool {
+        self.editor.undo_group_count() > 0
+    }
+
+    fn can_redo(&self) -> bool {
+        self.editor.redo_group_count() > 0
+    }
+
+    fn next_undo_description(&self) -> Option<&str> {
+        self.can_undo().then_some("Edit markdown")
+    }
+
+    fn undo(&mut self) -> bool {
+        if self.editor.undo_group_count() == 0 {
+            return false;
+        }
+        self.editor.undo();
+        self.recompute_search();
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        if self.editor.redo_group_count() == 0 {
+            return false;
+        }
+        self.editor.redo();
+        self.recompute_search();
+        true
+    }
 }
 
 #[cfg(test)]

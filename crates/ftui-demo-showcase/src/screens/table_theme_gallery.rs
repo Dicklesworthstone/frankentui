@@ -507,9 +507,9 @@ impl TableThemeGallery {
         self.log_preset_action("table_theme_save", &name, &theme, None, None);
     }
 
-    fn export_selected(&mut self) {
+    fn export_selected(&mut self) -> Option<String> {
         if self.preset_count() == 0 {
-            return;
+            return None;
         }
         let theme = self.preview_theme(self.selected);
         let name = self.preset_name(self.selected).to_string();
@@ -518,7 +518,7 @@ impl TableThemeGallery {
             spec.name = Some(name.clone());
         }
         let Ok(payload) = serde_json::to_string_pretty(&spec) else {
-            return;
+            return None;
         };
         let _ = Self::write_text_file(&self.export_path, &payload);
         if let Some(path) = self.clipboard_path.as_deref() {
@@ -531,6 +531,7 @@ impl TableThemeGallery {
             Some(self.export_path.as_str()),
             self.clipboard_path.as_deref(),
         );
+        Some(payload)
     }
 
     fn import_preset(&mut self) {
@@ -925,7 +926,9 @@ impl Screen for TableThemeGallery {
                     self.save_custom_preset();
                 }
                 KeyCode::Char('e') | KeyCode::Char('E') => {
-                    self.export_selected();
+                    if let Some(payload) = self.export_selected() {
+                        return Cmd::set_clipboard(payload);
+                    }
                 }
                 KeyCode::Char('i') | KeyCode::Char('I') => {
                     self.import_preset();
@@ -943,6 +946,10 @@ impl Screen for TableThemeGallery {
         }
 
         Cmd::None
+    }
+
+    fn consumes_key(&self, key: char) -> bool {
+        matches!(key, 'm' | 'M' | 'h' | 'H' | 'l' | 'L')
     }
 
     fn view(&self, frame: &mut Frame, area: Rect) {

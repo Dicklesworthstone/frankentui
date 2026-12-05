@@ -1792,6 +1792,10 @@ impl Screen for TerminalCapabilitiesScreen {
         self.tick_count = tick_count;
     }
 
+    fn consumes_key(&self, key: char) -> bool {
+        matches!(key, '0'..='5')
+    }
+
     fn view(&self, frame: &mut Frame, area: Rect) {
         if area.is_empty() {
             return;

@@ -682,6 +682,10 @@ impl Screen for FormValidationDemo {
         self.text_field_focused()
     }
 
+    fn consumes_key(&self, key: char) -> bool {
+        !self.text_field_focused() && matches!(key, 'm' | 'M')
+    }
+
     // Tab never reaches the form: the app takes it to switch screens.
     fn keybindings(&self) -> Vec<HelpEntry> {
         vec![

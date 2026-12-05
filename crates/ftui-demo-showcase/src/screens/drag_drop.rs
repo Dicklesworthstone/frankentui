@@ -171,6 +171,23 @@ impl DragDropDemo {
         }
     }
 
+    /// Refresh item colors from the active theme palette.
+    pub fn apply_theme(&mut self) {
+        let colors = [
+            theme::accent::PRIMARY,
+            theme::accent::SECONDARY,
+            theme::accent::SUCCESS,
+            theme::accent::WARNING,
+            theme::accent::ERROR,
+            theme::accent::INFO,
+            theme::accent::LINK,
+            theme::fg::PRIMARY,
+        ];
+        for item in self.left_list.iter_mut().chain(self.right_list.iter_mut()) {
+            item.color = colors[item.id % colors.len()].into();
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Public getters for testing
     // -----------------------------------------------------------------------
