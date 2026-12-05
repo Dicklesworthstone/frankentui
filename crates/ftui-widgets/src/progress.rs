@@ -577,7 +577,11 @@ impl MiniBar {
             let row = Rect::new(area.x, area.y, area.width, 1);
             let visible = row.intersection(&frame.buffer.current_scissor());
             if !visible.is_empty() {
-                frame.push_a11y_nodes(ftui_a11y::Accessible::accessibility_nodes(self, visible));
+                let mut nodes = ftui_a11y::Accessible::accessibility_nodes(self, row);
+                for node in &mut nodes {
+                    node.bounds = visible;
+                }
+                frame.push_a11y_nodes(nodes);
             }
         }
     }
@@ -1742,10 +1746,24 @@ mod tests {
         }
         let row_tree = builder_row.build();
         assert_eq!(row_tree.node_count(), 1);
-        assert_eq!(
-            row_tree.nodes().next().unwrap().bounds,
-            Rect::new(1, 1, 12, 1)
-        );
+        let unclipped_node = row_tree.nodes().next().unwrap();
+        assert_eq!(unclipped_node.bounds, Rect::new(1, 1, 12, 1));
+
+        // Partial horizontal scissor keeps the same stable node ID while clamping bounds.
+        let mut builder_partial = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(20, 4, &mut pool);
+            frame.set_a11y(&mut builder_partial);
+            frame.buffer.push_scissor(Rect::new(3, 0, 6, 4));
+            bar.render(Rect::new(1, 1, 12, 3), &mut frame);
+            frame.buffer.pop_scissor();
+            frame.finish_a11y();
+        }
+        let partial_tree = builder_partial.build();
+        assert_eq!(partial_tree.node_count(), 1);
+        let clipped_node = partial_tree.nodes().next().unwrap();
+        assert_eq!(clipped_node.id, unclipped_node.id);
+        assert_eq!(clipped_node.bounds, Rect::new(3, 1, 6, 1));
     }
 
     #[test]

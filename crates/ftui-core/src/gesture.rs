@@ -348,7 +348,7 @@ impl GestureRecognizer {
         }
         match self.long_press_pos {
             Some((_, GestureTime::Offset(down_time))) => {
-                Some(down_time.saturating_add(self.config.long_press_threshold))
+                down_time.checked_add(self.config.long_press_threshold)
             }
             _ => None,
         }

@@ -2931,5 +2931,20 @@ mod tests {
             sim.model().gestures.last(),
             Some(SemanticEvent::LongPress { .. })
         ));
+
+        // Disabling long press via Duration::MAX must not loop infinitely when advancing time.
+        sim.set_gestures(Some(GestureConfig {
+            long_press_threshold: Duration::MAX,
+            ..GestureConfig::default()
+        }));
+        sim.inject_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            x: 1,
+            y: 1,
+            modifiers: Modifiers::NONE,
+            pixel: None,
+        }));
+        sim.advance_time(Duration::MAX);
+        assert_eq!(sim.now(), Duration::MAX);
     }
 }

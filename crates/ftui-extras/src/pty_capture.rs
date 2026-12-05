@@ -232,9 +232,9 @@ impl PtyCapture {
         self.child.process_id()
     }
 
-    /// Whether the PTY reader observed EOF.
+    /// Whether the PTY reader observed EOF and no buffered error remains unread.
     pub fn is_eof(&self) -> bool {
-        self.eof
+        self.eof && self.pending_err.is_none()
     }
 }
 
@@ -836,5 +836,34 @@ mod tests {
             started.elapsed()
         );
         drop_thread.join().expect("drop thread join");
+    }
+
+    #[test]
+    fn is_eof_stays_false_while_pending_err_is_buffered() {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", "true"]);
+        let mut capture = PtyCapture::spawn(PtyCaptureConfig::default(), cmd).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(ReaderMsg::Data(b"partial".to_vec())).unwrap();
+        tx.send(ReaderMsg::Err(io::Error::other("simulated read error")))
+            .unwrap();
+        capture.rx = rx;
+        capture.eof = false;
+        capture.pending_err = None;
+
+        let first = capture
+            .read_available()
+            .expect("buffered data arrives first");
+        assert_eq!(first, b"partial");
+        assert!(
+            !capture.is_eof(),
+            "is_eof must stay false until pending_err is delivered"
+        );
+
+        let err = capture
+            .read_available()
+            .expect_err("next read must surface pending_err");
+        assert_eq!(err.to_string(), "simulated read error");
+        assert!(capture.is_eof());
     }
 }

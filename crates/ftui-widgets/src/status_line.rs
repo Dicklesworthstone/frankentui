@@ -197,6 +197,7 @@ impl<'a> StatusLine<'a> {
     }
 
     /// Render a list of items starting at x position.
+    #[allow(clippy::too_many_arguments)]
     fn render_items(
         &self,
         frame: &mut Frame,
@@ -205,6 +206,7 @@ impl<'a> StatusLine<'a> {
         y: u16,
         max_x: u16,
         style: Style,
+        rtl: bool,
     ) -> u16 {
         let available = max_x.saturating_sub(x) as usize;
         let fixed_width = self.items_fixed_width(items);
@@ -214,7 +216,13 @@ impl<'a> StatusLine<'a> {
         let mut remainder = extra.checked_rem(spacers).unwrap_or(0);
         let mut prev_item = false;
 
-        for item in items {
+        let len = items.len();
+        for idx in 0..len {
+            let item = if rtl {
+                &items[len - 1 - idx]
+            } else {
+                &items[idx]
+            };
             if x >= max_x {
                 break;
             }
@@ -280,55 +288,119 @@ impl Widget for StatusLine<'_> {
             frame.buffer.set_fast(x, area.y, cell);
         }
 
-        let (visual_left, visual_right) = if frame.text_direction.is_rtl() {
-            (&self.right, &self.left)
-        } else {
-            (&self.left, &self.right)
-        };
-
+        let rtl = frame.text_direction.is_rtl();
         let width = area.width as usize;
-        let left_width = self.items_fixed_width(visual_left);
+        let left_width = self.items_fixed_width(&self.left);
         let center_width = self.items_fixed_width(&self.center);
-        let right_width = self.items_fixed_width(visual_right);
+        let right_width = self.items_fixed_width(&self.right);
         let center_spacers = self.spacer_count(&self.center);
-
-        // Calculate positions
-        let left_x = area.x;
-        let right_width_u16 = u16::try_from(right_width).unwrap_or(u16::MAX);
-        let right_x = area.right().saturating_sub(right_width_u16).max(area.x);
         let available_center = width.saturating_sub(left_width).saturating_sub(right_width);
         let center_target_width = if center_width > 0 && center_spacers > 0 {
             available_center
         } else {
             center_width
         };
-        let center_x = if center_width > 0 || center_spacers > 0 {
-            // Center the center items in the available space
-            let center_start =
-                left_width.saturating_add(available_center.saturating_sub(center_target_width) / 2);
-            area.x
-                .saturating_add(u16::try_from(center_start).unwrap_or(u16::MAX))
+
+        if rtl {
+            let right_width_u16 = u16::try_from(right_width).unwrap_or(u16::MAX);
+            let left_width_u16 = u16::try_from(left_width).unwrap_or(u16::MAX);
+            let end_max = area.x.saturating_add(right_width_u16).min(area.right());
+            let start_anchor = area.right().saturating_sub(left_width_u16).max(end_max);
+            let center_x = if center_width > 0 || center_spacers > 0 {
+                let center_start = right_width
+                    .saturating_add(available_center.saturating_sub(center_target_width) / 2);
+                area.x
+                    .saturating_add(u16::try_from(center_start).unwrap_or(u16::MAX))
+            } else {
+                area.x
+            };
+            let center_can_render = (center_width > 0 || center_spacers > 0)
+                && usize::from(center_x).saturating_add(center_target_width)
+                    <= usize::from(start_anchor);
+            let center_end = center_x
+                .saturating_add(u16::try_from(center_target_width).unwrap_or(u16::MAX))
+                .min(start_anchor);
+            let start_min = if self.spacer_count(&self.left) > 0 {
+                if center_can_render {
+                    center_end
+                } else {
+                    end_max
+                }
+            } else {
+                start_anchor
+            };
+
+            // Visual left: logical end (`self.right`), keeping narrow-width priority.
+            if !self.right.is_empty() {
+                self.render_items(frame, &self.right, area.x, area.y, end_max, style, true);
+            }
+
+            // Center region (if it fits).
+            if center_can_render {
+                self.render_items(
+                    frame,
+                    &self.center,
+                    center_x,
+                    area.y,
+                    start_anchor,
+                    style,
+                    true,
+                );
+            }
+
+            // Visual right: logical start (`self.left`), expanding spacers leftward when present.
+            if !self.left.is_empty() {
+                self.render_items(
+                    frame,
+                    &self.left,
+                    start_min,
+                    area.y,
+                    area.right(),
+                    style,
+                    true,
+                );
+            }
         } else {
-            area.x
-        };
+            let left_x = area.x;
+            let right_width_u16 = u16::try_from(right_width).unwrap_or(u16::MAX);
+            let right_x = area.right().saturating_sub(right_width_u16).max(area.x);
+            let center_x = if center_width > 0 || center_spacers > 0 {
+                // Center the center items in the available space
+                let center_start = left_width
+                    .saturating_add(available_center.saturating_sub(center_target_width) / 2);
+                area.x
+                    .saturating_add(u16::try_from(center_start).unwrap_or(u16::MAX))
+            } else {
+                area.x
+            };
 
-        let center_can_render = (center_width > 0 || center_spacers > 0)
-            && usize::from(center_x).saturating_add(center_target_width) <= usize::from(right_x);
-        let left_max_x = if center_can_render { center_x } else { right_x };
+            let center_can_render = (center_width > 0 || center_spacers > 0)
+                && usize::from(center_x).saturating_add(center_target_width)
+                    <= usize::from(right_x);
+            let left_max_x = if center_can_render { center_x } else { right_x };
 
-        // Render visual-left items
-        if !visual_left.is_empty() {
-            self.render_items(frame, visual_left, left_x, area.y, left_max_x, style);
-        }
+            // Render left items
+            if !self.left.is_empty() {
+                self.render_items(frame, &self.left, left_x, area.y, left_max_x, style, false);
+            }
 
-        // Render center items (if they fit)
-        if center_can_render {
-            self.render_items(frame, &self.center, center_x, area.y, right_x, style);
-        }
+            // Render center items (if they fit)
+            if center_can_render {
+                self.render_items(frame, &self.center, center_x, area.y, right_x, style, false);
+            }
 
-        // Render visual-right items
-        if !visual_right.is_empty() {
-            self.render_items(frame, visual_right, right_x, area.y, area.right(), style);
+            // Render right items
+            if !self.right.is_empty() {
+                self.render_items(
+                    frame,
+                    &self.right,
+                    right_x,
+                    area.y,
+                    area.right(),
+                    style,
+                    false,
+                );
+            }
         }
 
         if frame.a11y_enabled() {
@@ -778,5 +850,33 @@ mod tests {
             row.starts_with("END") && row.ends_with("START"),
             "RTL StatusLine must anchor left items on right and right items on left: '{row}'"
         );
+
+        // Intra-slot order reverses so logical first item sits at RTL start (right edge).
+        let multi = StatusLine::new()
+            .left(StatusItem::text("A"))
+            .left(StatusItem::text("B"));
+        let mut frame2 = Frame::new(10, 1, &mut pool);
+        frame2.text_direction = ftui_render::frame::TextDirection::Rtl;
+        multi.render(Rect::new(0, 0, 10, 1), &mut frame2);
+        assert_eq!(row_full(&frame2.buffer, 0, 10), "       B A");
+
+        // Spacer in `left` expands across available span in RTL just like LTR.
+        let spaced = StatusLine::new()
+            .left(StatusItem::text("L"))
+            .left(StatusItem::spacer())
+            .left(StatusItem::text("R"));
+        let mut frame3 = Frame::new(10, 1, &mut pool);
+        frame3.text_direction = ftui_render::frame::TextDirection::Rtl;
+        spaced.render(Rect::new(0, 0, 10, 1), &mut frame3);
+        assert_eq!(row_full(&frame3.buffer, 0, 10), "R        L");
+
+        // Under narrow width, `right` keeps priority at visual left while `left` truncates.
+        let narrow = StatusLine::new()
+            .left(StatusItem::text("VERYLONGTEXT"))
+            .right(StatusItem::text("R"));
+        let mut frame4 = Frame::new(10, 1, &mut pool);
+        frame4.text_direction = ftui_render::frame::TextDirection::Rtl;
+        narrow.render(Rect::new(0, 0, 10, 1), &mut frame4);
+        assert_eq!(row_full(&frame4.buffer, 0, 10), "RVERYLONGT");
     }
 }

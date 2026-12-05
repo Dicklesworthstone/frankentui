@@ -128,6 +128,23 @@ impl TerminalEmulator {
             .with_attrs(cell_attrs)
     }
 
+    /// Convert a terminal cell while ensuring wide glyphs at the right edge of
+    /// `area` cannot overflow into adjacent panes/borders or leave stale cells.
+    fn convert_cell_clamped(
+        &self,
+        term_cell: &super::state::Cell,
+        x: usize,
+        area_width: usize,
+    ) -> BufferCell {
+        let buf_cell = self.convert_cell(term_cell);
+        let width = buf_cell.content.width();
+        if width > 1 && x.saturating_add(width) > area_width {
+            self.convert_cell_with_char(term_cell, ' ')
+        } else {
+            buf_cell
+        }
+    }
+
     /// Apply cursor styling to a cell at the given position.
     fn apply_cursor(&self, cursor: &Cursor, x: u16, y: u16, frame: &mut Frame) {
         if !self.show_cursor || !cursor.visible || !self.cursor_visible_phase {
@@ -264,7 +281,7 @@ impl StatefulWidget for TerminalEmulator {
                             continue;
                         }
                         let buf_x = area.x.saturating_add(x as u16);
-                        let buf_cell = self.convert_cell(term_cell);
+                        let buf_cell = self.convert_cell_clamped(term_cell, x, area.width as usize);
                         frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                     }
                 }
@@ -294,7 +311,11 @@ impl StatefulWidget for TerminalEmulator {
                             continue;
                         }
                         let buf_x = area.x.saturating_add(x);
-                        let buf_cell = self.convert_cell(term_cell);
+                        let buf_cell = self.convert_cell_clamped(
+                            term_cell,
+                            usize::from(x),
+                            usize::from(area.width),
+                        );
                         frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                     }
                 }
@@ -322,7 +343,11 @@ impl StatefulWidget for TerminalEmulator {
                             continue;
                         }
                         let buf_x = area.x.saturating_add(x);
-                        let buf_cell = self.convert_cell(term_cell);
+                        let buf_cell = self.convert_cell_clamped(
+                            term_cell,
+                            usize::from(x),
+                            usize::from(area.width),
+                        );
                         frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                     }
                 }
@@ -1307,6 +1332,27 @@ mod tests {
         assert_eq!(
             sb_frame.buffer.get(4, 0).unwrap().content.as_char(),
             Some('A')
+        );
+
+        // Wide char at the right edge of a narrower area must not clobber adjacent border cells.
+        let mut narrow_frame = Frame::new(8, 2, &mut pool);
+        narrow_frame
+            .buffer
+            .set_fast(3, 0, BufferCell::from_char('│'));
+        narrow_frame
+            .buffer
+            .set_fast(2, 0, BufferCell::from_char('X'));
+        let narrow_area = Rect::new(0, 0, 3, 1);
+        StatefulWidget::render(&widget, narrow_area, &mut narrow_frame, &mut state);
+        assert_eq!(
+            narrow_frame.buffer.get(2, 0).unwrap().content.as_char(),
+            Some(' '),
+            "wide char clipped at area right edge must render as space rather than leaving stale cell"
+        );
+        assert_eq!(
+            narrow_frame.buffer.get(3, 0).unwrap().content.as_char(),
+            Some('│'),
+            "adjacent border cell outside area must remain intact"
         );
     }
 }

@@ -93,26 +93,36 @@ fn clear_run_scoped_artifacts_for_report(run: RunMeta) -> RunMeta {
     }
 }
 
-fn redact_report_text(text: &str) -> String {
+fn redact_report_text(text: &str, patterns: &[crate::redact::SecretPattern]) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let patterns = crate::redact::builtin_patterns();
-    crate::redact::redact_content(text, "report", &patterns, "report").content
+    crate::redact::redact_content(text, "report", patterns, "report").content
 }
 
-fn sanitize_run_for_report(suite_dir: &Path, run: RunMeta) -> RunMeta {
+fn sanitize_run_for_report(
+    suite_dir: &Path,
+    run: RunMeta,
+    patterns: &[crate::redact::SecretPattern],
+) -> RunMeta {
     let mut sanitized = if let Some(run_dir) = report_run_dir(suite_dir, &run) {
         normalize_loaded_run_meta_paths(&run_dir, &run)
     } else {
         clear_run_scoped_artifacts_for_report(run)
     };
-    sanitized.profile_description = redact_report_text(&sanitized.profile_description);
-    sanitized.fallback_reason = sanitized.fallback_reason.as_deref().map(redact_report_text);
+    sanitized.profile_description = redact_report_text(&sanitized.profile_description, patterns);
+    sanitized.binary = redact_report_text(&sanitized.binary, patterns);
+    sanitized.keys = redact_report_text(&sanitized.keys, patterns);
+    sanitized.path = redact_report_text(&sanitized.path, patterns);
+    sanitized.host = redact_report_text(&sanitized.host, patterns);
+    sanitized.fallback_reason = sanitized
+        .fallback_reason
+        .as_deref()
+        .map(|value| redact_report_text(value, patterns));
     sanitized.capture_error_reason = sanitized
         .capture_error_reason
         .as_deref()
-        .map(redact_report_text);
+        .map(|value| redact_report_text(value, patterns));
     sanitized
 }
 
@@ -456,9 +466,10 @@ fn run_report_with_runs_inner(
         .output_json
         .unwrap_or_else(|| args.suite_dir.join("report.json"));
 
+    let redact_patterns = crate::redact::builtin_patterns();
     let runs = runs
         .into_iter()
-        .map(|run| sanitize_run_for_report(&args.suite_dir, run))
+        .map(|run| sanitize_run_for_report(&args.suite_dir, run, &redact_patterns))
         .collect::<Vec<_>>();
 
     let ok_runs = runs.iter().filter(|run| run.status == "ok").count();
@@ -489,7 +500,7 @@ fn run_report_with_runs_inner(
         .collect::<Vec<_>>();
 
     let summary = ReportSummary {
-        title: args.title,
+        title: redact_report_text(&args.title, &redact_patterns),
         suite_dir: args.suite_dir.display().to_string(),
         generated_at: crate::util::now_utc_iso(),
         total_runs: runs.len(),
@@ -1545,10 +1556,15 @@ mod tests {
         std::fs::create_dir_all(&run_dir).expect("create run dir");
         let fake_aws = "AKIAIOSFODNN7EXAMPLE";
         let fake_db = "postgres://admin:supersecretpass@db.internal:5432/prod";
+        let fake_gh = ["ghp", "_1234567890abcdef1234567890abcdef1234"].concat();
+        let fake_api_key = "fixture_secret_token_0123456789";
         let meta = RunMeta {
             status: "failed".to_string(),
             profile: "analytics-empty".to_string(),
             profile_description: format!("connecting via {fake_db}"),
+            binary: format!("API_KEY={fake_api_key} ./my-app"),
+            keys: format!("Enter,Type:{fake_gh}"),
+            path: "/admin?password=mysecretpassword99".to_string(),
             fallback_reason: Some(format!("token {fake_aws} rejected")),
             capture_error_reason: Some(format!("auth failed for {fake_aws}")),
             output: run_dir.join("capture.mp4").display().to_string(),
@@ -1571,7 +1587,7 @@ mod tests {
                 suite_dir: suite_dir.clone(),
                 output_html: None,
                 output_json: None,
-                title: "Redacted Suite Report".to_string(),
+                title: format!("Suite {fake_aws}"),
             },
             vec![meta],
             &integration,
@@ -1584,8 +1600,12 @@ mod tests {
             std::fs::read_to_string(suite_dir.join("index.html")).expect("read index.html");
         assert!(!report_json.contains(fake_aws));
         assert!(!report_json.contains("supersecretpass"));
+        assert!(!report_json.contains(&fake_gh));
+        assert!(!report_json.contains(fake_api_key));
+        assert!(!report_json.contains("mysecretpassword99"));
         assert!(!report_html.contains(fake_aws));
         assert!(!report_html.contains("supersecretpass"));
+        assert!(!report_html.contains(&fake_gh));
         assert!(report_json.contains("[REDACTED:"));
     }
 }

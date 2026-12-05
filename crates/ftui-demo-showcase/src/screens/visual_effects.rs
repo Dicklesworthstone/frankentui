@@ -5380,8 +5380,10 @@ impl Screen for VisualEffectsScreen {
     }
 
     fn consumes_key(&self, key: char) -> bool {
-        (matches!(self.demo_mode, DemoMode::TextEffects) && matches!(key, '1'..='6'))
-            || (self.is_fps_effect() && matches!(key, 'a' | 'A'))
+        match self.demo_mode {
+            DemoMode::TextEffects => matches!(key, '1'..='6'),
+            DemoMode::Canvas => self.is_fps_effect() && matches!(key, 'a' | 'A'),
+        }
     }
 
     fn title(&self) -> &'static str {
@@ -5826,5 +5828,22 @@ mod tests {
         });
 
         state.render(&mut painter, u16::MAX, u16::MAX);
+    }
+
+    #[test]
+    fn consumes_key_does_not_swallow_a11y_toggle_in_text_effects_mode() {
+        let mut screen = VisualEffectsScreen {
+            effect: EffectType::DoomE1M1,
+            demo_mode: DemoMode::Canvas,
+            ..Default::default()
+        };
+        assert!(screen.consumes_key('a'));
+        assert!(screen.consumes_key('A'));
+        assert!(!screen.consumes_key('1'));
+
+        screen.demo_mode = DemoMode::TextEffects;
+        assert!(!screen.consumes_key('A'));
+        assert!(!screen.consumes_key('a'));
+        assert!(screen.consumes_key('1'));
     }
 }

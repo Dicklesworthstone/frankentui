@@ -508,7 +508,21 @@ impl<M: Model> StepProgram<M> {
             });
         }
 
-        // 1. Process all pending events.
+        // 1a. Poll stationary long-press gesture deadline BEFORE draining new events so
+        // a press held past the threshold still delivers LongPress even if MouseUp was
+        // queued after the clock crossed the deadline.
+        if self.running {
+            let now = self.backend.clock.now_mono();
+            if let Some(gesture) = self
+                .gesture_recognizer
+                .as_mut()
+                .and_then(|recognizer| recognizer.check_long_press_at(now))
+            {
+                self.deliver_gesture(gesture);
+            }
+        }
+
+        // 1b. Process all pending events.
         let mut events_processed: u32 = 0;
         while let Some(event) = self.backend.events.read_event()? {
             events_processed += 1;
@@ -518,7 +532,8 @@ impl<M: Model> StepProgram<M> {
             }
         }
 
-        // 1b. Poll stationary long-press gesture deadline against the deterministic clock.
+        // 1c. Re-poll long-press deadline (idempotent; handles zero-threshold presses
+        // triggered by events drained in this step).
         if self.running {
             let now = self.backend.clock.now_mono();
             if let Some(gesture) = self
@@ -2767,5 +2782,38 @@ mod tests {
             prog.model().gestures.last(),
             Some(SemanticEvent::LongPress { .. })
         ));
+
+        // Release, start a new stationary press, advance past threshold, and queue MouseUp
+        // BEFORE calling step(): LongPress must still fire before MouseUp clears it.
+        prog.push_event(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Up(MouseButton::Left),
+            10,
+            6,
+        )))
+        .unwrap();
+        prog.step().unwrap();
+        let before_count = prog.model().gestures.len();
+        prog.push_event(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            12,
+            7,
+        )))
+        .unwrap();
+        prog.step().unwrap();
+        prog.advance_time(Duration::from_millis(550));
+        prog.push_event(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Up(MouseButton::Left),
+            12,
+            7,
+        )))
+        .unwrap();
+        prog.step().unwrap();
+        assert!(
+            prog.model().gestures[before_count..]
+                .iter()
+                .any(|g| matches!(g, SemanticEvent::LongPress { .. })),
+            "LongPress due before queued MouseUp must still be delivered: {:?}",
+            &prog.model().gestures[before_count..]
+        );
     }
 }

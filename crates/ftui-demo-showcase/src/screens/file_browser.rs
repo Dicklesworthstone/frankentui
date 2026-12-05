@@ -225,6 +225,10 @@ impl FileBrowser {
         self.preview_scroll.min(u16::MAX as usize) as u16
     }
 
+    fn max_preview_scroll(&self) -> usize {
+        self.current_preview().0.lines().count().saturating_sub(1)
+    }
+
     fn enter_selected_directory(&mut self) {
         let Some(entry) = self.picker.selected_entry() else {
             return;
@@ -920,6 +924,7 @@ impl Screen for FileBrowser {
                     } else if picker.contains(mouse.x, mouse.y) {
                         self.focus = Panel::FilePicker;
                         self.picker.move_up();
+                        self.preview_scroll = 0;
                     } else if preview.contains(mouse.x, mouse.y) {
                         self.focus = Panel::Preview;
                         self.preview_scroll = self.preview_scroll.saturating_sub(3);
@@ -933,9 +938,11 @@ impl Screen for FileBrowser {
                     } else if picker.contains(mouse.x, mouse.y) {
                         self.focus = Panel::FilePicker;
                         self.picker.move_down();
+                        self.preview_scroll = 0;
                     } else if preview.contains(mouse.x, mouse.y) {
                         self.focus = Panel::Preview;
-                        self.preview_scroll = self.preview_scroll.saturating_add(3);
+                        let max_scroll = self.max_preview_scroll();
+                        self.preview_scroll = self.preview_scroll.saturating_add(3).min(max_scroll);
                     }
                 }
                 _ => {}
@@ -1029,7 +1036,9 @@ impl Screen for FileBrowser {
                         }
                         // Vim: j or Down for scroll down
                         KeyCode::Down | KeyCode::Char('j') => {
-                            self.preview_scroll = self.preview_scroll.saturating_add(1);
+                            let max_scroll = self.max_preview_scroll();
+                            self.preview_scroll =
+                                self.preview_scroll.saturating_add(1).min(max_scroll);
                         }
                         _ => {}
                     }

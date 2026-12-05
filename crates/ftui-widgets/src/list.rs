@@ -940,11 +940,18 @@ impl<'a> StatefulWidget for List<'a> {
                 state.offset = 0;
                 state.multi_selected.clear();
                 self.push_stateful_accessibility(list_area, frame, state, &[]);
+                let msg = "No items";
+                let msg_x = if frame.text_direction.is_rtl() {
+                    let msg_w = display_width(msg).min(list_area.width as usize) as u16;
+                    list_area.right().saturating_sub(msg_w)
+                } else {
+                    list_area.x
+                };
                 draw_text_span(
                     frame,
-                    list_area.x,
+                    msg_x,
                     list_area.y,
-                    "No items",
+                    msg,
                     self.style,
                     list_area.right(),
                 );
@@ -966,11 +973,18 @@ impl<'a> StatefulWidget for List<'a> {
 
                 if filtered_indices.is_empty() {
                     self.push_stateful_accessibility(list_area, frame, state, &filtered_indices);
+                    let msg = "No matches";
+                    let msg_x = if frame.text_direction.is_rtl() {
+                        let msg_w = display_width(msg).min(list_area.width as usize) as u16;
+                        list_area.right().saturating_sub(msg_w)
+                    } else {
+                        list_area.x
+                    };
                     draw_text_span(
                         frame,
-                        list_area.x,
+                        msg_x,
                         list_area.y,
-                        "No matches",
+                        msg,
                         self.style,
                         list_area.right(),
                     );
@@ -3053,5 +3067,26 @@ mod tests {
         assert_eq!(frame.buffer.get(9, 0).unwrap().content.as_char(), Some('>'));
         assert_eq!(frame.buffer.get(7, 0).unwrap().content.as_char(), Some('i'));
         assert_eq!(frame.buffer.get(6, 0).unwrap().content.as_char(), Some('H'));
+
+        // Empty placeholder right-aligns in RTL as well.
+        let empty: List = List::new(Vec::<ListItem>::new());
+        let mut empty_state = ListState::default();
+        let mut empty_frame = Frame::new(12, 1, &mut pool);
+        empty_frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+        StatefulWidget::render(
+            &empty,
+            Rect::new(0, 0, 12, 1),
+            &mut empty_frame,
+            &mut empty_state,
+        );
+        // "No items" is 8 cells wide -> cols 4..12 in width 12.
+        assert_eq!(
+            empty_frame.buffer.get(4, 0).unwrap().content.as_char(),
+            Some('N')
+        );
+        assert_eq!(
+            empty_frame.buffer.get(11, 0).unwrap().content.as_char(),
+            Some('s')
+        );
     }
 }

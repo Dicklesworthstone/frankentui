@@ -55,10 +55,10 @@ use std::sync::Arc;
 use smallvec::smallvec;
 
 use crate::pane::{
-    PANE_TREE_SCHEMA_VERSION, PaneConstraints, PaneId, PaneLeaf, PaneModelError, PaneNodeKind,
-    PaneNodeRecord, PaneOperation, PaneOperationError, PaneOperationFailure, PaneOperationKind,
-    PaneOperationOutcome, PanePlacement, PaneSplit, PaneSplitRatio, PaneTree, PaneTreeSnapshot,
-    SplitAxis,
+    PANE_TREE_MAX_DEPTH, PANE_TREE_SCHEMA_VERSION, PaneConstraints, PaneId, PaneLeaf,
+    PaneModelError, PaneNodeKind, PaneNodeRecord, PaneOperation, PaneOperationError,
+    PaneOperationFailure, PaneOperationKind, PaneOperationOutcome, PanePlacement, PaneSplit,
+    PaneSplitRatio, PaneTree, PaneTreeSnapshot, SplitAxis,
 };
 
 /// Immutable persistent pane node.
@@ -170,10 +170,21 @@ impl VersionedPaneTree {
     }
 
     /// Build a versioned tree from a canonical snapshot, validating structure
-    /// without panicking on missing, duplicate, or cyclic node references.
+    /// and invariants without panicking on malformed or untrusted snapshots.
     pub fn try_from_snapshot(snapshot: &PaneTreeSnapshot) -> Result<Self, PaneModelError> {
+        if snapshot.schema_version != PANE_TREE_SCHEMA_VERSION {
+            return Err(PaneModelError::UnsupportedSchemaVersion {
+                version: snapshot.schema_version,
+            });
+        }
+        if snapshot.root.get() == 0 || snapshot.next_id.get() == 0 {
+            return Err(PaneModelError::ZeroPaneId);
+        }
         let mut records: BTreeMap<PaneId, &PaneNodeRecord> = BTreeMap::new();
         for record in &snapshot.nodes {
+            if record.id.get() == 0 {
+                return Err(PaneModelError::ZeroPaneId);
+            }
             if records.insert(record.id, record).is_some() {
                 return Err(PaneModelError::DuplicateNodeId { node_id: record.id });
             }
@@ -183,15 +194,30 @@ impl VersionedPaneTree {
                 root: snapshot.root,
             });
         }
+        let max_existing = records.keys().next_back().copied().unwrap_or(snapshot.root);
+        if snapshot.next_id <= max_existing {
+            return Err(PaneModelError::NextIdNotGreaterThanExisting {
+                next_id: snapshot.next_id,
+                max_existing,
+            });
+        }
         let mut visiting = HashSet::new();
         let mut seen_parent = BTreeMap::new();
         let root = build_persistent_checked(
             &records,
             snapshot.root,
             None,
+            0,
             &mut visiting,
             &mut seen_parent,
         )?;
+        if seen_parent.len().saturating_add(1) != records.len()
+            && let Some(&node_id) = records
+                .keys()
+                .find(|&&id| id != snapshot.root && !seen_parent.contains_key(&id))
+        {
+            return Err(PaneModelError::UnreachableNode { node_id });
+        }
         Ok(Self {
             schema_version: snapshot.schema_version,
             root,
@@ -1155,11 +1181,20 @@ fn build_persistent_checked(
     records: &BTreeMap<PaneId, &PaneNodeRecord>,
     id: PaneId,
     parent: Option<PaneId>,
+    depth: usize,
     visiting: &mut HashSet<PaneId>,
     seen_parent: &mut BTreeMap<PaneId, PaneId>,
 ) -> Result<Arc<PersistentNode>, PaneModelError> {
     if !visiting.insert(id) {
         return Err(PaneModelError::CycleDetected { node_id: id });
+    }
+    if depth > PANE_TREE_MAX_DEPTH {
+        visiting.remove(&id);
+        return Err(PaneModelError::TreeTooDeep {
+            node_id: id,
+            depth,
+            max_depth: PANE_TREE_MAX_DEPTH,
+        });
     }
     if let Some(parent_id) = parent
         && let Some(&first_parent) = seen_parent.get(&id)
@@ -1181,8 +1216,31 @@ fn build_persistent_checked(
             None => PaneModelError::MissingRoot { root: id },
         });
     };
-    if let Some(parent_id) = parent {
-        seen_parent.insert(id, parent_id);
+    if let Err(err) = record.constraints.validate(record.id) {
+        visiting.remove(&id);
+        return Err(err);
+    }
+    match parent {
+        None => {
+            if let Some(actual_parent) = record.parent {
+                visiting.remove(&id);
+                return Err(PaneModelError::RootHasParent {
+                    root: id,
+                    parent: actual_parent,
+                });
+            }
+        }
+        Some(parent_id) => {
+            if record.parent != Some(parent_id) {
+                visiting.remove(&id);
+                return Err(PaneModelError::ParentMismatch {
+                    node_id: id,
+                    expected: Some(parent_id),
+                    actual: record.parent,
+                });
+            }
+            seen_parent.insert(id, parent_id);
+        }
     }
     let node = match &record.kind {
         PaneNodeKind::Leaf(leaf) => Arc::new(PersistentNode::Leaf {
@@ -1192,6 +1250,13 @@ fn build_persistent_checked(
             leaf: leaf.clone(),
         }),
         PaneNodeKind::Split(split) => {
+            if split.ratio.numerator() == 0 || split.ratio.denominator() == 0 {
+                visiting.remove(&id);
+                return Err(PaneModelError::InvalidSplitRatio {
+                    numerator: split.ratio.numerator(),
+                    denominator: split.ratio.denominator(),
+                });
+            }
             if split.first == record.id || split.second == record.id {
                 visiting.remove(&id);
                 return Err(PaneModelError::SelfReferentialSplit { node_id: record.id });
@@ -1207,6 +1272,7 @@ fn build_persistent_checked(
                 records,
                 split.first,
                 Some(record.id),
+                depth + 1,
                 visiting,
                 seen_parent,
             )?;
@@ -1214,6 +1280,7 @@ fn build_persistent_checked(
                 records,
                 split.second,
                 Some(record.id),
+                depth + 1,
                 visiting,
                 seen_parent,
             )?;
@@ -2308,6 +2375,82 @@ mod tests {
         assert!(matches!(
             VersionedPaneTree::try_from_snapshot(&cycle),
             Err(PaneModelError::CycleDetected { .. })
+        ));
+
+        // Bad schema version, bad next_id, and unreachable node are rejected.
+        let mut bad_schema = valid.clone();
+        bad_schema.schema_version = PANE_TREE_SCHEMA_VERSION + 1;
+        assert!(matches!(
+            VersionedPaneTree::try_from_snapshot(&bad_schema),
+            Err(PaneModelError::UnsupportedSchemaVersion { .. })
+        ));
+
+        let mut bad_next_id = valid.clone();
+        bad_next_id.next_id = valid.root;
+        assert!(matches!(
+            VersionedPaneTree::try_from_snapshot(&bad_next_id),
+            Err(PaneModelError::NextIdNotGreaterThanExisting { .. })
+        ));
+
+        let mut unreachable = valid.clone();
+        let extra_id = unreachable.next_id;
+        unreachable.next_id = extra_id.checked_next().unwrap();
+        unreachable.nodes.push(PaneNodeRecord::leaf(
+            extra_id,
+            None,
+            PaneLeaf::new("orphan"),
+        ));
+        assert!(matches!(
+            VersionedPaneTree::try_from_snapshot(&unreachable),
+            Err(PaneModelError::UnreachableNode { node_id }) if node_id == extra_id
+        ));
+
+        // Deep chain beyond PANE_TREE_MAX_DEPTH fails cleanly instead of overflowing the stack.
+        let depth_limit = PANE_TREE_MAX_DEPTH as u64 + 1;
+        let mut deep_nodes = Vec::new();
+        let mut next = 1u64;
+        let root_id = PaneId::new(next).unwrap();
+        let mut cur_id = root_id;
+        let mut cur_parent = None;
+        for _ in 0..depth_limit {
+            let left = PaneId::new(next + 1).unwrap();
+            let right = PaneId::new(next + 2).unwrap();
+            next += 2;
+            deep_nodes.push(PaneNodeRecord {
+                id: cur_id,
+                parent: cur_parent,
+                constraints: PaneConstraints::default(),
+                kind: PaneNodeKind::Split(PaneSplit {
+                    axis: SplitAxis::Horizontal,
+                    ratio: PaneSplitRatio::new(1, 1).unwrap(),
+                    first: left,
+                    second: right,
+                }),
+                extensions: BTreeMap::new(),
+            });
+            deep_nodes.push(PaneNodeRecord::leaf(
+                right,
+                Some(cur_id),
+                PaneLeaf::new("leaf"),
+            ));
+            cur_parent = Some(cur_id);
+            cur_id = left;
+        }
+        deep_nodes.push(PaneNodeRecord::leaf(
+            cur_id,
+            cur_parent,
+            PaneLeaf::new("deepest"),
+        ));
+        let deep = PaneTreeSnapshot {
+            schema_version: PANE_TREE_SCHEMA_VERSION,
+            root: root_id,
+            next_id: PaneId::new(next + 1).unwrap(),
+            nodes: deep_nodes,
+            extensions: BTreeMap::new(),
+        };
+        assert!(matches!(
+            VersionedPaneTree::try_from_snapshot(&deep),
+            Err(PaneModelError::TreeTooDeep { .. })
         ));
     }
 }

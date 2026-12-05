@@ -516,7 +516,9 @@ impl StatefulWidget for Tabs<'_> {
             left = left.saturating_add(display_width(self.overflow_left_marker) as u16);
         }
         if visual_right_overflow {
-            right = right.saturating_sub(display_width(self.overflow_right_marker) as u16);
+            right = right
+                .saturating_sub(display_width(self.overflow_right_marker) as u16)
+                .max(left);
             draw_text_span(
                 frame,
                 right,

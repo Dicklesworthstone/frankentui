@@ -6380,40 +6380,29 @@ impl AppModel {
     /// Apply host accessibility preferences (e.g. from browser media queries in
     /// WASM) into the showcase's accessibility settings, theme, and motion scale.
     ///
-    /// After the initial host report, only dimensions that changed relative to
-    /// the previous host snapshot overwrite local `AccessibilityPanel` settings,
-    /// preserving manual user overrides on unchanged dimensions.
+    /// Only dimensions that changed relative to the previous host snapshot
+    /// (initially [`AccessibilityPreferences::none()`](ftui_runtime::AccessibilityPreferences::none))
+    /// overwrite local `AccessibilityPanel` settings, preserving manual user
+    /// overrides on unchanged dimensions even before the first host report.
     pub fn apply_host_a11y_preferences(&mut self, prefs: ftui_runtime::AccessibilityPreferences) {
-        let prev = self.last_host_a11y_prefs;
+        let prev = self
+            .last_host_a11y_prefs
+            .unwrap_or(ftui_runtime::AccessibilityPreferences::none());
         self.last_host_a11y_prefs = Some(prefs);
         self.host_forced_colors = prefs.forced_colors;
         let next_host_hc = prefs.high_contrast || prefs.forced_colors;
-        match prev {
-            None => {
-                if !self.a11y.high_contrast && next_host_hc {
-                    let active_theme = theme::current_theme();
-                    if active_theme != theme::ThemeId::HighContrast {
-                        self.base_theme = active_theme;
-                    }
-                }
-                self.a11y.reduced_motion = prefs.reduced_motion;
-                self.a11y.high_contrast = next_host_hc;
-            }
-            Some(prev) => {
-                if prefs.reduced_motion != prev.reduced_motion {
-                    self.a11y.reduced_motion = prefs.reduced_motion;
-                }
-                let prev_host_hc = prev.high_contrast || prev.forced_colors;
-                if next_host_hc != prev_host_hc {
-                    if !self.a11y.high_contrast && next_host_hc {
-                        let active_theme = theme::current_theme();
-                        if active_theme != theme::ThemeId::HighContrast {
-                            self.base_theme = active_theme;
-                        }
-                    }
-                    self.a11y.high_contrast = next_host_hc;
+        let prev_host_hc = prev.high_contrast || prev.forced_colors;
+        if prefs.reduced_motion != prev.reduced_motion {
+            self.a11y.reduced_motion = prefs.reduced_motion;
+        }
+        if next_host_hc != prev_host_hc {
+            if !self.a11y.high_contrast && next_host_hc {
+                let active_theme = theme::current_theme();
+                if active_theme != theme::ThemeId::HighContrast {
+                    self.base_theme = active_theme;
                 }
             }
+            self.a11y.high_contrast = next_host_hc;
         }
         self.apply_a11y_settings();
     }
@@ -11860,6 +11849,22 @@ mod tests {
         assert!(
             app.a11y.high_contrast,
             "unchanged host contrast flag must not clobber manual high-contrast override"
+        );
+
+        // Manual override before the very first host snapshot must also survive an
+        // unrelated host reduced-motion update.
+        let mut fresh_app = AppModel::new();
+        fresh_app.update(AppMsg::ToggleHighContrast);
+        assert!(fresh_app.a11y.high_contrast);
+        fresh_app.apply_host_a11y_preferences(ftui_runtime::AccessibilityPreferences {
+            reduced_motion: true,
+            high_contrast: false,
+            forced_colors: false,
+        });
+        assert!(fresh_app.a11y.reduced_motion);
+        assert!(
+            fresh_app.a11y.high_contrast,
+            "first lazy host snapshot must not clobber earlier manual high-contrast toggle"
         );
     }
 

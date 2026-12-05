@@ -1564,6 +1564,7 @@ impl<'t> RenderState<'t> {
                 }
             }
             TagEnd::TableCell => {
+                self.finish_inline_html();
                 if let Some(table) = self.table_state.as_mut() {
                     let spans = std::mem::take(&mut self.current_spans);
                     let cell = if spans.is_empty() {
@@ -1689,12 +1690,20 @@ impl<'t> RenderState<'t> {
     }
 
     fn soft_break(&mut self) {
-        self.current_spans.push(Span::raw(String::from(" ")));
+        if self.in_kbd {
+            self.kbd_buffer.push(' ');
+        } else {
+            self.current_spans.push(Span::raw(String::from(" ")));
+        }
     }
 
     fn hard_break(&mut self) {
         if self.in_table() {
-            self.current_spans.push(Span::raw(String::from(" ")));
+            if self.in_kbd {
+                self.kbd_buffer.push(' ');
+            } else {
+                self.current_spans.push(Span::raw(String::from(" ")));
+            }
         } else {
             self.flush_line();
         }
@@ -2280,7 +2289,7 @@ impl<'t> RenderState<'t> {
             .collect()
     }
 
-    fn flush_line(&mut self) {
+    fn finish_inline_html(&mut self) {
         if self.in_kbd {
             self.in_kbd = false;
             let content = std::mem::take(&mut self.kbd_buffer);
@@ -2291,6 +2300,10 @@ impl<'t> RenderState<'t> {
         }
         self.in_sub = false;
         self.in_sup = false;
+    }
+
+    fn flush_line(&mut self) {
+        self.finish_inline_html();
         if self.in_table() {
             return;
         }
@@ -2499,6 +2512,7 @@ impl<'t> RenderState<'t> {
     }
 
     fn flush_footnote_line(&mut self) {
+        self.finish_inline_html();
         if !self.current_spans.is_empty() {
             let spans = std::mem::take(&mut self.current_spans);
             let line = Line::from_spans(spans);
@@ -4125,5 +4139,27 @@ The time complexity is **O(2^n)** which can be improved with memoization."#;
         assert!(inline_html.contains("[Ctrl]"), "got: {inline_html:?}");
         assert!(inline_html.contains("H₂O"), "got: {inline_html:?}");
         assert!(inline_html.contains("x²"), "got: {inline_html:?}");
+
+        // Unclosed inline HTML inside a table cell must not swallow sibling cells or leak out.
+        let unclosed_table = plain(
+            &renderer
+                .render("| Key | Action |\n| --- | --- |\n| <kbd>Ctrl | Save |\n\nAfter table"),
+        );
+        assert!(unclosed_table.contains("[Ctrl]"), "got: {unclosed_table:?}");
+        assert!(
+            unclosed_table.contains("Save"),
+            "sibling cell must not be swallowed into kbd buffer: {unclosed_table:?}"
+        );
+        assert!(
+            unclosed_table.contains("After table"),
+            "following paragraph must remain intact: {unclosed_table:?}"
+        );
+
+        // Soft break inside split <kbd> must stay inside brackets.
+        let split_kbd = plain(&renderer.render("<kbd>Ctrl\n+C</kbd>"));
+        assert!(
+            split_kbd.contains("[Ctrl +C]"),
+            "soft break inside <kbd> should stay inside brackets: {split_kbd:?}"
+        );
     }
 }
