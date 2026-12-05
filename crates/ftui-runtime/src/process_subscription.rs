@@ -562,15 +562,21 @@ fn write_process_input<W: Write + ProcessEndpoint>(
                     stdin.write_all(line.as_bytes())?;
                     stdin.write_all(b"\n")?;
                 } else {
-                    for segment in line.as_bytes().split(|&byte| byte == b'\n') {
+                    for segment in line.split('\n') {
                         let mut rest = segment;
                         while rest.len() > PTY_CANONICAL_CHUNK_BYTES {
-                            let (chunk, tail) = rest.split_at(PTY_CANONICAL_CHUNK_BYTES);
-                            stdin.write_all(chunk)?;
+                            let split_at = rest.floor_char_boundary(PTY_CANONICAL_CHUNK_BYTES);
+                            let split_at = if split_at == 0 {
+                                rest.ceil_char_boundary(1)
+                            } else {
+                                split_at
+                            };
+                            let (chunk, tail) = rest.split_at(split_at);
+                            stdin.write_all(chunk.as_bytes())?;
                             stdin.write_all(end_of_input)?;
                             rest = tail;
                         }
-                        stdin.write_all(rest)?;
+                        stdin.write_all(rest.as_bytes())?;
                         stdin.write_all(b"\n")?;
                     }
                 }
@@ -1531,7 +1537,7 @@ impl<M: Send + 'static> Subscription<M> for ProcessSubscription<M> {
                 let _ = send_terminal_message(
                     &sender,
                     &stop,
-                    self.timeout.map(|timeout| spawn_start + timeout),
+                    self.timeout.and_then(|timeout| spawn_start.checked_add(timeout)),
                     (self.make_msg)(ProcessEvent::Error(
                         "control handle was already used; create fresh control for a new run"
                             .to_owned(),
@@ -1551,7 +1557,7 @@ impl<M: Send + 'static> Subscription<M> for ProcessSubscription<M> {
                 let _ = send_terminal_message(
                     &sender,
                     &stop,
-                    self.timeout.map(|timeout| spawn_start + timeout),
+                    self.timeout.and_then(|timeout| spawn_start.checked_add(timeout)),
                     (self.make_msg)(ProcessEvent::Error(
                         "stdin handle was already used; create fresh input for a new run"
                             .to_owned(),
@@ -1582,7 +1588,8 @@ impl<M: Send + 'static> Subscription<M> for ProcessSubscription<M> {
             let _ = send_terminal_message(
                 &sender,
                 &stop,
-                self.timeout.map(|timeout| spawn_start + timeout),
+                self.timeout
+                    .and_then(|timeout| spawn_start.checked_add(timeout)),
                 (self.make_msg.as_ref())(ProcessEvent::Error(detail)),
             );
         };
@@ -1681,7 +1688,9 @@ impl<M: Send + 'static> Subscription<M> for ProcessSubscription<M> {
         #[cfg(not(unix))]
         let mut group: Option<ProcessGroup> = None;
 
-        let deadline = self.timeout.map(|t| web_time::Instant::now() + t);
+        let deadline = self
+            .timeout
+            .and_then(|t| web_time::Instant::now().checked_add(t));
         let make_msg_ref = std::sync::Arc::clone(&self.make_msg);
         // Use the cancellation token for cooperative stop coordination.
         let token = stop.cancellation_token().clone();

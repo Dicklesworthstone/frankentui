@@ -396,7 +396,9 @@ impl PaneAccessibilityPreferences {
         if !self.large_target {
             return base;
         }
-        let scaled = (u32::from(base) * 3).div_ceil(2) as u16;
+        let scaled = (u32::from(base) * 3)
+            .div_ceil(2)
+            .min(u32::from(u16::MAX)) as u16;
         scaled.max(base.saturating_add(1))
     }
 }

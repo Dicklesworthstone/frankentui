@@ -756,6 +756,7 @@ impl EventRecorder {
     pub fn start(&mut self) {
         match self.state {
             RecordingState::Idle => {
+                self.inner.last_event_time = Instant::now();
                 self.state = RecordingState::Recording;
                 #[cfg(feature = "tracing")]
                 tracing::info!(

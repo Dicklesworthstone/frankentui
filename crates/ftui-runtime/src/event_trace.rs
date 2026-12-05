@@ -821,18 +821,32 @@ impl EventTraceReader {
         Self::from_bytes(&data)
     }
 
+    /// Maximum decompressed trace payload size accepted by `EventTraceReader::from_bytes`
+    /// (protects against gzip decompression bombs).
+    const MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+
     /// Parse trace records from raw bytes.
     ///
     /// Detects gzip compression automatically by checking magic bytes.
     pub fn from_bytes(data: &[u8]) -> io::Result<TraceFile> {
-        let decompressed: Vec<u8>;
         let text_data = if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
             // Gzip compressed
             use flate2::read::GzDecoder;
-            let mut decoder = GzDecoder::new(data);
-            decompressed = Vec::new();
-            let mut buf = decompressed;
-            io::Read::read_to_end(&mut decoder, &mut buf)?;
+            use std::io::Read as _;
+
+            let decoder = GzDecoder::new(data);
+            let mut limited = decoder.take(Self::MAX_DECOMPRESSED_BYTES + 1);
+            let mut buf = Vec::new();
+            limited.read_to_end(&mut buf)?;
+            if buf.len() as u64 > Self::MAX_DECOMPRESSED_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "decompressed event trace exceeds {} byte limit",
+                        Self::MAX_DECOMPRESSED_BYTES
+                    ),
+                ));
+            }
             buf
         } else {
             data.to_vec()
@@ -1191,8 +1205,8 @@ impl EvidenceVerifier {
             ok = false;
         }
 
-        // log_posterior (within epsilon)
-        if (recorded.log_posterior - replayed.log_posterior).abs() > self.epsilon {
+        // log_posterior (within epsilon; NaN always fails verification)
+        if !((recorded.log_posterior - replayed.log_posterior).abs() <= self.epsilon) {
             self.mismatches.push(EvidenceMismatch {
                 index: idx,
                 field: "log_posterior".to_string(),
@@ -1202,8 +1216,8 @@ impl EvidenceVerifier {
             ok = false;
         }
 
-        // loss_avoided (within epsilon)
-        if (recorded.loss_avoided - replayed.loss_avoided).abs() > self.epsilon {
+        // loss_avoided (within epsilon; NaN always fails verification)
+        if !((recorded.loss_avoided - replayed.loss_avoided).abs() <= self.epsilon) {
             self.mismatches.push(EvidenceMismatch {
                 index: idx,
                 field: "loss_avoided".to_string(),
@@ -1213,10 +1227,11 @@ impl EvidenceVerifier {
             ok = false;
         }
 
-        // confidence_interval (within epsilon)
-        if (recorded.confidence_interval.0 - replayed.confidence_interval.0).abs() > self.epsilon
-            || (recorded.confidence_interval.1 - replayed.confidence_interval.1).abs()
-                > self.epsilon
+        // confidence_interval (within epsilon; NaN always fails verification)
+        if !((recorded.confidence_interval.0 - replayed.confidence_interval.0).abs()
+            <= self.epsilon)
+            || !((recorded.confidence_interval.1 - replayed.confidence_interval.1).abs()
+                <= self.epsilon)
         {
             self.mismatches.push(EvidenceMismatch {
                 index: idx,
@@ -1258,7 +1273,7 @@ impl EvidenceVerifier {
                     });
                     ok = false;
                 }
-                if (rec_term.bayes_factor - rep_term.bayes_factor).abs() > self.epsilon {
+                if !((rec_term.bayes_factor - rep_term.bayes_factor).abs() <= self.epsilon) {
                     self.mismatches.push(EvidenceMismatch {
                         index: idx,
                         field: format!("evidence[{ti}].bayes_factor"),

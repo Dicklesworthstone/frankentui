@@ -418,8 +418,11 @@ mod file_storage {
         fn save_all(&self, entries: &HashMap<String, StoredEntry>) -> StorageResult<()> {
             use base64::Engine;
 
-            // Ensure parent directory exists
-            if let Some(parent) = self.path.parent() {
+            // Ensure parent directory exists (bare filenames like "state.json"
+            // yield `Some("")`, which fails `create_dir_all` on Unix).
+            if let Some(parent) = self.path.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 fs::create_dir_all(parent)?;
             }
 
@@ -473,17 +476,25 @@ mod file_storage {
         }
 
         fn is_available(&self) -> bool {
-            // Check if we can write to the directory
-            if let Some(parent) = self.path.parent() {
-                if !parent.exists() {
-                    return std::fs::create_dir_all(parent).is_ok();
-                }
-                // Check write permission (try to create temp file)
-                let test_path = parent.join(".ftui_test_write");
-                if std::fs::write(&test_path, b"test").is_ok() {
-                    let _ = std::fs::remove_file(&test_path);
-                    return true;
-                }
+            // Check if we can write to the directory (map empty parent from
+            // bare filenames like "state.json" to the current directory).
+            let Some(raw_parent) = self.path.parent() else {
+                return false;
+            };
+            let parent = if raw_parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                raw_parent
+            };
+            if !parent.exists() {
+                return std::fs::create_dir_all(parent).is_ok();
+            }
+            // Use a unique probe filename so concurrent callers do not clobber
+            // each other's temporary file.
+            let test_path = self.temp_path();
+            if std::fs::write(&test_path, b"test").is_ok() {
+                let _ = std::fs::remove_file(&test_path);
+                return true;
             }
             false
         }
@@ -573,6 +584,10 @@ impl StateRegistry {
     /// This replaces the in-memory cache with stored data.
     /// Safe to call multiple times; later calls refresh the cache.
     pub fn load(&self) -> StorageResult<usize> {
+        let _flushing = self
+            .flush_lock
+            .lock()
+            .map_err(|_| StorageError::Corruption("flush lock poisoned".into()))?;
         let entries = self.backend.load_all()?;
         let count = entries.len();
 
@@ -667,7 +682,8 @@ impl StateRegistry {
     ///
     /// Returns the removed entry if it existed.
     pub fn remove(&self, key: &str) -> Option<StoredEntry> {
-        let result = self.cache.write().ok()?.remove(key);
+        let mut cache = self.cache.write().ok()?;
+        let result = cache.remove(key);
         if result.is_some()
             && let Ok(mut dirty) = self.dirty.write()
         {
@@ -678,13 +694,21 @@ impl StateRegistry {
 
     /// Clear all state from both cache and storage.
     pub fn clear(&self) -> StorageResult<()> {
+        let _flushing = self
+            .flush_lock
+            .lock()
+            .map_err(|_| StorageError::Corruption("flush lock poisoned".into()))?;
         self.backend.clear()?;
-        if let Ok(mut cache) = self.cache.write() {
-            cache.clear();
-        }
-        if let Ok(mut dirty) = self.dirty.write() {
-            *dirty = false;
-        }
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| StorageError::Corruption("cache lock poisoned".into()))?;
+        cache.clear();
+        let mut dirty = self
+            .dirty
+            .write()
+            .map_err(|_| StorageError::Corruption("dirty lock poisoned".into()))?;
+        *dirty = false;
         Ok(())
     }
 

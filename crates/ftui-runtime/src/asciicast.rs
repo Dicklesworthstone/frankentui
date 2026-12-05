@@ -39,6 +39,8 @@ pub struct AsciicastRecorder<W: Write> {
     height: u16,
     event_count: u64,
     path: Option<PathBuf>,
+    pending_output_utf8: Vec<u8>,
+    pending_input_utf8: Vec<u8>,
 }
 
 impl AsciicastRecorder<BufWriter<File>> {
@@ -112,6 +114,14 @@ impl<W: Write> AsciicastRecorder<W> {
 
     /// Flush output and return the inner writer.
     pub fn finish(mut self) -> io::Result<W> {
+        if !self.pending_output_utf8.is_empty() {
+            let tail = std::mem::take(&mut self.pending_output_utf8);
+            self.write_raw_event("o", &tail)?;
+        }
+        if !self.pending_input_utf8.is_empty() {
+            let tail = std::mem::take(&mut self.pending_input_utf8);
+            self.write_raw_event("i", &tail)?;
+        }
         let duration = self.start.elapsed().as_secs_f64();
         self.output.flush()?;
         if let Some(path) = &self.path {
@@ -134,6 +144,44 @@ impl<W: Write> AsciicastRecorder<W> {
     }
 
     fn record_event(&mut self, kind: &str, data: &[u8]) -> io::Result<()> {
+        let pending = if kind == "i" {
+            &mut self.pending_input_utf8
+        } else {
+            &mut self.pending_output_utf8
+        };
+
+        if data.is_empty() && pending.is_empty() {
+            return self.write_raw_event(kind, &[]);
+        }
+
+        if pending.is_empty() {
+            let (complete, incomplete) = split_incomplete_utf8_tail(data);
+            if !incomplete.is_empty() {
+                pending.extend_from_slice(incomplete);
+            }
+            if !complete.is_empty() {
+                self.write_raw_event(kind, complete)?;
+            }
+            return Ok(());
+        }
+
+        let mut combined = std::mem::take(pending);
+        combined.extend_from_slice(data);
+        let (complete, incomplete) = split_incomplete_utf8_tail(&combined);
+        if !incomplete.is_empty() {
+            if kind == "i" {
+                self.pending_input_utf8.extend_from_slice(incomplete);
+            } else {
+                self.pending_output_utf8.extend_from_slice(incomplete);
+            }
+        }
+        if !complete.is_empty() {
+            self.write_raw_event(kind, complete)?;
+        }
+        Ok(())
+    }
+
+    fn write_raw_event(&mut self, kind: &str, data: &[u8]) -> io::Result<()> {
         let time = self.start.elapsed().as_secs_f64();
         let text = String::from_utf8_lossy(data);
         let escaped = escape_json(&text);
@@ -164,8 +212,27 @@ impl<W: Write> AsciicastRecorder<W> {
             height,
             event_count: 0,
             path,
+            pending_output_utf8: Vec::new(),
+            pending_input_utf8: Vec::new(),
         })
     }
+}
+
+/// Split `bytes` into `(complete_prefix, incomplete_utf8_tail)` so a valid
+/// multi-byte UTF-8 sequence split across chunk boundaries is deferred until
+/// its remaining continuation bytes arrive.
+fn split_incomplete_utf8_tail(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let tail_start = bytes.len().saturating_sub(3);
+    for start in tail_start..bytes.len() {
+        match std::str::from_utf8(&bytes[start..]) {
+            Ok(_) => return (bytes, &[]),
+            Err(err) if err.valid_up_to() == 0 && err.error_len().is_none() => {
+                return (&bytes[..start], &bytes[start..]);
+            }
+            Err(_) => {}
+        }
+    }
+    (bytes, &[])
 }
 
 /// Writer that mirrors terminal output into an asciicast recorder.
