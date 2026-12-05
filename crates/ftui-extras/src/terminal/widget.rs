@@ -77,7 +77,11 @@ impl TerminalEmulator {
 
     /// Convert a terminal cell to a buffer cell.
     fn convert_cell(&self, term_cell: &TerminalCell) -> BufferCell {
-        let ch = term_cell.ch;
+        self.convert_cell_with_char(term_cell, term_cell.ch)
+    }
+
+    /// Convert a terminal cell to a buffer cell with an explicit character override.
+    fn convert_cell_with_char(&self, term_cell: &TerminalCell, ch: char) -> BufferCell {
         let fg = term_cell
             .fg
             .map(color_to_packed)
@@ -193,7 +197,7 @@ impl TerminalEmulatorState {
     /// Scroll up by the given number of lines (into scrollback).
     pub fn scroll_up(&mut self, lines: usize) {
         let max_scroll = self.terminal.scrollback().len();
-        self.scroll_offset = (self.scroll_offset + lines).min(max_scroll);
+        self.scroll_offset = self.scroll_offset.saturating_add(lines).min(max_scroll);
     }
 
     /// Scroll down by the given number of lines (toward current view).
@@ -238,12 +242,28 @@ impl StatefulWidget for TerminalEmulator {
             for y in 0..scroll_lines {
                 let scrollback_line_idx = state.scroll_offset - 1 - y;
                 if let Some(line) = scrollback.line(scrollback_line_idx) {
-                    let buf_y = area.y + y as u16;
+                    let buf_y = area.y.saturating_add(y as u16);
                     for (x, term_cell) in line.iter().enumerate() {
                         if x >= area.width as usize {
                             break;
                         }
-                        let buf_x = area.x + x as u16;
+                        if term_cell.is_wide_continuation() {
+                            let preceded_by_wide = x
+                                .checked_sub(1)
+                                .and_then(|px| line.get(px))
+                                .is_some_and(|prev| {
+                                    !prev.is_wide_continuation()
+                                        && BufferCell::from_char(prev.ch).content.width() > 1
+                                });
+                            if preceded_by_wide {
+                                continue;
+                            }
+                            let buf_x = area.x.saturating_add(x as u16);
+                            let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                            frame.buffer.set_fast(buf_x, buf_y, buf_cell);
+                            continue;
+                        }
+                        let buf_x = area.x.saturating_add(x as u16);
                         let buf_cell = self.convert_cell(term_cell);
                         frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                     }
@@ -254,10 +274,26 @@ impl StatefulWidget for TerminalEmulator {
             let grid_start_y = scroll_lines as u16;
             let grid_lines = area.height.saturating_sub(grid_start_y);
             for y in 0..grid_lines.min(terminal.height()) {
+                let buf_y = area.y.saturating_add(grid_start_y).saturating_add(y);
                 for x in 0..area.width.min(terminal.width()) {
                     if let Some(term_cell) = terminal.cell(x, y) {
-                        let buf_x = area.x + x;
-                        let buf_y = area.y + grid_start_y + y;
+                        if term_cell.is_wide_continuation() {
+                            let preceded_by_wide = x
+                                .checked_sub(1)
+                                .and_then(|px| terminal.cell(px, y))
+                                .is_some_and(|prev| {
+                                    !prev.is_wide_continuation()
+                                        && BufferCell::from_char(prev.ch).content.width() > 1
+                                });
+                            if preceded_by_wide {
+                                continue;
+                            }
+                            let buf_x = area.x.saturating_add(x);
+                            let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                            frame.buffer.set_fast(buf_x, buf_y, buf_cell);
+                            continue;
+                        }
+                        let buf_x = area.x.saturating_add(x);
                         let buf_cell = self.convert_cell(term_cell);
                         frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                     }
@@ -266,10 +302,26 @@ impl StatefulWidget for TerminalEmulator {
         } else {
             // No scrollback offset - render current grid
             for y in 0..area.height.min(terminal.height()) {
+                let buf_y = area.y.saturating_add(y);
                 for x in 0..area.width.min(terminal.width()) {
                     if let Some(term_cell) = terminal.cell(x, y) {
-                        let buf_x = area.x + x;
-                        let buf_y = area.y + y;
+                        if term_cell.is_wide_continuation() {
+                            let preceded_by_wide = x
+                                .checked_sub(1)
+                                .and_then(|px| terminal.cell(px, y))
+                                .is_some_and(|prev| {
+                                    !prev.is_wide_continuation()
+                                        && BufferCell::from_char(prev.ch).content.width() > 1
+                                });
+                            if preceded_by_wide {
+                                continue;
+                            }
+                            let buf_x = area.x.saturating_add(x);
+                            let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                            frame.buffer.set_fast(buf_x, buf_y, buf_cell);
+                            continue;
+                        }
+                        let buf_x = area.x.saturating_add(x);
                         let buf_cell = self.convert_cell(term_cell);
                         frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                     }
@@ -327,8 +379,8 @@ impl Widget for TerminalEmulator {
         // Widget trait render is a no-op; use StatefulWidget for proper rendering
         // This just clears the area with spaces
         let empty = BufferCell::from_char(' ');
-        for y in area.y..area.y + area.height {
-            for x in area.x..area.x + area.width {
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
                 frame.buffer.set_fast(x, y, empty);
             }
         }

@@ -1099,7 +1099,7 @@ impl StatefulWidget for Form {
         // Apply base style
         set_style_area(&mut frame.buffer, area, self.style);
 
-        let label_w = self.effective_label_width();
+        let label_w = self.effective_label_width().min(area.width);
         let value_x = area.x.saturating_add(label_w);
         let value_width = area.width.saturating_sub(label_w);
 
@@ -1228,7 +1228,10 @@ impl StatefulWidget for Form {
                     label_width
                 };
                 let sep_x = area.x.saturating_add(label_render_width);
-                draw_str(frame, sep_x, y, ": ", label_style, 2);
+                let sep_width = area.right().saturating_sub(sep_x).min(2);
+                if sep_width > 0 {
+                    draw_str(frame, sep_x, y, ": ", label_style, sep_width);
+                }
 
                 // Draw field value
                 let field_style = if is_disabled {
@@ -1767,7 +1770,7 @@ fn draw_str(frame: &mut Frame, x: u16, y: u16, s: &str, style: Style, max_width:
         if w == 0 {
             continue;
         }
-        if col + w > max_width {
+        if w > max_width.saturating_sub(col) {
             break;
         }
 

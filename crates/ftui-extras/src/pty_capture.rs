@@ -76,6 +76,7 @@ pub struct PtyCapture {
     rx: mpsc::Receiver<ReaderMsg>,
     reader_thread: Option<thread::JoinHandle<()>>,
     eof: bool,
+    pending_err: Option<io::Error>,
 }
 
 impl fmt::Debug for PtyCapture {
@@ -139,6 +140,7 @@ impl PtyCapture {
             rx,
             reader_thread: Some(reader_thread),
             eof: false,
+            pending_err: None,
         })
     }
 
@@ -149,6 +151,9 @@ impl PtyCapture {
 
     /// Read available output, waiting up to `timeout` for the first chunk.
     pub fn read_available_with_timeout(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
+        if let Some(err) = self.pending_err.take() {
+            return Err(err);
+        }
         if self.eof {
             return Ok(Vec::new());
         }
@@ -173,7 +178,14 @@ impl PtyCapture {
                     self.eof = true;
                     break;
                 }
-                ReaderMsg::Err(err) => return Err(err),
+                ReaderMsg::Err(err) => {
+                    self.eof = true;
+                    if output.is_empty() {
+                        return Err(err);
+                    }
+                    self.pending_err = Some(err);
+                    break;
+                }
             }
 
             match self.rx.try_recv() {

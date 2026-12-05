@@ -353,7 +353,7 @@ impl SvgExporter {
 
         out.push_str("<g font-family=\"");
         svg_attr_escape_into(&mut out, &self.font_family);
-        write!(out, "\" font-size=\"{font_size}\">").unwrap();
+        write!(out, "\" font-size=\"{font_size}\" fill=\"#ffffff\">").unwrap();
 
         for y in 0..buffer.height() {
             for x in 0..buffer.width() {

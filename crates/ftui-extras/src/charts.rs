@@ -1051,9 +1051,9 @@ impl Widget for LineChart<'_> {
                 let y = if n == 1 {
                     chart_area.y
                 } else {
-                    chart_area.y
-                        + (i as u32 * chart_area.height.saturating_sub(1) as u32
-                            / (n as u32 - 1).max(1)) as u16
+                    let offset = (i as u64 * u64::from(chart_area.height.saturating_sub(1)))
+                        / (n as u64 - 1).max(1);
+                    chart_area.y.saturating_add(offset as u16)
                 };
                 let max_len = y_axis_width.saturating_sub(1) as usize;
                 let label_width = display_width(label).min(max_len);

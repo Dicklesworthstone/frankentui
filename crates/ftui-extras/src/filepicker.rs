@@ -121,12 +121,13 @@ impl FilePickerFilter {
         }
         // Extension filter
         if !self.allowed_extensions.is_empty() {
-            let ext = entry
-                .name
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let Some(ext) = std::path::Path::new(&entry.name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+            else {
+                return false;
+            };
             return self
                 .allowed_extensions
                 .iter()
@@ -389,7 +390,9 @@ impl FilePicker {
                 return;
             }
 
-            let end = (scroll_offset + area.height as usize).min(self.filtered_indices.len());
+            let end = scroll_offset
+                .saturating_add(area.height as usize)
+                .min(self.filtered_indices.len());
             for (row, filtered_index) in (scroll_offset..end).enumerate() {
                 let Some(&entry_index) = self.filtered_indices.get(filtered_index) else {
                     continue;

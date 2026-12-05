@@ -1151,6 +1151,19 @@ impl Grid {
     /// See [`TerminalState::extract_text`] for full semantics.
     #[must_use]
     pub fn extract_text(&self, start_x: u16, start_y: u16, end_x: u16, end_y: u16) -> String {
+        if self.width == 0 || self.height == 0 {
+            return String::new();
+        }
+
+        // Clamp to grid bounds before normalizing reading order so out-of-bounds
+        // endpoints cannot invert a single-row selection after clamping.
+        let max_x = self.width - 1;
+        let max_y = self.height - 1;
+        let start_x = start_x.min(max_x);
+        let start_y = start_y.min(max_y);
+        let end_x = end_x.min(max_x);
+        let end_y = end_y.min(max_y);
+
         // Normalize so start is before end in reading order.
         let (sx, sy, ex, ey) = if (start_y, start_x) <= (end_y, end_x) {
             (start_x, start_y, end_x, end_y)
@@ -1158,39 +1171,35 @@ impl Grid {
             (end_x, end_y, start_x, start_y)
         };
 
-        // Clamp to grid bounds.
-        let sy = sy.min(self.height.saturating_sub(1));
-        let ey = ey.min(self.height.saturating_sub(1));
-        let sx = sx.min(self.width.saturating_sub(1));
-        let ex = ex.min(self.width.saturating_sub(1));
-
         if sy == ey {
-            // Single-line selection: extract [sx..=ex] and trim.
-            return self.extract_row_range(sy, sx, ex);
+            // Single-line selection: extract [sx..=ex] and trim trailing spaces.
+            return self.extract_row_range(sy, sx, ex, true);
         }
 
         let mut result = String::new();
 
-        // First row: sx .. end of row
-        let first = self.extract_row_range(sy, sx, self.width.saturating_sub(1));
+        // First row: sx .. end of row. Preserve trailing spaces when the row
+        // soft-wraps into the next line so word boundaries survive copying.
+        let first_is_hard = self.line_flag(sy) == LineFlag::HardNewline;
+        let first = self.extract_row_range(sy, sx, max_x, first_is_hard);
         result.push_str(&first);
 
-        // Separator after first row depends on its line flag.
-        if self.line_flag(sy) == LineFlag::HardNewline {
+        if first_is_hard {
             result.push('\n');
         }
 
         // Middle rows (full rows)
         for y in (sy + 1)..ey {
-            let row = self.extract_row_range(y, 0, self.width.saturating_sub(1));
+            let is_hard = self.line_flag(y) == LineFlag::HardNewline;
+            let row = self.extract_row_range(y, 0, max_x, is_hard);
             result.push_str(&row);
-            if self.line_flag(y) == LineFlag::HardNewline {
+            if is_hard {
                 result.push('\n');
             }
         }
 
-        // Last row: 0 .. ex
-        let last = self.extract_row_range(ey, 0, ex);
+        // Last row: 0 .. ex (always trim trailing empty padding)
+        let last = self.extract_row_range(ey, 0, ex, true);
         result.push_str(&last);
 
         // Trim trailing newlines — matches terminal emulator copy behavior
@@ -1199,8 +1208,15 @@ impl Grid {
         trimmed.to_owned()
     }
 
-    /// Extract and trim a single row segment `[col_start..=col_end]`.
-    fn extract_row_range(&self, y: u16, col_start: u16, col_end: u16) -> String {
+    /// Extract a single row segment `[col_start..=col_end]`, optionally trimming
+    /// trailing space padding.
+    fn extract_row_range(
+        &self,
+        y: u16,
+        col_start: u16,
+        col_end: u16,
+        trim_trailing_spaces: bool,
+    ) -> String {
         let mut s = String::new();
         let start = col_start.min(self.width.saturating_sub(1));
         let end = col_end.min(self.width.saturating_sub(1));
@@ -1215,9 +1231,11 @@ impl Grid {
             }
         }
 
-        // Trim trailing whitespace (spaces only; preserve other content).
-        let trimmed = s.trim_end_matches(' ');
-        trimmed.to_owned()
+        if trim_trailing_spaces {
+            s.trim_end_matches(' ').to_owned()
+        } else {
+            s
+        }
     }
 }
 

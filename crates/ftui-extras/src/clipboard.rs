@@ -179,13 +179,17 @@ impl Clipboard {
 
         // OSC 52 via multiplexer passthrough
         if caps.needs_passthrough_wrap() {
-            let passthrough = if caps.in_tmux {
-                PassthroughMode::Tmux
-            } else {
-                PassthroughMode::Screen
-            };
             let (backend, fallback) =
                 apply_backend_override(caps, ClipboardBackend::Osc52, external);
+            let passthrough = if matches!(backend, ClipboardBackend::Osc52) {
+                if caps.in_tmux {
+                    PassthroughMode::Tmux
+                } else {
+                    PassthroughMode::Screen
+                }
+            } else {
+                PassthroughMode::None
+            };
             log_detected(backend);
             return Self {
                 caps,
@@ -251,7 +255,7 @@ impl Clipboard {
     /// Return true if OSC 52 is supported.
     #[must_use]
     pub const fn supports_osc52(&self) -> bool {
-        self.caps.use_clipboard() || !matches!(self.passthrough, PassthroughMode::None)
+        self.is_osc52_usable()
     }
 
     /// Return the maximum allowed OSC 52 base64 payload size.
@@ -286,7 +290,8 @@ impl Clipboard {
     /// Return true when OSC 52 is usable (directly or via passthrough).
     #[must_use]
     const fn is_osc52_usable(&self) -> bool {
-        self.caps.use_clipboard() || !matches!(self.passthrough, PassthroughMode::None)
+        matches!(self.backend, ClipboardBackend::Osc52)
+            && (self.caps.use_clipboard() || !matches!(self.passthrough, PassthroughMode::None))
     }
 
     /// Write an OSC 52 query sequence to request clipboard content.
