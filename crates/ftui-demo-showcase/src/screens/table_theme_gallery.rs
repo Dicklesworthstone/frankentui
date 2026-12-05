@@ -507,6 +507,11 @@ impl TableThemeGallery {
         self.log_preset_action("table_theme_save", &name, &theme, None, None);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_export_path_for_test(&mut self, path: impl Into<String>) {
+        self.export_path = path.into();
+    }
+
     fn export_selected(&mut self) -> Option<String> {
         if self.preset_count() == 0 {
             return None;

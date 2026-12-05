@@ -964,23 +964,30 @@ and proper Unicode handling throughout.
         self.update_status();
     }
 
-    /// Calculate the byte offset for the current cursor position.
+    /// Calculate the byte offset for the current cursor position, preserving
+    /// exact byte offsets for both LF and CRLF line endings.
     fn cursor_to_byte_offset(&self) -> usize {
         let cursor = self.editor.cursor();
         let text = self.editor.text();
         let mut byte_offset = 0;
-        for (line_idx, line) in text.lines().enumerate() {
+        for (line_idx, raw_line) in text.split_inclusive('\n').enumerate() {
             if line_idx == cursor.line {
-                // Count chars up to cursor.grapheme (approximation for ASCII search)
-                for (c_idx, c) in line.chars().enumerate() {
-                    if c_idx >= cursor.grapheme {
+                let line_text = raw_line
+                    .strip_suffix("\r\n")
+                    .or_else(|| raw_line.strip_suffix('\n'))
+                    .unwrap_or(raw_line);
+                for (g_idx, g) in
+                    unicode_segmentation::UnicodeSegmentation::graphemes(line_text, true)
+                        .enumerate()
+                {
+                    if g_idx >= cursor.grapheme {
                         break;
                     }
-                    byte_offset += c.len_utf8();
+                    byte_offset += g.len();
                 }
                 break;
             }
-            byte_offset += line.len() + 1; // +1 for newline
+            byte_offset += raw_line.len();
         }
         byte_offset
     }
@@ -2751,22 +2758,35 @@ mod tests {
         assert_eq!(cursor.grapheme, 2);
         assert_eq!(cursor.visual_col, 4);
 
-        // CRLF line endings must not drift subsequent line match columns.
-        screen.editor.set_text("line1\r\nline2\r\nabc target");
+        // CRLF line endings must not drift subsequent line match columns or
+        // nearest-match selection via cursor_to_byte_offset.
+        screen
+            .editor
+            .set_text("line1\r\nline2\r\nabc target\r\nxyz target");
+        screen
+            .editor
+            .editor_mut()
+            .set_cursor(ftui_text::CursorPosition::new(3, 4, 4));
         screen.search_input.set_value("target");
         screen.do_search();
-        assert_eq!(screen.search_results.len(), 1);
+        assert_eq!(screen.search_results.len(), 2);
+        assert_eq!(screen.current_match, Some(1));
         let crlf_cursor = screen.editor.cursor();
-        assert_eq!(crlf_cursor.line, 2);
+        assert_eq!(crlf_cursor.line, 3);
         assert_eq!(crlf_cursor.grapheme, 4);
         assert_eq!(crlf_cursor.visual_col, 4);
 
         // In-bounds stale slice whose content no longer matches the query must
         // refresh instead of overwriting unrelated text.
-        screen.editor.set_text("line1\r\nline2\r\nabc OTHER!");
+        screen
+            .editor
+            .set_text("line1\r\nline2\r\nabc OTHER!\r\nxyz OTHER!");
         screen.replace_input.set_value("REPL");
         screen.replace_current();
-        assert_eq!(screen.editor.text(), "line1\r\nline2\r\nabc OTHER!");
+        assert_eq!(
+            screen.editor.text(),
+            "line1\r\nline2\r\nabc OTHER!\r\nxyz OTHER!"
+        );
         assert!(screen.search_results.is_empty());
 
         // Closing the search panel after matches become empty and then restoring

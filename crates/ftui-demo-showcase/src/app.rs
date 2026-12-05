@@ -11789,6 +11789,16 @@ mod tests {
 
         // TableThemeGallery consumes 'm'/'h'/'l' and returns Cmd::SetClipboard on 'e'.
         app.current_screen = ScreenId::TableThemeGallery;
+        let export_path = std::env::temp_dir()
+            .join(format!(
+                "ftui_table_theme_export_test_{}.json",
+                std::process::id()
+            ))
+            .display()
+            .to_string();
+        app.screens
+            .table_theme_gallery
+            .set_export_path_for_test(export_path);
         let initial_mouse = app.mouse_capture_enabled;
         app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
             code: KeyCode::Char('m'),

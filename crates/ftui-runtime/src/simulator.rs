@@ -178,7 +178,7 @@ impl<M: Model> ProgramSimulator<M> {
             clipboard_requests: Vec::new(),
             errors: Vec::new(),
             state_registry: None,
-            locale_context: LocaleContext::global(),
+            locale_context: LocaleContext::new("en"),
             accessibility: None,
             a11y_preferences: AccessibilityPreferences::none(),
             a11y_tree: A11yTree::empty(),
@@ -234,7 +234,7 @@ impl<M: Model> ProgramSimulator<M> {
         &self.locale_context
     }
 
-    /// Enable the local accessibility channel, mirroring [`Program`] and `StepProgram`.
+    /// Enable the local accessibility channel, mirroring [`crate::program::Program`] and `StepProgram`.
     #[must_use]
     pub fn with_accessibility(mut self, policy: ScreenReaderPolicy) -> Self {
         self.set_accessibility_policy(Some(policy));
@@ -633,7 +633,7 @@ impl<M: Model> ProgramSimulator<M> {
             self.a11y_order = a11y_order;
             self.a11y_announcements = batch.announcements;
             self.a11y_dropped = batch.dropped_count;
-            if changed {
+            if changed && self.running && !self.shutdown_complete {
                 let cmd = self.model.on_accessibility(AccessibilityFrame {
                     frame_idx: rendered_frame_idx,
                     tree: &self.a11y_tree,
@@ -2753,6 +2753,12 @@ mod tests {
             *sim.model().directions.borrow(),
             vec![TextDirection::Rtl, TextDirection::Ltr]
         );
+        assert_eq!(sim.model().callbacks, 2);
+
+        // After shutdown/cancel, capturing a frame must not invoke on_accessibility.
+        sim.cancel();
+        sim.model_mut().label = "AfterCancel";
+        let _ = sim.capture_frame(20, 5);
         assert_eq!(sim.model().callbacks, 2);
     }
 }

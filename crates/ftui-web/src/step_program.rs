@@ -159,6 +159,8 @@ pub struct StepProgram<M: Model> {
     a11y_dropped: usize,
     /// Locale context governing `frame.text_direction` (defaults to global).
     locale_context: LocaleContext,
+    /// True when `locale_context` is still the default thread-local global handle.
+    uses_default_global_locale: bool,
     /// Last observed locale context version for reactive dirty tracking.
     locale_version: u64,
 }
@@ -196,6 +198,7 @@ impl<M: Model> StepProgram<M> {
             a11y_announcements: Vec::new(),
             a11y_dropped: 0,
             locale_context,
+            uses_default_global_locale: true,
             locale_version,
         }
     }
@@ -236,6 +239,7 @@ impl<M: Model> StepProgram<M> {
             a11y_announcements: Vec::new(),
             a11y_dropped: 0,
             locale_context,
+            uses_default_global_locale: true,
             locale_version,
         }
     }
@@ -245,6 +249,7 @@ impl<M: Model> StepProgram<M> {
     pub fn with_locale_context(mut self, locale_context: LocaleContext) -> Self {
         self.locale_version = locale_context.version();
         self.locale_context = locale_context;
+        self.uses_default_global_locale = false;
         self.dirty = true;
         self
     }
@@ -253,15 +258,31 @@ impl<M: Model> StepProgram<M> {
     #[must_use]
     pub fn with_locale(mut self, locale: impl Into<Locale>) -> Self {
         self.locale_context = LocaleContext::new(locale);
+        self.uses_default_global_locale = false;
         self.locale_version = self.locale_context.version();
         self.dirty = true;
         self
     }
 
     /// Update the active locale and mark the next step dirty when changed.
+    ///
+    /// Detaches from the default thread-local global context on first call so
+    /// updating one `StepProgram`'s locale never pollutes sibling instances on
+    /// the same thread or browser page.
     pub fn set_locale(&mut self, locale: impl Into<Locale>) {
-        self.locale_context.set_locale(locale);
-        self.check_locale_change();
+        let locale = locale.into();
+        if self.uses_default_global_locale {
+            let changed = self.locale_context.current_locale() != locale;
+            self.locale_context = LocaleContext::new(locale);
+            self.uses_default_global_locale = false;
+            self.locale_version = self.locale_context.version();
+            if changed {
+                self.dirty = true;
+            }
+        } else {
+            self.locale_context.set_locale(locale);
+            self.check_locale_change();
+        }
     }
 
     /// Access the active [`LocaleContext`].
@@ -824,12 +845,14 @@ impl<M: Model> StepProgram<M> {
                 .links_mut()
                 .begin_frame(&[prev]);
         }
+        self.locale_version = self.locale_context.version();
+        let text_direction = self.locale_context.direction().into();
         let mut a11y_builder = self.accessibility.map(|_| A11yTreeBuilder::new());
         let (rendered_buffer, a11y_order) = {
             let (pool, links) = self.backend.presenter_mut().pool_and_links_mut();
             let mut frame = Frame::from_buffer(render_buf, pool);
             frame.set_links(links);
-            frame.text_direction = self.locale_context.direction().into();
+            frame.text_direction = text_direction;
             if let Some(builder) = a11y_builder.as_mut() {
                 frame.set_a11y(builder);
             }
@@ -2488,6 +2511,40 @@ mod tests {
         assert_eq!(
             *prog.model().directions.borrow(),
             vec![TextDirection::Rtl, TextDirection::Ltr]
+        );
+
+        // Calling set_locale on a default StepProgram detaches from global
+        // locale so sibling instances on the same thread are unaffected.
+        let mut prog_a = StepProgram::new(
+            DirModel {
+                directions: RefCell::new(Vec::new()),
+            },
+            20,
+            5,
+        );
+        let mut prog_b = StepProgram::new(
+            DirModel {
+                directions: RefCell::new(Vec::new()),
+            },
+            20,
+            5,
+        );
+        prog_a.init().unwrap();
+        prog_b.init().unwrap();
+        let b_initial_dir = *prog_b.model().directions.borrow().last().unwrap();
+        prog_a.set_locale("ar");
+        assert!(prog_a.step().unwrap().rendered);
+        assert_eq!(
+            *prog_a.model().directions.borrow().last().unwrap(),
+            TextDirection::Rtl
+        );
+        assert!(
+            !prog_b.step().unwrap().rendered,
+            "sibling StepProgram must not be dirtied by prog_a.set_locale"
+        );
+        assert_eq!(
+            *prog_b.model().directions.borrow().last().unwrap(),
+            b_initial_dir
         );
     }
 }
