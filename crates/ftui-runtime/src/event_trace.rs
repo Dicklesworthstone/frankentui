@@ -2275,4 +2275,20 @@ mod tests {
         assert_eq!(evidence[0].0.action, "dirty_rows");
         assert_eq!(evidence[1].0.action, "sample");
     }
+
+    #[test]
+    fn evidence_verifier_rejects_nan_values() {
+        let recorded = make_test_evidence(DecisionDomain::DiffStrategy, "dirty_rows", 0);
+        let mut verifier = EvidenceVerifier::new(vec![recorded.clone()]);
+        let mut replayed = recorded;
+        replayed.log_posterior = f64::NAN;
+        replayed.loss_avoided = f64::NAN;
+        replayed.confidence_interval = (f64::NAN, 1.0);
+        assert!(
+            !verifier.verify(&replayed),
+            "NaN metrics must never pass epsilon verification"
+        );
+        assert!(!verifier.is_deterministic());
+        assert!(verifier.mismatches().len() >= 3);
+    }
 }

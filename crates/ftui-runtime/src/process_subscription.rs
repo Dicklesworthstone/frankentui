@@ -1537,7 +1537,8 @@ impl<M: Send + 'static> Subscription<M> for ProcessSubscription<M> {
                 let _ = send_terminal_message(
                     &sender,
                     &stop,
-                    self.timeout.and_then(|timeout| spawn_start.checked_add(timeout)),
+                    self.timeout
+                        .and_then(|timeout| spawn_start.checked_add(timeout)),
                     (self.make_msg)(ProcessEvent::Error(
                         "control handle was already used; create fresh control for a new run"
                             .to_owned(),
@@ -1557,7 +1558,8 @@ impl<M: Send + 'static> Subscription<M> for ProcessSubscription<M> {
                 let _ = send_terminal_message(
                     &sender,
                     &stop,
-                    self.timeout.and_then(|timeout| spawn_start.checked_add(timeout)),
+                    self.timeout
+                        .and_then(|timeout| spawn_start.checked_add(timeout)),
                     (self.make_msg)(ProcessEvent::Error(
                         "stdin handle was already used; create fresh input for a new run"
                             .to_owned(),

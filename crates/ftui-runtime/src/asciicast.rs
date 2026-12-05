@@ -522,4 +522,27 @@ mod tests {
         let lines: Vec<&str> = output.lines().collect();
         assert_eq!(lines.len(), 1); // header only
     }
+
+    #[test]
+    fn split_multibyte_utf8_across_chunks_does_not_emit_replacement_char() {
+        let mut recorder = make_recorder(80, 24);
+        let text = "hi 🎉 漢字 é!";
+        let bytes = text.as_bytes();
+        // Feed 1 byte at a time to split every multi-byte UTF-8 codepoint.
+        for b in bytes {
+            recorder.record_output(std::slice::from_ref(b)).unwrap();
+        }
+        let output = output_string(recorder);
+        assert!(
+            !output.contains('\u{FFFD}'),
+            "split UTF-8 must not produce replacement chars: {output}"
+        );
+        let mut reconstructed = String::new();
+        for line in output.lines().skip(1) {
+            let start = line.find(",\"o\",\"").unwrap() + 6;
+            let end = line.rfind("\"]").unwrap();
+            reconstructed.push_str(&line[start..end]);
+        }
+        assert_eq!(reconstructed, text);
+    }
 }
