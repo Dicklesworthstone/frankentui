@@ -1544,7 +1544,7 @@ impl TerminalCapabilitiesScreen {
         active_rows: &[CapabilityRow],
         env: &EnvSnapshot,
         timestamp_ms: u64,
-    ) -> ReportStatus {
+    ) -> (ReportStatus, Option<String>) {
         let path = Self::report_path();
         let comparison_rows = self.build_comparison_rows(detected, simulated);
 
@@ -1592,11 +1592,14 @@ impl TerminalCapabilitiesScreen {
         let line = match serde_json::to_string(&report) {
             Ok(line) => line,
             Err(err) => {
-                return ReportStatus {
-                    path,
-                    success: false,
-                    error: Some(err.to_string()),
-                };
+                return (
+                    ReportStatus {
+                        path,
+                        success: false,
+                        error: Some(err.to_string()),
+                    },
+                    None,
+                );
             }
         };
 
@@ -1606,7 +1609,7 @@ impl TerminalCapabilitiesScreen {
             .open(&path)
             .and_then(|mut file| writeln!(file, "{}", line));
 
-        match result {
+        let status = match result {
             Ok(()) => ReportStatus {
                 path,
                 success: true,
@@ -1617,7 +1620,8 @@ impl TerminalCapabilitiesScreen {
                 success: false,
                 error: Some(err.to_string()),
             },
-        }
+        };
+        (status, Some(line))
     }
 }
 
@@ -1736,7 +1740,7 @@ impl Screen for TerminalCapabilitiesScreen {
                 KeyCode::Char('e') | KeyCode::Char('E') => {
                     let env = self.env_override.clone().unwrap_or_else(EnvSnapshot::read);
                     let mut entry = DiagnosticEntry::new(DiagnosticEventKind::ReportExported);
-                    let report_status =
+                    let (report_status, payload) =
                         self.export_report(&detected, &simulated, &rows, &env, entry.timestamp_ms);
                     self.last_report = Some(report_status.clone());
                     entry = entry
@@ -1748,6 +1752,9 @@ impl Screen for TerminalCapabilitiesScreen {
                                 .unwrap_or("detected"),
                         );
                     self.diagnostic_log.record(entry);
+                    if let Some(payload) = payload {
+                        return Cmd::set_clipboard(payload);
+                    }
                 }
                 // Quick profile selection: 1-5 pick common profiles
                 // 1=Modern, 2=Xterm256, 3=Vt100, 4=Dumb, 5=Tmux

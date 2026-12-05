@@ -566,81 +566,62 @@ impl DeterminismLab {
         value.replace('\\', "\\\\").replace('"', "\\\"")
     }
 
-    fn export_report(&mut self) {
+    fn export_report(&mut self) -> String {
         let path = self.export_path.clone();
-        let mut message = String::new();
-        let mut ok = true;
 
-        match OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(mut file) => {
-                let env_json = determinism::demo_env_json();
-                let hash_key = determinism::demo_hash_key(
-                    self.current_buffer.width(),
-                    self.current_buffer.height(),
-                );
-                let run_id = determinism::demo_run_id();
-                let run_id_json = run_id
-                    .as_ref()
-                    .map(|value| format!("\"{}\"", Self::json_escape(value)))
-                    .unwrap_or_else(|| "null".to_string());
-                let env_line = format!(
-                    "{{\"event\":\"determinism_env\",\"timestamp\":\"{}\",\"run_id\":{},\"hash_key\":\"{}\",\"seed\":{},\"width\":{},\"height\":{},\"env\":{}}}\n",
-                    determinism::chrono_like_timestamp(),
-                    run_id_json,
-                    Self::json_escape(&hash_key),
-                    self.seed,
-                    self.current_buffer.width(),
-                    self.current_buffer.height(),
-                    env_json
-                );
-                if let Err(err) = file.write_all(env_line.as_bytes()) {
-                    ok = false;
-                    message = format!("env write failed: {err}");
-                }
-                if !ok {
-                    self.last_export = Some(ExportStatus { path, ok, message });
-                    return;
-                }
-                for strategy in StrategyKind::ALL {
-                    let result = self.results.get(strategy);
-                    let (mismatch_x, mismatch_y, mismatch_count) = match result.mismatch {
-                        Some(info) => (info.x as i64, info.y as i64, info.count as i64),
-                        None => (-1, -1, 0),
-                    };
-                    let timestamp = determinism::chrono_like_timestamp();
-                    let line = format!(
-                        "{{\"event\":\"determinism_report\",\"timestamp\":\"{}\",\"run_id\":{},\"hash_key\":\"{}\",\"frame\":{},\"seed\":{},\"width\":{},\"height\":{},\"strategy\":\"{}\",\"checksum\":\"0x{:016x}\",\"changes\":{},\"mismatch_count\":{},\"mismatch_x\":{},\"mismatch_y\":{}}}\n",
-                        timestamp,
-                        run_id_json,
-                        Self::json_escape(&hash_key),
-                        self.frame_index,
-                        self.seed,
-                        self.current_buffer.width(),
-                        self.current_buffer.height(),
-                        strategy.label(),
-                        result.checksum,
-                        result.change_count,
-                        mismatch_count,
-                        mismatch_x,
-                        mismatch_y
-                    );
-                    if let Err(err) = file.write_all(line.as_bytes()) {
-                        ok = false;
-                        message = format!("write failed: {err}");
-                        break;
-                    }
-                }
-                if ok {
-                    message = "report appended".to_string();
-                }
-            }
-            Err(err) => {
-                ok = false;
-                message = format!("open failed: {err}");
-            }
+        let env_json = determinism::demo_env_json();
+        let hash_key =
+            determinism::demo_hash_key(self.current_buffer.width(), self.current_buffer.height());
+        let run_id = determinism::demo_run_id();
+        let run_id_json = run_id
+            .as_ref()
+            .map(|value| format!("\"{}\"", Self::json_escape(value)))
+            .unwrap_or_else(|| "null".to_string());
+        let mut payload = format!(
+            "{{\"event\":\"determinism_env\",\"timestamp\":\"{}\",\"run_id\":{},\"hash_key\":\"{}\",\"seed\":{},\"width\":{},\"height\":{},\"env\":{}}}\n",
+            determinism::chrono_like_timestamp(),
+            run_id_json,
+            Self::json_escape(&hash_key),
+            self.seed,
+            self.current_buffer.width(),
+            self.current_buffer.height(),
+            env_json
+        );
+        for strategy in StrategyKind::ALL {
+            let result = self.results.get(strategy);
+            let (mismatch_x, mismatch_y, mismatch_count) = match result.mismatch {
+                Some(info) => (info.x as i64, info.y as i64, info.count as i64),
+                None => (-1, -1, 0),
+            };
+            let timestamp = determinism::chrono_like_timestamp();
+            payload.push_str(&format!(
+                "{{\"event\":\"determinism_report\",\"timestamp\":\"{}\",\"run_id\":{},\"hash_key\":\"{}\",\"frame\":{},\"seed\":{},\"width\":{},\"height\":{},\"strategy\":\"{}\",\"checksum\":\"0x{:016x}\",\"changes\":{},\"mismatch_count\":{},\"mismatch_x\":{},\"mismatch_y\":{}}}\n",
+                timestamp,
+                run_id_json,
+                Self::json_escape(&hash_key),
+                self.frame_index,
+                self.seed,
+                self.current_buffer.width(),
+                self.current_buffer.height(),
+                strategy.label(),
+                result.checksum,
+                result.change_count,
+                mismatch_count,
+                mismatch_x,
+                mismatch_y
+            ));
         }
 
+        let (ok, message) = match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut file) => match file.write_all(payload.as_bytes()) {
+                Ok(()) => (true, "report appended".to_string()),
+                Err(err) => (false, format!("write failed: {err}")),
+            },
+            Err(err) => (false, format!("open failed: {err}")),
+        };
+
         self.last_export = Some(ExportStatus { path, ok, message });
+        payload
     }
 
     fn build_details_lines(&self) -> Vec<Line<'_>> {
@@ -1135,7 +1116,7 @@ impl Screen for DeterminismLab {
     type Message = ();
 
     fn consumes_key(&self, key: char) -> bool {
-        matches!(key, '1' | '2' | '3')
+        matches!(key, '1' | '2' | '3' | 'a' | 'A')
     }
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
@@ -1150,7 +1131,10 @@ impl Screen for DeterminismLab {
                 KeyCode::Char('[') => self.bump_seed(-1),
                 KeyCode::Char(']') => self.bump_seed(1),
                 KeyCode::Char('f') | KeyCode::Char('F') => self.toggle_fault(),
-                KeyCode::Char('e') | KeyCode::Char('E') => self.export_report(),
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    let payload = self.export_report();
+                    cmd = Cmd::set_clipboard(payload);
+                }
                 KeyCode::Char('x') | KeyCode::Char('X') => self.reset_scene(),
                 KeyCode::Char('a') | KeyCode::Char('A') => self.run_all_scenarios(),
                 KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Enter => {

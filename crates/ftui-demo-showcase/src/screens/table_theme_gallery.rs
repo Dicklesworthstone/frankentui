@@ -877,8 +877,8 @@ impl Screen for TableThemeGallery {
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
         match event {
-            Event::Mouse(mouse) => {
-                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
                     let layout = self.card_layout.borrow();
                     for (idx, rect) in layout.iter().enumerate() {
                         if rect.contains(mouse.x, mouse.y) {
@@ -887,7 +887,15 @@ impl Screen for TableThemeGallery {
                         }
                     }
                 }
-            }
+                MouseEventKind::ScrollUp => {
+                    self.selected = self.selected.saturating_sub(1);
+                }
+                MouseEventKind::ScrollDown => {
+                    let max_idx = self.preset_count().saturating_sub(1);
+                    self.selected = (self.selected + 1).min(max_idx);
+                }
+                _ => {}
+            },
             Event::Key(KeyEvent {
                 code,
                 kind: KeyEventKind::Press,

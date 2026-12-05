@@ -5380,7 +5380,8 @@ impl Screen for VisualEffectsScreen {
     }
 
     fn consumes_key(&self, key: char) -> bool {
-        matches!(self.demo_mode, DemoMode::TextEffects) && matches!(key, '1'..='6')
+        (matches!(self.demo_mode, DemoMode::TextEffects) && matches!(key, '1'..='6'))
+            || (self.is_fps_effect() && matches!(key, 'a' | 'A'))
     }
 
     fn title(&self) -> &'static str {

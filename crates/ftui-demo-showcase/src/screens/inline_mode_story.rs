@@ -441,6 +441,10 @@ impl Screen for InlineModeStory {
         Cmd::none()
     }
 
+    fn consumes_key(&self, key: char) -> bool {
+        matches!(key, 'a' | 'A' | 'h' | 'H' | 'm' | 'M')
+    }
+
     fn view(&self, frame: &mut Frame, area: Rect) {
         if area.is_empty() {
             return;

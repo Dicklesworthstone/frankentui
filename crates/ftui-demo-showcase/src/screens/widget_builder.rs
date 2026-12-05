@@ -418,18 +418,32 @@ impl WidgetBuilder {
         self.load_preset(self.presets.len() - 1);
     }
 
-    fn export_jsonl(&mut self) {
+    fn export_jsonl(&mut self) -> Option<String> {
         let path = Self::export_path();
-        match self.export_jsonl_to_path(&path) {
-            Ok(_) => {
-                self.last_export = Some(format!("ok: {}", path));
+        let line = self
+            .build_export_payload()
+            .and_then(|payload| serde_json::to_string(&payload).map_err(|err| err.to_string()));
+        match line {
+            Ok(line) => {
+                match OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .and_then(|mut file| writeln!(file, "{}", line))
+                {
+                    Ok(()) => self.last_export = Some(format!("ok: {}", path)),
+                    Err(err) => self.last_export = Some(format!("error: {}", err)),
+                }
+                Some(line)
             }
             Err(err) => {
                 self.last_export = Some(format!("error: {}", err));
+                None
             }
         }
     }
 
+    #[cfg(test)]
     fn export_jsonl_to_path(&self, path: &str) -> Result<String, String> {
         let payload = self.build_export_payload()?;
         let line = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
@@ -761,7 +775,9 @@ impl Screen for WidgetBuilder {
                 self.save_preset();
             }
             KeyCode::Char('x') | KeyCode::Char('X') => {
-                self.export_jsonl();
+                if let Some(payload) = self.export_jsonl() {
+                    return Cmd::set_clipboard(payload);
+                }
             }
             KeyCode::Char('e') | KeyCode::Char('E') => {
                 self.toggle_selected(|widget| widget.enabled = !widget.enabled);

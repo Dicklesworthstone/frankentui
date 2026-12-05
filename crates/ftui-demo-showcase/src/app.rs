@@ -3918,6 +3918,42 @@ impl AppModel {
                 .with_category("View"),
         );
         actions.push(
+            ActionItem::new("cmd:toggle_a11y_panel", "Toggle Accessibility Panel")
+                .with_description("Show or hide the accessibility settings panel (Shift+A)")
+                .with_tags(&["a11y", "accessibility", "contrast", "motion"])
+                .with_category("Accessibility"),
+        );
+        actions.push(
+            ActionItem::new("cmd:toggle_high_contrast", "Toggle High Contrast Mode")
+                .with_description("Switch high-contrast accessibility theme on or off (Shift+H)")
+                .with_tags(&["a11y", "accessibility", "contrast", "theme"])
+                .with_category("Accessibility"),
+        );
+        actions.push(
+            ActionItem::new("cmd:toggle_reduced_motion", "Toggle Reduced Motion")
+                .with_description("Reduce or restore showcase animations (Shift+M)")
+                .with_tags(&["a11y", "accessibility", "motion", "animation"])
+                .with_category("Accessibility"),
+        );
+        actions.push(
+            ActionItem::new("cmd:toggle_large_text", "Toggle Large Text Mode")
+                .with_description("Toggle spacious high-readability text mode (Shift+L)")
+                .with_tags(&["a11y", "accessibility", "text", "readability"])
+                .with_category("Accessibility"),
+        );
+        actions.push(
+            ActionItem::new("cmd:undo", "Undo Last Action")
+                .with_description("Undo the most recent reversible edit (Ctrl+Z)")
+                .with_tags(&["undo", "history", "edit"])
+                .with_category("Edit"),
+        );
+        actions.push(
+            ActionItem::new("cmd:redo", "Redo Last Action")
+                .with_description("Redo the most recently undone edit (Ctrl+Y)")
+                .with_tags(&["redo", "history", "edit"])
+                .with_category("Edit"),
+        );
+        actions.push(
             ActionItem::new("cmd:quit", "Quit")
                 .with_description("Exit the application")
                 .with_tags(&["exit", "close"])
@@ -3977,6 +4013,23 @@ impl AppModel {
                 ScreenMessage::Unit => Cmd::None,
                 ScreenMessage::ThemeStudio(screens::theme_studio::ThemeStudioMsg::Noop) => {
                     Cmd::None
+                }
+                ScreenMessage::ThemeStudio(screens::theme_studio::ThemeStudioMsg::ApplyTheme(
+                    theme_id,
+                )) => {
+                    if theme_id == theme::ThemeId::HighContrast {
+                        self.a11y.high_contrast = true;
+                    } else {
+                        self.base_theme = theme_id;
+                        self.a11y.high_contrast = false;
+                    }
+                    self.apply_a11y_settings();
+                    self.screens.action_timeline.record_command_event(
+                        self.tick_count,
+                        "Apply theme (Theme Studio)",
+                        vec![("theme".to_string(), theme_id.name().to_string())],
+                    );
+                    Cmd::set_a11y_preferences(self.runtime_a11y_preferences())
                 }
                 ScreenMessage::FileWatch(event) => {
                     self.screens
@@ -4994,8 +5047,11 @@ impl Model for AppModel {
         content_block.render(chunks[1], frame);
         crate::chrome::register_pane_hit(frame, inner, self.display_screen());
 
-        // Screen content (wrapped in error boundary)
+        // Screen content (wrapped in error boundary; preserve frame text_direction
+        // so screen-local RTL previews like I18nDemo never bleed into chrome/overlays).
+        let prev_text_direction = frame.text_direction;
         self.screens.view(self.display_screen(), frame, inner);
+        frame.text_direction = prev_text_direction;
         if self.display_screen() == ScreenId::GuidedTour && !self.tour.is_active() {
             self.render_guided_tour_landing(frame, inner);
         }
@@ -6105,6 +6161,28 @@ impl AppModel {
                     }
                     "cmd:cycle_theme" => {
                         return self.handle_msg(AppMsg::CycleTheme, EventSource::User);
+                    }
+                    "cmd:toggle_a11y_panel" => {
+                        return self.handle_msg(AppMsg::ToggleA11yPanel, EventSource::User);
+                    }
+                    "cmd:toggle_high_contrast" => {
+                        return self.handle_msg(AppMsg::ToggleHighContrast, EventSource::User);
+                    }
+                    "cmd:toggle_reduced_motion" => {
+                        return self.handle_msg(AppMsg::ToggleReducedMotion, EventSource::User);
+                    }
+                    "cmd:toggle_large_text" => {
+                        return self.handle_msg(AppMsg::ToggleLargeText, EventSource::User);
+                    }
+                    "cmd:undo" => {
+                        if !self.handle_screen_undo(UndoAction::Undo) && self.history.can_undo() {
+                            let _ = self.history.undo();
+                        }
+                    }
+                    "cmd:redo" => {
+                        if !self.handle_screen_undo(UndoAction::Redo) && self.history.can_redo() {
+                            let _ = self.history.redo();
+                        }
                     }
                     "cmd:quit" => {
                         self.screens.action_timeline.record_command_event(
@@ -10237,11 +10315,15 @@ mod tests {
         assert!(!app.command_palette.is_visible());
     }
 
+    const GLOBAL_PALETTE_COMMAND_COUNT: usize = 15;
+
     #[test]
     fn palette_has_actions_for_all_screens() {
         let app = AppModel::new();
-        // One action per screen + 9 global commands (quit, help, theme, debug, widget_bounds, sinkhorn_morph, perf_hud, evidence_ledger, toggle_mouse_capture)
-        let expected = screens::screen_registry().len() + 9;
+        // One action per screen + 15 global commands (quit, help, theme, debug, widget_bounds,
+        // sinkhorn_morph, perf_hud, evidence_ledger, toggle_mouse_capture, toggle_a11y_panel,
+        // toggle_high_contrast, toggle_reduced_motion, toggle_large_text, undo, redo).
+        let expected = screens::screen_registry().len() + GLOBAL_PALETTE_COMMAND_COUNT;
         assert_eq!(app.command_palette.action_count(), expected);
     }
 
@@ -10264,7 +10346,10 @@ mod tests {
             .iter()
             .filter(|meta| meta.category == screens::ScreenCategory::Tour)
             .count();
-        assert_eq!(app.command_palette.action_count(), tour_count + 9);
+        assert_eq!(
+            app.command_palette.action_count(),
+            tour_count + GLOBAL_PALETTE_COMMAND_COUNT
+        );
 
         let ctrl_0 = Event::Key(KeyEvent {
             code: KeyCode::Char('0'),
@@ -10275,7 +10360,7 @@ mod tests {
         assert_eq!(app.palette_category_filter, None);
         assert_eq!(
             app.command_palette.action_count(),
-            screens::screen_registry().len() + 9
+            screens::screen_registry().len() + GLOBAL_PALETTE_COMMAND_COUNT
         );
     }
 
@@ -10308,13 +10393,16 @@ mod tests {
         });
         app.update(AppMsg::from(ctrl_shift_f.clone()));
         assert!(app.palette_favorites_only);
-        assert_eq!(app.command_palette.action_count(), 1 + 9);
+        assert_eq!(
+            app.command_palette.action_count(),
+            1 + GLOBAL_PALETTE_COMMAND_COUNT
+        );
 
         app.update(AppMsg::from(ctrl_shift_f));
         assert!(!app.palette_favorites_only);
         assert_eq!(
             app.command_palette.action_count(),
-            screens::screen_registry().len() + 9
+            screens::screen_registry().len() + GLOBAL_PALETTE_COMMAND_COUNT
         );
     }
 
@@ -10576,9 +10664,8 @@ mod tests {
     #[test]
     fn palette_includes_perf_hud_action() {
         let app = AppModel::new();
-        // The palette should have the perf HUD action registered.
-        // 9 global commands: quit, help, theme, debug, widget_bounds, sinkhorn_morph, perf_hud, evidence_ledger, toggle_mouse_capture.
-        let expected = screens::screen_registry().len() + 9;
+        // The palette should have the perf HUD action registered alongside all global commands.
+        let expected = screens::screen_registry().len() + GLOBAL_PALETTE_COMMAND_COUNT;
         assert_eq!(app.command_palette.action_count(), expected);
     }
 
@@ -11893,6 +11980,84 @@ mod tests {
         assert!(
             any_drag_hit,
             "MousePlayground must report draggable grid cells"
+        );
+    }
+
+    #[test]
+    fn theme_studio_syncs_app_palette_actions_work_and_i18n_rtl_does_not_bleed() {
+        let _render_lock =
+            theme::ScopedRenderLock::new(theme::ThemeId::CyberpunkAurora, false, 1.0);
+        let mut app = AppModel::new();
+
+        // Applying a theme preset in ThemeStudio updates AppModel::base_theme & stylesheet.
+        app.current_screen = ScreenId::ThemeStudio;
+        app.screens.theme_studio.preset_index = theme::ThemeId::NordicFrost.index();
+        let enter_cmd = app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        })));
+        // Execute returned ThemeStudio ApplyTheme message through AppModel::update.
+        fn extract_apply_theme(cmd: Cmd<AppMsg>) -> Option<AppMsg> {
+            match cmd {
+                Cmd::Msg(msg) => Some(msg),
+                Cmd::Batch(cmds) | Cmd::Sequence(cmds) => {
+                    cmds.into_iter().find_map(extract_apply_theme)
+                }
+                _ => None,
+            }
+        }
+        let apply_msg =
+            extract_apply_theme(enter_cmd).expect("ThemeStudio Enter must emit ApplyTheme msg");
+        let _ = app.update(apply_msg);
+        assert_eq!(app.base_theme, theme::ThemeId::NordicFrost);
+        assert_eq!(theme::current_theme(), theme::ThemeId::NordicFrost);
+
+        // ThemeStudio 'e' exports JSON to clipboard.
+        let export_cmd = app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('e'),
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        })));
+        fn has_set_clipboard(cmd: &Cmd<AppMsg>) -> bool {
+            match cmd {
+                Cmd::SetClipboard(s) => !s.is_empty(),
+                Cmd::Batch(cmds) | Cmd::Sequence(cmds) => cmds.iter().any(has_set_clipboard),
+                _ => false,
+            }
+        }
+        assert!(
+            has_set_clipboard(&export_cmd),
+            "ThemeStudio 'e' must emit Cmd::SetClipboard"
+        );
+
+        // Command palette exposes accessibility & undo/redo actions.
+        let _ = app.execute_palette_action(PaletteAction::Execute("cmd:toggle_a11y_panel".into()));
+        assert!(app.a11y_panel_visible);
+        let _ =
+            app.execute_palette_action(PaletteAction::Execute("cmd:toggle_high_contrast".into()));
+        assert!(app.a11y.high_contrast);
+        let _ =
+            app.execute_palette_action(PaletteAction::Execute("cmd:toggle_reduced_motion".into()));
+        assert!(app.a11y.reduced_motion);
+        let _ = app.execute_palette_action(PaletteAction::Execute("cmd:toggle_large_text".into()));
+        assert!(app.a11y.large_text);
+
+        // I18nDemo RTL locale must NOT bleed into frame.text_direction after AppModel::view.
+        app.current_screen = ScreenId::I18nDemo;
+        let _ = app.update(AppMsg::ScreenEvent(Event::Key(KeyEvent {
+            code: KeyCode::Char('d'),
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        })));
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(100, 30, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Ltr;
+        app.view(&mut frame);
+        assert_eq!(
+            frame.text_direction,
+            ftui_render::frame::TextDirection::Ltr,
+            "I18nDemo RTL view must not leak into outer frame chrome"
         );
     }
 }

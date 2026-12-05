@@ -900,17 +900,45 @@ impl Screen for FileBrowser {
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
         if let Event::Mouse(mouse) = event {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                let tree = self.layout_tree.get();
-                let picker = self.layout_picker.get();
-                let preview = self.layout_preview.get();
-                if tree.contains(mouse.x, mouse.y) {
-                    self.focus = Panel::FileTree;
-                } else if picker.contains(mouse.x, mouse.y) {
-                    self.focus = Panel::FilePicker;
-                } else if preview.contains(mouse.x, mouse.y) {
-                    self.focus = Panel::Preview;
+            let tree = self.layout_tree.get();
+            let picker = self.layout_picker.get();
+            let preview = self.layout_preview.get();
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if tree.contains(mouse.x, mouse.y) {
+                        self.focus = Panel::FileTree;
+                    } else if picker.contains(mouse.x, mouse.y) {
+                        self.focus = Panel::FilePicker;
+                    } else if preview.contains(mouse.x, mouse.y) {
+                        self.focus = Panel::Preview;
+                    }
                 }
+                MouseEventKind::ScrollUp => {
+                    if tree.contains(mouse.x, mouse.y) {
+                        self.focus = Panel::FileTree;
+                        self.tree_selected = self.tree_selected.saturating_sub(1);
+                    } else if picker.contains(mouse.x, mouse.y) {
+                        self.focus = Panel::FilePicker;
+                        self.picker.move_up();
+                    } else if preview.contains(mouse.x, mouse.y) {
+                        self.focus = Panel::Preview;
+                        self.preview_scroll = self.preview_scroll.saturating_sub(3);
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if tree.contains(mouse.x, mouse.y) {
+                        self.focus = Panel::FileTree;
+                        let visible = self.tree.root().visible_count().max(1);
+                        self.tree_selected = (self.tree_selected + 1).min(visible - 1);
+                    } else if picker.contains(mouse.x, mouse.y) {
+                        self.focus = Panel::FilePicker;
+                        self.picker.move_down();
+                    } else if preview.contains(mouse.x, mouse.y) {
+                        self.focus = Panel::Preview;
+                        self.preview_scroll = self.preview_scroll.saturating_add(3);
+                    }
+                }
+                _ => {}
             }
             return Cmd::None;
         }

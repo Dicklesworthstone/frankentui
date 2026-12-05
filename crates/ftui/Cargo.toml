@@ -36,26 +36,66 @@ crossterm = ["runtime", "ftui-core/crossterm", "ftui-runtime/crossterm-compat"]
 bidi = ["ftui-widgets/bidi"]
 # Unicode normalization (NFC/NFD/NFKC/NFKD) and case-folded/policy-aware search.
 normalization = ["ftui-text/normalization"]
-# Load/save keymaps (`ftui::prelude::KeyMap`) as TOML/JSON files.
-serde = ["ftui-core/serde"]
+# OpenType/HarfBuzz complex script shaping in `ftui::text`.
+shaping = ["ftui-text/shaping"]
+# Load/save keymaps (`ftui::prelude::KeyMap`) and themes (`ftui::style::Theme`) as TOML/JSON.
+serde = ["ftui-core/serde", "ftui-style/serde"]
 # Portable-SIMD kernels for the printable-ASCII width fast path. Not default:
 # it needs a nightly with `portable_simd`, and the scalar path is correct and
 # already fast enough for short runs.
 simd = ["ftui-core/simd"]
+# Regex search mode in `ftui::widgets::LogViewer`.
+regex-search = ["ftui-widgets/regex-search"]
+# Widget bounding-box & hit-region inspection overlay (`FTUI_DEBUG_OVERLAY`).
+debug-overlay = ["ftui-widgets/debug-overlay"]
 # Dedicated background render/output thread (Mode B) for serialized terminal writes.
 render-thread = ["runtime", "ftui-runtime/render-thread"]
 # Best-effort stdio capture for inline mode to avoid accidental stdout/stderr corruption.
 stdio-capture = ["runtime", "ftui-runtime/stdio-capture"]
-# PTY-backed child process capture in `ftui::extras::pty_capture`.
-pty-capture = ["extras", "ftui-extras/pty-capture"]
-# JSON file storage backend for cross-session widget state persistence.
-state-persistence = ["runtime", "ftui-runtime/state-persistence"]
+# Persistent HAMT collections (`imbl`) for O(1) undo/redo snapshots.
+hamt = ["runtime", "ftui-runtime/hamt"]
+# JSON file storage backend and widget `Stateful` derives for cross-session state persistence.
+state-persistence = [
+    "runtime",
+    "ftui-runtime/state-persistence",
+    "ftui-widgets/state-persistence",
+]
 # Deterministic JSONL + gzip event trace recording and replay.
 event-trace = ["runtime", "ftui-runtime/event-trace"]
 # OpenTelemetry OTLP telemetry export across the runtime loop.
 telemetry = ["runtime", "ftui-runtime/telemetry"]
 # Structured tracing spans across core, render, widgets, and runtime.
 tracing = ["ftui-core/tracing", "ftui-render/tracing", "ftui-widgets/tracing", "ftui-runtime?/tracing"]
+# Structured JSON tracing output via `tracing-subscriber`.
+tracing-json = ["tracing", "ftui-core/tracing-json"]
+# Forwarded production `ftui-extras` feature flags (enable individually when depending only on `ftui`).
+canvas = ["extras", "ftui-extras/canvas"]
+charts = ["extras", "ftui-extras/charts"]
+clipboard = ["extras", "ftui-extras/clipboard"]
+clipboard-fallback = ["extras", "ftui-extras/clipboard-fallback"]
+console = ["extras", "ftui-extras/console"]
+diagram = ["extras", "ftui-extras/diagram"]
+export = ["extras", "ftui-extras/export"]
+filepicker = ["extras", "ftui-extras/filepicker"]
+filesize = ["extras", "ftui-extras/filesize"]
+forms = ["extras", "ftui-extras/forms"]
+help = ["extras", "ftui-extras/help"]
+image = ["extras", "ftui-extras/image"]
+live = ["extras", "ftui-extras/live"]
+logging = ["extras", "ftui-extras/logging"]
+markdown = ["extras", "ftui-extras/markdown"]
+markdown-diagram = ["extras", "ftui-extras/markdown-diagram"]
+pty-capture = ["extras", "ftui-extras/pty-capture"]
+stopwatch = ["extras", "ftui-extras/stopwatch"]
+syntax = ["extras", "ftui-extras/syntax"]
+terminal = ["extras", "ftui-extras/terminal"]
+terminal-widget = ["extras", "ftui-extras/terminal-widget"]
+text-effects = ["extras", "ftui-extras/text-effects"]
+theme = ["extras", "ftui-extras/theme"]
+timer = ["extras", "ftui-extras/timer"]
+traceback = ["extras", "ftui-extras/traceback"]
+validation = ["extras", "ftui-extras/validation"]
+visual-fx = ["extras", "ftui-extras/visual-fx"]
 
 [lints]
 workspace = true

@@ -507,14 +507,13 @@ impl I18nDemo {
         });
 
         let line = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
-        OpenOptions::new()
+        let _ = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut file| writeln!(file, "{}", line))
-            .map_err(|err| err.to_string())?;
+            .and_then(|mut file| writeln!(file, "{}", line));
 
-        Ok(path)
+        Ok(line)
     }
 
     fn render_locale_bar(&self, frame: &mut Frame, area: Rect) {
@@ -1106,7 +1105,9 @@ impl Screen for I18nDemo {
                 KeyCode::Char('[') if self.panel == 3 => self.prev_sample_set(),
                 KeyCode::Char(']') if self.panel == 3 => self.next_sample_set(),
                 KeyCode::Char('e') | KeyCode::Char('E') if self.panel == 3 => {
-                    let _ = self.export_stress_report();
+                    if let Ok(payload) = self.export_stress_report() {
+                        return Cmd::set_clipboard(payload);
+                    }
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') => self.toggle_rtl(),
                 KeyCode::Char('l') | KeyCode::Char('L') => self.next_locale(),
@@ -1195,7 +1196,7 @@ impl Screen for I18nDemo {
         ]
     }
     fn consumes_key(&self, key: char) -> bool {
-        matches!(key, '1'..='4')
+        matches!(key, '1'..='4' | 'l' | 'L')
     }
 
     fn tick(&mut self, tick_count: u64) {

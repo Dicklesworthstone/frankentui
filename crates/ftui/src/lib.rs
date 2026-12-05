@@ -63,7 +63,7 @@ pub use ftui_core::terminal_session::{SessionOptions, TerminalSession};
 pub use ftui_render::buffer::Buffer;
 pub use ftui_render::cell::{Cell, CellAttrs, PackedRgba};
 pub use ftui_render::diff::BufferDiff;
-pub use ftui_render::frame::Frame;
+pub use ftui_render::frame::{Frame, TextDirection};
 pub use ftui_render::grapheme_pool::GraphemePool;
 pub use ftui_render::link_registry::LinkRegistry;
 pub use ftui_render::presenter::Presenter;
@@ -120,13 +120,15 @@ pub mod prelude {
     pub use crate::{
         AccessibilityPreferences, Buffer, Cx, CxController, CxError, Error, Event, Frame, FrameExt,
         KeyCode, KeyEvent, LabClock, Modifiers, Result, StatefulWidget, Style, TablePresetId,
-        TableTheme, Theme, Widget,
+        TableTheme, TextDirection, Theme, Widget,
     };
 
     #[cfg(feature = "runtime")]
     pub use crate::{
-        App, Cmd, FileEvent, Model, PredictiveConfig, ScreenMode, Subscription, TerminalWriter,
-        TickDecision, TickStrategy, TickStrategyKind, file_watcher, tick_every,
+        A11yTree, App, Cmd, FileEvent, Locale, LocaleContext, Model, PredictiveConfig,
+        ProgramConfig, ResizeBehavior, ScreenMode, ScreenReaderPolicy, Subscription,
+        TerminalWriter, TickDecision, TickStrategy, TickStrategyKind, UiAnchor, file_watcher,
+        tick_every,
     };
 
     pub use crate::{a11y, core, i18n, layout, pane, render, style, text, widgets};

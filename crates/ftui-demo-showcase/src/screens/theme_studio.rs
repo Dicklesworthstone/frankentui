@@ -653,9 +653,11 @@ impl ThemeStudioDemo {
     }
 
     /// Handle mouse events on the presets and token inspector panels.
-    fn handle_mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
+    /// Returns the applied [`ThemeId`] if a right-click applied a preset.
+    fn handle_mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) -> Option<ThemeId> {
         let presets = self.layout_presets.get();
         let inspector = self.layout_inspector.get();
+        let mut applied_theme = None;
 
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -677,6 +679,7 @@ impl ThemeStudioDemo {
             MouseEventKind::Down(MouseButton::Right) if presets.contains(x, y) => {
                 self.focus = Focus::Presets;
                 self.apply_preset();
+                applied_theme = Some(ThemeId::from_index(self.preset_index));
             }
             MouseEventKind::ScrollUp => {
                 if presets.contains(x, y) {
@@ -706,6 +709,7 @@ impl ThemeStudioDemo {
             }
             _ => {}
         }
+        applied_theme
     }
 
     fn current_preset_name(&self) -> &'static str {
@@ -1237,9 +1241,12 @@ fn render_theme_studio_joined_text(frame: &mut Frame, area: Rect, parts: &[&str]
 }
 
 /// Message type for Theme Studio.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThemeStudioMsg {
     Noop,
+    /// Propagate a newly applied theme preset back to `AppModel` so the app
+    /// stylesheet, `base_theme`, `AccessibilityPanel`, and all screens stay in sync.
+    ApplyTheme(ThemeId),
 }
 
 impl Screen for ThemeStudioDemo {
@@ -1251,9 +1258,12 @@ impl Screen for ThemeStudioDemo {
         let prev_focus = self.focus;
         let prev_preset = self.preset_index;
         let prev_index = self.swatch_index;
+        let mut cmd = Cmd::none();
 
         if let Event::Mouse(mouse) = event {
-            self.handle_mouse(mouse.kind, mouse.x, mouse.y);
+            if let Some(theme_id) = self.handle_mouse(mouse.kind, mouse.x, mouse.y) {
+                cmd = Cmd::msg(ThemeStudioMsg::ApplyTheme(theme_id));
+            }
         } else if let Event::Key(KeyEvent {
             code,
             kind: KeyEventKind::Press,
@@ -1261,9 +1271,15 @@ impl Screen for ThemeStudioDemo {
         }) = event
         {
             match code {
-                // Tab to switch focus
+                // Switch focus between Presets and Token Inspector
                 KeyCode::Tab => {
                     self.focus = self.focus.toggle();
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    self.focus = Focus::Presets;
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    self.focus = Focus::TokenInspector;
                 }
                 // Navigation
                 KeyCode::Up | KeyCode::Char('k') => match self.focus {
@@ -1327,7 +1343,8 @@ impl Screen for ThemeStudioDemo {
                 // Apply preset
                 KeyCode::Enter if self.focus == Focus::Presets => {
                     self.apply_preset();
-                    let theme_name = theme::current_theme().name();
+                    let theme_id = ThemeId::from_index(self.preset_index);
+                    let theme_name = theme_id.name();
                     self.export_status = Some(format!("Applied theme: {theme_name}"));
                     self.record_diagnostic(
                         DiagnosticEntry::new(DiagnosticEventKind::ThemeApplied, self.tick_count)
@@ -1335,12 +1352,14 @@ impl Screen for ThemeStudioDemo {
                             .with_preset(theme_name)
                             .with_preset_index(self.preset_index),
                     );
+                    cmd = Cmd::msg(ThemeStudioMsg::ApplyTheme(theme_id));
                 }
                 // Cycle theme globally (Ctrl+T)
                 KeyCode::Char('t') if modifiers.contains(Modifiers::CTRL) => {
                     theme::cycle_theme();
-                    self.preset_index = theme::current_theme().index();
-                    let theme_name = theme::current_theme().name();
+                    let theme_id = theme::current_theme();
+                    self.preset_index = theme_id.index();
+                    let theme_name = theme_id.name();
                     self.export_status = Some(format!("Switched to: {theme_name}"));
                     self.record_diagnostic(
                         DiagnosticEntry::new(DiagnosticEventKind::ThemeCycled, self.tick_count)
@@ -1348,6 +1367,7 @@ impl Screen for ThemeStudioDemo {
                             .with_preset(theme_name)
                             .with_preset_index(self.preset_index),
                     );
+                    cmd = Cmd::msg(ThemeStudioMsg::ApplyTheme(theme_id));
                 }
                 // Export JSON (e)
                 KeyCode::Char('e') => {
@@ -1366,6 +1386,7 @@ impl Screen for ThemeStudioDemo {
                             .with_export_bytes(json.len())
                             .with_context("json"),
                     );
+                    cmd = Cmd::set_clipboard(json);
                 }
                 // Export Ghostty (Shift+E)
                 KeyCode::Char('E') => {
@@ -1384,6 +1405,7 @@ impl Screen for ThemeStudioDemo {
                             .with_export_bytes(ghostty.len())
                             .with_context("ghostty"),
                     );
+                    cmd = Cmd::set_clipboard(ghostty);
                 }
                 _ => {}
             }
@@ -1424,7 +1446,7 @@ impl Screen for ThemeStudioDemo {
             self.record_diagnostic(entry);
         }
 
-        Cmd::none()
+        cmd
     }
 
     fn view(&self, frame: &mut Frame, area: Rect) {

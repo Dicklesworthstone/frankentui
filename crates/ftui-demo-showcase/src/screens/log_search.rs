@@ -2015,6 +2015,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_search_regex_mode_matches_pattern() {
+        let mut screen = LogSearch::new();
+        screen.viewer.push("job_id=err-404 status=fail");
+        screen.viewer.push("job_id=ok-200 status=pass");
+
+        screen.update(&key_press(KeyCode::Char('/')));
+        screen.update(&key_press_with_mod(KeyCode::Char('r'), Modifiers::CTRL));
+        assert_eq!(screen.search_config.mode, SearchMode::Regex);
+        type_chars(&mut screen, "err-[0-9]{3}");
+        screen.update(&key_press(KeyCode::Enter));
+
+        let info = screen.viewer.search_info();
+        assert!(
+            info.is_some(),
+            "regex-search feature must match regex pattern err-[0-9]{{3}}"
+        );
+        let (_, total) = info.unwrap();
+        assert_eq!(total, 1);
+    }
+
     // -------------------------------------------------------------------------
     // Case Sensitivity Toggle
     // -------------------------------------------------------------------------

@@ -93,12 +93,27 @@ fn clear_run_scoped_artifacts_for_report(run: RunMeta) -> RunMeta {
     }
 }
 
+fn redact_report_text(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let patterns = crate::redact::builtin_patterns();
+    crate::redact::redact_content(text, "report", &patterns, "report").content
+}
+
 fn sanitize_run_for_report(suite_dir: &Path, run: RunMeta) -> RunMeta {
-    if let Some(run_dir) = report_run_dir(suite_dir, &run) {
+    let mut sanitized = if let Some(run_dir) = report_run_dir(suite_dir, &run) {
         normalize_loaded_run_meta_paths(&run_dir, &run)
     } else {
         clear_run_scoped_artifacts_for_report(run)
-    }
+    };
+    sanitized.profile_description = redact_report_text(&sanitized.profile_description);
+    sanitized.fallback_reason = sanitized.fallback_reason.as_deref().map(redact_report_text);
+    sanitized.capture_error_reason = sanitized
+        .capture_error_reason
+        .as_deref()
+        .map(redact_report_text);
+    sanitized
 }
 
 fn html_escape(value: &str) -> String {
@@ -1520,5 +1535,57 @@ mod tests {
 
         assert!(suite_dir.join("report.json").is_file());
         assert!(suite_dir.join("index.html").is_file());
+    }
+
+    #[test]
+    fn report_redacts_embedded_secrets_from_run_metadata() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let suite_dir = temp.path().join("suite_redact");
+        let run_dir = suite_dir.join("run_secret");
+        std::fs::create_dir_all(&run_dir).expect("create run dir");
+        let fake_aws = "AKIAIOSFODNN7EXAMPLE";
+        let fake_db = "postgres://admin:supersecretpass@db.internal:5432/prod";
+        let meta = RunMeta {
+            status: "failed".to_string(),
+            profile: "analytics-empty".to_string(),
+            profile_description: format!("connecting via {fake_db}"),
+            fallback_reason: Some(format!("token {fake_aws} rejected")),
+            capture_error_reason: Some(format!("auth failed for {fake_aws}")),
+            output: run_dir.join("capture.mp4").display().to_string(),
+            run_dir: run_dir.display().to_string(),
+            ..RunMeta::default()
+        };
+        meta.write_to_path(&run_dir.join("run_meta.json"))
+            .expect("write run meta");
+
+        let integration = OutputIntegration {
+            fastapi_mode: "plain".to_string(),
+            fastapi_agent: false,
+            fastapi_ci: false,
+            fastapi_tty: false,
+            sqlmodel_mode: "json".to_string(),
+            sqlmodel_agent: false,
+        };
+        super::run_report_with_runs_quiet_json(
+            ReportArgs {
+                suite_dir: suite_dir.clone(),
+                output_html: None,
+                output_json: None,
+                title: "Redacted Suite Report".to_string(),
+            },
+            vec![meta],
+            &integration,
+        )
+        .expect("report should succeed");
+
+        let report_json =
+            std::fs::read_to_string(suite_dir.join("report.json")).expect("read report.json");
+        let report_html =
+            std::fs::read_to_string(suite_dir.join("index.html")).expect("read index.html");
+        assert!(!report_json.contains(fake_aws));
+        assert!(!report_json.contains("supersecretpass"));
+        assert!(!report_html.contains(fake_aws));
+        assert!(!report_html.contains("supersecretpass"));
+        assert!(report_json.contains("[REDACTED:"));
     }
 }

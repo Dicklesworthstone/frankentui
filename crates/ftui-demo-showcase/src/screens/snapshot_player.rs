@@ -1116,7 +1116,7 @@ impl SnapshotPlayer {
         self.diagnostic_log.to_jsonl()
     }
 
-    fn export_report(&mut self) {
+    fn export_report(&mut self) -> Option<String> {
         let path = self.export_path.clone();
         let mut ok = true;
 
@@ -1127,7 +1127,7 @@ impl SnapshotPlayer {
                 ok: false,
                 message: "no frames to export".to_string(),
             });
-            return;
+            return None;
         };
 
         if self.diff_cache.is_none()
@@ -1163,22 +1163,22 @@ impl SnapshotPlayer {
 
         let total_cells = (width as usize).saturating_mul(height as usize).max(1);
         let diff_pct = diff_count as f64 / total_cells as f64;
+        let line = format!(
+            "{{\"event\":\"time_travel_report\",\"frame_a\":{},\"frame_b\":{},\"width\":{},\"height\":{},\"checksum_a\":\"0x{:016x}\",\"checksum_b\":\"0x{:016x}\",\"diff_cells\":{},\"diff_pct\":{:.6},\"content_diff\":{},\"style_diff\":{}}}\n",
+            a_idx,
+            b_idx,
+            width,
+            height,
+            checksum_a,
+            checksum_b,
+            diff_count,
+            diff_pct,
+            content_diff_count,
+            style_diff_count
+        );
 
         let message = match OpenOptions::new().create(true).append(true).open(&path) {
             Ok(mut file) => {
-                let line = format!(
-                    "{{\"event\":\"time_travel_report\",\"frame_a\":{},\"frame_b\":{},\"width\":{},\"height\":{},\"checksum_a\":\"0x{:016x}\",\"checksum_b\":\"0x{:016x}\",\"diff_cells\":{},\"diff_pct\":{:.6},\"content_diff\":{},\"style_diff\":{}}}\n",
-                    a_idx,
-                    b_idx,
-                    width,
-                    height,
-                    checksum_a,
-                    checksum_b,
-                    diff_count,
-                    diff_pct,
-                    content_diff_count,
-                    style_diff_count
-                );
                 if let Err(err) = file.write_all(line.as_bytes()) {
                     ok = false;
                     format!("write failed: {err}")
@@ -1193,6 +1193,7 @@ impl SnapshotPlayer {
         };
 
         self.last_export = Some(ExportStatus { path, ok, message });
+        Some(line)
     }
 
     // ========================================================================
@@ -1695,7 +1696,12 @@ impl Screen for SnapshotPlayer {
                 KeyCode::Char('a') | KeyCode::Char('A') => self.set_compare_a(self.current_frame),
                 KeyCode::Char('b') | KeyCode::Char('B') => self.set_compare_b(self.current_frame),
                 KeyCode::Char('x') | KeyCode::Char('X') => self.swap_compare(),
-                KeyCode::Char('e') | KeyCode::Char('E') => self.export_report(),
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    if let Some(payload) = self.export_report() {
+                        self.refresh_diff_cache();
+                        return Cmd::set_clipboard(payload);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1735,10 +1741,10 @@ impl Screen for SnapshotPlayer {
         self.render_main_layout(frame, area);
     }
 
-    // H toggles the heatmap and m/M toggle markers; the app would otherwise
-    // intercept H for previous screen and m/M for mouse capture / reduced motion.
+    // H toggles the heatmap, m/M toggle markers, and a/A set compare frame A;
+    // the app would otherwise intercept H/m/M/A for global shortcuts.
     fn consumes_key(&self, key: char) -> bool {
-        matches!(key, 'H' | 'm' | 'M')
+        matches!(key, 'H' | 'm' | 'M' | 'a' | 'A')
     }
 
     fn keybindings(&self) -> Vec<HelpEntry> {

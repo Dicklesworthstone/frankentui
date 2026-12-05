@@ -402,13 +402,19 @@ See `docs/telemetry.md` for integration patterns and trace‑parent attachment.
 |------|---------|------------------|
 | `ftui` | `bidi` | Bidirectional text reordering via `unicode-bidi` (default) |
 | `ftui` | `normalization` | Unicode NFC/NFD/NFKC/NFKD normalization and case-folded/policy-aware search via `unicode-normalization` |
+| `ftui` | `shaping` | OpenType/HarfBuzz complex script shaping via `ftui-text/shaping` |
+| `ftui` | `serde` | Keymap (`KeyMap`) and theme (`Theme`) serde serialization via `ftui-core/serde` and `ftui-style/serde` |
+| `ftui` | `regex-search` | Regular-expression search mode in `LogViewer` via `ftui-widgets/regex-search` |
+| `ftui` | `debug-overlay` | Widget bounding-box and hit-region debug overlay via `ftui-widgets/debug-overlay` |
+| `ftui` | `hamt` | Persistent HAMT snapshots for O(1) undo/redo via `ftui-runtime/hamt` |
 | `ftui` | `render-thread` | Dedicated background render/output thread (`ftui::runtime::render_thread`) |
 | `ftui` | `stdio-capture` | Best-effort stdio capture for inline mode (`ftui::runtime::stdio_capture`) |
-| `ftui` | `pty-capture` | PTY child process capture (`ftui::extras::pty_capture`) |
-| `ftui` | `state-persistence` | JSON file storage backend for cross-session widget state persistence |
+| `ftui` | `state-persistence` | JSON file storage backend and widget state persistence (`ftui-runtime/state-persistence` + `ftui-widgets/state-persistence`) |
 | `ftui` | `event-trace` | Deterministic JSONL + gzip event trace recording and replay |
 | `ftui` | `tracing` | Structured spans across core, render, widgets, and runtime |
+| `ftui` | `tracing-json` | Structured JSON tracing output via `ftui-core/tracing-json` |
 | `ftui` | `telemetry` | OpenTelemetry export (OTLP) via `ftui-runtime/telemetry` |
+| `ftui` | `markdown`, `charts`, `canvas`, `forms`, `syntax`, `clipboard`, `image`, `filepicker`, `terminal-widget`, `pty-capture`, `visual-fx`, `export`, … | Forwarded production `ftui-extras` add-ons (see `crates/ftui/Cargo.toml` for the full list) |
 | `ftui-core` | `tracing` | Structured spans for terminal lifecycle |
 | `ftui-core` | `tracing-json` | JSON output via tracing-subscriber |
 | `ftui-render` | `tracing` | Performance spans for diff/presenter |
