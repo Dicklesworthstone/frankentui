@@ -1205,8 +1205,13 @@ impl EvidenceVerifier {
             ok = false;
         }
 
+        let exceeds_epsilon = |a: f64, b: f64| {
+            let diff = (a - b).abs();
+            diff.is_nan() || diff > self.epsilon
+        };
+
         // log_posterior (within epsilon; NaN always fails verification)
-        if !((recorded.log_posterior - replayed.log_posterior).abs() <= self.epsilon) {
+        if exceeds_epsilon(recorded.log_posterior, replayed.log_posterior) {
             self.mismatches.push(EvidenceMismatch {
                 index: idx,
                 field: "log_posterior".to_string(),
@@ -1217,7 +1222,7 @@ impl EvidenceVerifier {
         }
 
         // loss_avoided (within epsilon; NaN always fails verification)
-        if !((recorded.loss_avoided - replayed.loss_avoided).abs() <= self.epsilon) {
+        if exceeds_epsilon(recorded.loss_avoided, replayed.loss_avoided) {
             self.mismatches.push(EvidenceMismatch {
                 index: idx,
                 field: "loss_avoided".to_string(),
@@ -1228,11 +1233,13 @@ impl EvidenceVerifier {
         }
 
         // confidence_interval (within epsilon; NaN always fails verification)
-        if !((recorded.confidence_interval.0 - replayed.confidence_interval.0).abs()
-            <= self.epsilon)
-            || !((recorded.confidence_interval.1 - replayed.confidence_interval.1).abs()
-                <= self.epsilon)
-        {
+        if exceeds_epsilon(
+            recorded.confidence_interval.0,
+            replayed.confidence_interval.0,
+        ) || exceeds_epsilon(
+            recorded.confidence_interval.1,
+            replayed.confidence_interval.1,
+        ) {
             self.mismatches.push(EvidenceMismatch {
                 index: idx,
                 field: "confidence_interval".to_string(),
@@ -1273,7 +1280,7 @@ impl EvidenceVerifier {
                     });
                     ok = false;
                 }
-                if !((rec_term.bayes_factor - rep_term.bayes_factor).abs() <= self.epsilon) {
+                if exceeds_epsilon(rec_term.bayes_factor, rep_term.bayes_factor) {
                     self.mismatches.push(EvidenceMismatch {
                         index: idx,
                         field: format!("evidence[{ti}].bayes_factor"),
@@ -2279,7 +2286,8 @@ mod tests {
     #[test]
     fn evidence_verifier_rejects_nan_values() {
         let recorded = make_test_evidence(DecisionDomain::DiffStrategy, "dirty_rows", 0);
-        let mut verifier = EvidenceVerifier::new(vec![recorded.clone()]);
+        let mut verifier = EvidenceVerifier::new(1e-6);
+        verifier.load_recorded(&[SerEvidenceEntry::from_entry(&recorded)]);
         let mut replayed = recorded;
         replayed.log_posterior = f64::NAN;
         replayed.loss_avoided = f64::NAN;

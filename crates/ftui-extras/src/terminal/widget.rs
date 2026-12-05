@@ -1268,13 +1268,13 @@ mod tests {
 
         let widget = TerminalEmulator::new().show_cursor(false);
         let mut state = TerminalEmulatorState::with_scrollback(8, 2, 10);
-        state.terminal_mut().put_char('漢');
-        state.terminal_mut().put_char('字');
+        state.terminal_mut().put_char_wide('漢');
+        state.terminal_mut().put_char_wide('字');
         state.terminal_mut().put_char('A');
         // Push row 0 into scrollback and write another wide char on active grid.
         state.terminal_mut().scroll_up(1);
         state.terminal_mut().move_cursor(0, 0);
-        state.terminal_mut().put_char('中');
+        state.terminal_mut().put_char_wide('中');
         state.terminal_mut().put_char('B');
 
         let mut pool = GraphemePool::new();
