@@ -61,7 +61,7 @@ pub enum OutMsg {
         mode: SanitizeMode,
     },
     Render {
-        buffer: Buffer,
+        buffer: Box<Buffer>,
         cursor: Option<(u16, u16)>,
         cursor_visible: bool,
     },
@@ -79,7 +79,6 @@ pub struct RenderThread {
     error_rx: mpsc::Receiver<io::Error>,
 }
 
-#[allow(clippy::result_large_err)]
 impl RenderThread {
     pub fn start<W: Write + Send + 'static>(writer: TerminalWriter<W>) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<OutMsg>(CHANNEL_CAPACITY);
@@ -331,7 +330,7 @@ fn process_msg<W: Write>(
             cursor,
             cursor_visible,
         } => {
-            *latest_render = Some((buffer, cursor, cursor_visible));
+            *latest_render = Some((*buffer, cursor, cursor_visible));
         }
         OutMsg::Resize { w, h } => {
             if !flush_queued_logs(logs, writer, err_tx) {
@@ -567,7 +566,7 @@ mod tests {
             rt.send(msg).unwrap();
         }
         rt.send(OutMsg::Render {
-            buffer: buf,
+            buffer: Box::new(buf),
             cursor: None,
             cursor_visible: true,
         })
@@ -644,13 +643,13 @@ mod tests {
         buf_z.set_raw(0, 0, Cell::from_char('Z'));
 
         rt.send(OutMsg::Render {
-            buffer: buf_a,
+            buffer: Box::new(buf_a),
             cursor: None,
             cursor_visible: true,
         })
         .unwrap();
         rt.send(OutMsg::Render {
-            buffer: buf_z,
+            buffer: Box::new(buf_z),
             cursor: None,
             cursor_visible: true,
         })
@@ -718,7 +717,7 @@ mod tests {
         assert!(dbg.contains("Log"));
 
         let render = OutMsg::Render {
-            buffer: Buffer::new(1, 1),
+            buffer: Box::new(Buffer::new(1, 1)),
             cursor: Some((0, 0)),
             cursor_visible: false,
         };
@@ -764,7 +763,7 @@ mod tests {
 
         let buf = Buffer::new(10, 5);
         rt.send(OutMsg::Render {
-            buffer: buf,
+            buffer: Box::new(buf),
             cursor: Some((3, 2)),
             cursor_visible: true,
         })
@@ -786,7 +785,7 @@ mod tests {
 
         let buf = Buffer::new(10, 5);
         rt.send(OutMsg::Render {
-            buffer: buf,
+            buffer: Box::new(buf),
             cursor: None,
             cursor_visible: false,
         })
@@ -979,7 +978,7 @@ mod tests {
         old_buf.set(0, 0, Cell::from_char('A'));
         process_msg(
             OutMsg::Render {
-                buffer: old_buf,
+                buffer: Box::new(old_buf),
                 cursor: None,
                 cursor_visible: false,
             },
@@ -1010,7 +1009,7 @@ mod tests {
         new_buf.set(0, 0, Cell::from_char('B'));
         process_msg(
             OutMsg::Render {
-                buffer: new_buf,
+                buffer: Box::new(new_buf),
                 cursor: None,
                 cursor_visible: false,
             },

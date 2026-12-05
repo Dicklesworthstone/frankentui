@@ -118,9 +118,9 @@ pub mod prelude {
         Chord, ContextId, Dispatch, KeyCombo, KeyDispatcher, KeyMap, Priority,
     };
     pub use crate::{
-        Buffer, Cx, CxController, CxError, Error, Event, Frame, FrameExt, KeyCode, KeyEvent,
-        LabClock, Modifiers, Result, StatefulWidget, Style, TablePresetId, TableTheme, Theme,
-        Widget,
+        AccessibilityPreferences, Buffer, Cx, CxController, CxError, Error, Event, Frame, FrameExt,
+        KeyCode, KeyEvent, LabClock, Modifiers, Result, StatefulWidget, Style, TablePresetId,
+        TableTheme, Theme, Widget,
     };
 
     #[cfg(feature = "runtime")]
@@ -129,7 +129,7 @@ pub mod prelude {
         TickDecision, TickStrategy, TickStrategyKind, file_watcher, tick_every,
     };
 
-    pub use crate::{core, layout, pane, render, style, text, widgets};
+    pub use crate::{a11y, core, i18n, layout, pane, render, style, text, widgets};
 
     #[cfg(feature = "extras")]
     pub use crate::extras;
@@ -141,6 +141,7 @@ pub use ftui_a11y as a11y;
 pub use ftui_core as core;
 #[cfg(feature = "extras")]
 pub use ftui_extras as extras;
+pub use ftui_i18n as i18n;
 pub use ftui_layout as layout;
 pub use ftui_render as render;
 #[cfg(feature = "runtime")]
@@ -318,5 +319,15 @@ mod tests {
             #[allow(unused_imports)]
             use crate::prelude::extras as _prelude_extras;
         }
+    }
+
+    #[test]
+    fn i18n_and_a11y_are_reachable_via_facade_and_prelude() {
+        use crate::prelude::{AccessibilityPreferences, a11y, i18n};
+        let prefs = AccessibilityPreferences::none();
+        assert!(!prefs.forced_colors);
+        let _role = a11y::node::A11yRole::Button;
+        let catalog = i18n::StringCatalog::new();
+        assert!(catalog.locales().is_empty());
     }
 }

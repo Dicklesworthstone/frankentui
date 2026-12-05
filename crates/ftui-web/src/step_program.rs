@@ -61,6 +61,7 @@ use ftui_render::buffer::{Buffer, DoubleBuffer};
 use ftui_render::diff::BufferDiff;
 use ftui_render::frame::Frame;
 use ftui_render::grapheme_pool::GraphemePool;
+use ftui_runtime::locale::{Locale, LocaleContext};
 pub use ftui_runtime::program::ClipboardRequest;
 use ftui_runtime::program::{AccessibilityFrame, Cmd, Model};
 use ftui_runtime::state_persistence::StateRegistry;
@@ -156,6 +157,10 @@ pub struct StepProgram<M: Model> {
     a11y_order: Vec<u64>,
     a11y_announcements: Vec<ScreenReaderAnnouncement>,
     a11y_dropped: usize,
+    /// Locale context governing `frame.text_direction` (defaults to global).
+    locale_context: LocaleContext,
+    /// Last observed locale context version for reactive dirty tracking.
+    locale_version: u64,
 }
 
 impl<M: Model> StepProgram<M> {
@@ -163,6 +168,8 @@ impl<M: Model> StepProgram<M> {
     #[must_use]
     pub fn new(model: M, width: u16, height: u16) -> Self {
         let (width, height) = clamp_terminal_size(width, height);
+        let locale_context = LocaleContext::global();
+        let locale_version = locale_context.version();
         Self {
             model,
             backend: WebBackend::new(width, height),
@@ -188,6 +195,8 @@ impl<M: Model> StepProgram<M> {
             a11y_order: Vec::new(),
             a11y_announcements: Vec::new(),
             a11y_dropped: 0,
+            locale_context,
+            locale_version,
         }
     }
 
@@ -199,6 +208,8 @@ impl<M: Model> StepProgram<M> {
         backend.events_mut().set_size(width, height);
         backend.presenter_mut().resize(width, height);
         let initial_clock = backend.clock.now_mono();
+        let locale_context = LocaleContext::global();
+        let locale_version = locale_context.version();
         Self {
             model,
             backend,
@@ -224,6 +235,46 @@ impl<M: Model> StepProgram<M> {
             a11y_order: Vec::new(),
             a11y_announcements: Vec::new(),
             a11y_dropped: 0,
+            locale_context,
+            locale_version,
+        }
+    }
+
+    /// Configure an explicit [`LocaleContext`] for rendered frames.
+    #[must_use]
+    pub fn with_locale_context(mut self, locale_context: LocaleContext) -> Self {
+        self.locale_version = locale_context.version();
+        self.locale_context = locale_context;
+        self.dirty = true;
+        self
+    }
+
+    /// Configure a fixed locale (automatically setting `frame.text_direction`).
+    #[must_use]
+    pub fn with_locale(mut self, locale: impl Into<Locale>) -> Self {
+        self.locale_context = LocaleContext::new(locale);
+        self.locale_version = self.locale_context.version();
+        self.dirty = true;
+        self
+    }
+
+    /// Update the active locale and mark the next step dirty when changed.
+    pub fn set_locale(&mut self, locale: impl Into<Locale>) {
+        self.locale_context.set_locale(locale);
+        self.check_locale_change();
+    }
+
+    /// Access the active [`LocaleContext`].
+    #[must_use]
+    pub fn locale_context(&self) -> &LocaleContext {
+        &self.locale_context
+    }
+
+    fn check_locale_change(&mut self) {
+        let version = self.locale_context.version();
+        if version != self.locale_version {
+            self.locale_version = version;
+            self.dirty = true;
         }
     }
 
@@ -494,7 +545,8 @@ impl<M: Model> StepProgram<M> {
             }
         }
 
-        // 3. Render if dirty.
+        // 3. Render if dirty (or if the active locale changed).
+        self.check_locale_change();
         let rendered = if self.running && self.dirty {
             self.render_frame()?;
             true
@@ -777,6 +829,7 @@ impl<M: Model> StepProgram<M> {
             let (pool, links) = self.backend.presenter_mut().pool_and_links_mut();
             let mut frame = Frame::from_buffer(render_buf, pool);
             frame.set_links(links);
+            frame.text_direction = self.locale_context.direction().into();
             if let Some(builder) = a11y_builder.as_mut() {
                 frame.set_a11y(builder);
             }
@@ -2392,5 +2445,49 @@ mod tests {
         prog.step().unwrap();
         assert!(prog.a11y_preferences().reduced_motion);
         assert!(prog.a11y_preferences().high_contrast);
+    }
+
+    #[test]
+    fn step_program_propagates_locale_text_direction_and_redraws_on_change() {
+        use ftui_render::frame::TextDirection;
+        use std::cell::RefCell;
+
+        struct DirModel {
+            directions: RefCell<Vec<TextDirection>>,
+        }
+
+        impl Model for DirModel {
+            type Message = Event;
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                Cmd::none()
+            }
+            fn view(&self, frame: &mut Frame) {
+                self.directions.borrow_mut().push(frame.text_direction);
+            }
+        }
+
+        let mut prog = StepProgram::new(
+            DirModel {
+                directions: RefCell::new(Vec::new()),
+            },
+            20,
+            5,
+        )
+        .with_locale("he");
+        prog.init().unwrap();
+        assert_eq!(*prog.model().directions.borrow(), vec![TextDirection::Rtl]);
+
+        // Unchanged step does not re-render.
+        let idle = prog.step().unwrap();
+        assert!(!idle.rendered);
+
+        // Changing locale marks dirty and switches frame.text_direction to LTR.
+        prog.set_locale("en");
+        let after = prog.step().unwrap();
+        assert!(after.rendered);
+        assert_eq!(
+            *prog.model().directions.borrow(),
+            vec![TextDirection::Rtl, TextDirection::Ltr]
+        );
     }
 }

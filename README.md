@@ -402,6 +402,13 @@ See `docs/telemetry.md` for integration patterns and trace‑parent attachment.
 |------|---------|------------------|
 | `ftui` | `bidi` | Bidirectional text reordering via `unicode-bidi` (default) |
 | `ftui` | `normalization` | Unicode NFC/NFD/NFKC/NFKD normalization and case-folded/policy-aware search via `unicode-normalization` |
+| `ftui` | `render-thread` | Dedicated background render/output thread (`ftui::runtime::render_thread`) |
+| `ftui` | `stdio-capture` | Best-effort stdio capture for inline mode (`ftui::runtime::stdio_capture`) |
+| `ftui` | `pty-capture` | PTY child process capture (`ftui::extras::pty_capture`) |
+| `ftui` | `state-persistence` | JSON file storage backend for cross-session widget state persistence |
+| `ftui` | `event-trace` | Deterministic JSONL + gzip event trace recording and replay |
+| `ftui` | `tracing` | Structured spans across core, render, widgets, and runtime |
+| `ftui` | `telemetry` | OpenTelemetry export (OTLP) via `ftui-runtime/telemetry` |
 | `ftui-core` | `tracing` | Structured spans for terminal lifecycle |
 | `ftui-core` | `tracing-json` | JSON output via tracing-subscriber |
 | `ftui-render` | `tracing` | Performance spans for diff/presenter |

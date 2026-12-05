@@ -410,6 +410,7 @@ pub struct MiniBar {
     empty_char: char,
     colors: MiniBarColors,
     thresholds: MiniBarThresholds,
+    aria_label: Option<String>,
 }
 
 impl MiniBar {
@@ -424,7 +425,19 @@ impl MiniBar {
             empty_char: '░',
             colors: MiniBarColors::default(),
             thresholds: MiniBarThresholds::default(),
+            aria_label: None,
         }
+    }
+
+    /// Set an accessible label for screen readers.
+    ///
+    /// When set, rendering into a frame with accessibility enabled emits a
+    /// [`ProgressBar`](ftui_a11y::node::A11yRole::ProgressBar) node carrying
+    /// the label and normalized percentage value.
+    #[must_use]
+    pub fn aria_label(mut self, label: impl Into<String>) -> Self {
+        self.aria_label = Some(label.into());
+        self
     }
 
     /// Override the value (clamped to 0.0..=1.0).
@@ -563,6 +576,10 @@ impl Widget for MiniBar {
             return;
         }
 
+        if frame.a11y_enabled() && self.aria_label.is_some() {
+            frame.push_a11y_nodes(ftui_a11y::Accessible::accessibility_nodes(self, area));
+        }
+
         let deg = frame.buffer.degradation;
         if !deg.render_content() {
             return;
@@ -675,6 +692,35 @@ impl Widget for MiniBar {
                 area.right(),
             );
         }
+    }
+}
+
+impl ftui_a11y::Accessible for MiniBar {
+    fn accessibility_nodes(&self, area: Rect) -> Vec<ftui_a11y::node::A11yNodeInfo> {
+        use ftui_a11y::node::{A11yNodeInfo, A11yRole, A11yState};
+
+        if area.is_empty() {
+            return Vec::new();
+        }
+        let value = self.normalized_value();
+        let pct = (value * 100.0).round() as u32;
+        let state = A11yState {
+            value_now: Some(value),
+            value_min: Some(0.0),
+            value_max: Some(1.0),
+            value_text: Some(format!("{pct}%")),
+            ..A11yState::default()
+        };
+        let name = self.aria_label.clone().unwrap_or_else(|| format!("{pct}%"));
+        vec![
+            A11yNodeInfo::new(
+                A11yNodeInfo::stable_id_for(A11yRole::ProgressBar, area),
+                A11yRole::ProgressBar,
+                area,
+            )
+            .with_name(name)
+            .with_state(state),
+        ]
     }
 }
 
@@ -1614,5 +1660,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn minibar_emits_progressbar_a11y_node_when_labeled() {
+        use ftui_a11y::node::A11yRole;
+        use ftui_a11y::tree::A11yTreeBuilder;
+
+        let bar = MiniBar::new(0.65, 10).aria_label("CPU usage");
+        let area = Rect::new(0, 0, 15, 1);
+
+        let mut pool = GraphemePool::new();
+        let mut builder = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(20, 3, &mut pool);
+            frame.set_a11y(&mut builder);
+            bar.render(area, &mut frame);
+            frame.finish_a11y();
+        }
+        let tree = builder.build();
+        assert_eq!(tree.node_count(), 1);
+        let node = tree.nodes().next().expect("minibar node");
+        assert_eq!(node.role, A11yRole::ProgressBar);
+        assert_eq!(node.name.as_deref(), Some("CPU usage"));
+        assert_eq!(node.state.value_text.as_deref(), Some("65%"));
     }
 }

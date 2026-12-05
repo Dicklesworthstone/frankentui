@@ -1642,6 +1642,51 @@ impl KeybindingHints {
                 y += 1;
             }
         }
+
+        if frame.a11y_enabled() {
+            let bounds = area.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                let enabled: Vec<&HelpEntry> = entries
+                    .iter()
+                    .filter(|e| e.enabled && (!e.key.is_empty() || !e.desc.is_empty()))
+                    .collect();
+                if !enabled.is_empty() {
+                    use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                    let base_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
+                    let group = A11yNodeInfo::new(base_id, A11yRole::Group, bounds)
+                        .with_name("Keyboard shortcuts")
+                        .with_description(format!("{} shortcuts", enabled.len()));
+                    frame.with_a11y_scope(group, |frame| {
+                        for (idx, entry) in enabled.into_iter().enumerate() {
+                            let label = if entry.desc.is_empty() {
+                                entry.key.as_str()
+                            } else {
+                                entry.desc.as_str()
+                            };
+                            let mut node = A11yNodeInfo::new(
+                                base_id.wrapping_add(1).wrapping_add(idx as u64),
+                                A11yRole::Label,
+                                bounds,
+                            )
+                            .with_name(label);
+                            if !entry.key.is_empty() {
+                                node = node.with_shortcut(&entry.key);
+                            }
+                            frame.push_a11y(node);
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl ftui_a11y::Accessible for KeybindingHints {
+    fn accessibility_nodes(&self, area: Rect) -> Vec<ftui_a11y::node::A11yNodeInfo> {
+        let help = Help::new()
+            .with_mode(self.mode)
+            .with_entries(self.visible_entries());
+        ftui_a11y::Accessible::accessibility_nodes(&help, area)
     }
 }
 
@@ -3929,6 +3974,40 @@ mod tests {
         assert!(
             row1_after.trim().is_empty(),
             "removed entry row must be cleared, got {row1_after:?}"
+        );
+    }
+
+    #[test]
+    fn keybinding_hints_full_grouped_emits_a11y_nodes() {
+        use ftui_a11y::node::A11yRole;
+        use ftui_a11y::tree::A11yTreeBuilder;
+
+        let hints = KeybindingHints::new()
+            .with_mode(HelpMode::Full)
+            .with_show_categories(true)
+            .global_entry("q", "quit")
+            .global_entry("j/k", "move");
+        let area = Rect::new(0, 0, 40, 10);
+        let mut pool = GraphemePool::new();
+        let mut builder = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(40, 10, &mut pool);
+            frame.set_a11y(&mut builder);
+            Widget::render(&hints, area, &mut frame);
+            frame.finish_a11y();
+        }
+        let tree = builder.build();
+        assert!(tree.node_count() >= 3, "expected group + 2 shortcut labels");
+        assert!(
+            tree.nodes()
+                .any(|n| n.role == A11yRole::Group
+                    && n.name.as_deref() == Some("Keyboard shortcuts")),
+            "grouped KeybindingHints must emit Keyboard shortcuts group"
+        );
+        assert!(
+            tree.nodes()
+                .any(|n| n.role == A11yRole::Label && n.shortcut.as_deref() == Some("q")),
+            "grouped KeybindingHints must emit shortcut metadata"
         );
     }
 }

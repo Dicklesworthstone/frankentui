@@ -732,6 +732,28 @@ impl Widget for DragPreview<'_> {
 
         // Restore opacity
         frame.buffer.pop_opacity();
+
+        if frame.a11y_enabled() {
+            let bounds = preview_rect.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                let label = self
+                    .drag_state
+                    .payload
+                    .display_text
+                    .as_deref()
+                    .or_else(|| self.drag_state.payload.as_text())
+                    .unwrap_or(self.drag_state.payload.drag_type.as_str());
+                frame.push_a11y(
+                    A11yNodeInfo::new(
+                        A11yNodeInfo::stable_id_for(A11yRole::Label, preview_rect),
+                        A11yRole::Label,
+                        bounds,
+                    )
+                    .with_name(format!("Dragging {label}")),
+                );
+            }
+        }
     }
 
     fn is_essential(&self) -> bool {
@@ -1477,6 +1499,35 @@ mod tests {
                 "source:end label=item-A success=true".to_string(),
             ],
             "drag/drop log mismatch"
+        );
+    }
+
+    #[test]
+    fn drag_preview_emits_a11y_node_when_enabled() {
+        use ftui_a11y::node::A11yRole;
+        use ftui_a11y::tree::A11yTreeBuilder;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let state = DragState::new(
+            WidgetId(1),
+            DragPayload::text("Task #42"),
+            Position::new(2, 2),
+        );
+        let preview = DragPreview::new(&state);
+        let mut pool = GraphemePool::new();
+        let mut builder = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(40, 12, &mut pool);
+            frame.set_a11y(&mut builder);
+            preview.render(Rect::new(0, 0, 40, 12), &mut frame);
+            frame.finish_a11y();
+        }
+        let tree = builder.build();
+        assert!(
+            tree.nodes().any(
+                |n| n.role == A11yRole::Label && n.name.as_deref() == Some("Dragging Task #42")
+            ),
+            "DragPreview must emit an accessible dragging label"
         );
     }
 }

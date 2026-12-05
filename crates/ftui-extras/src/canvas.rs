@@ -1057,6 +1057,7 @@ fn point_in_convex_polygon(x: i32, y: i32, points: &[(i32, i32)]) -> bool {
 pub struct Canvas {
     painter: Painter,
     style: Style,
+    aria_label: Option<String>,
 }
 
 /// Canvas widget that renders a borrowed [`Painter`] without cloning.
@@ -1064,6 +1065,7 @@ pub struct Canvas {
 pub struct CanvasRef<'a> {
     painter: &'a Painter,
     style: Style,
+    aria_label: Option<&'a str>,
 }
 
 impl Canvas {
@@ -1072,6 +1074,7 @@ impl Canvas {
         Self {
             painter: painter.clone(),
             style: Style::new(),
+            aria_label: None,
         }
     }
 
@@ -1080,6 +1083,7 @@ impl Canvas {
         CanvasRef {
             painter,
             style: Style::new(),
+            aria_label: None,
         }
     }
 
@@ -1087,6 +1091,13 @@ impl Canvas {
     #[must_use]
     pub fn style(mut self, style: Style) -> Self {
         self.style = style;
+        self
+    }
+
+    /// Set an accessible label for screen readers.
+    #[must_use]
+    pub fn aria_label(mut self, label: impl Into<String>) -> Self {
+        self.aria_label = Some(label.into());
         self
     }
 }
@@ -1097,6 +1108,7 @@ impl<'a> CanvasRef<'a> {
         Self {
             painter,
             style: Style::new(),
+            aria_label: None,
         }
     }
 
@@ -1107,6 +1119,13 @@ impl<'a> CanvasRef<'a> {
         self
     }
 
+    /// Set an accessible label for screen readers.
+    #[must_use]
+    pub fn aria_label(mut self, label: &'a str) -> Self {
+        self.aria_label = Some(label);
+        self
+    }
+
     /// Render while skipping an absolute terminal-cell rectangle.
     pub fn render_excluding(&self, area: Rect, frame: &mut Frame, exclude: Rect) {
         if area.is_empty() {
@@ -1114,7 +1133,31 @@ impl<'a> CanvasRef<'a> {
         }
         self.painter
             .render_to_buffer_excluding(area, &mut frame.buffer, self.style, exclude);
+        push_canvas_a11y(self.aria_label, area, frame);
     }
+}
+
+fn push_canvas_a11y(aria_label: Option<&str>, area: Rect, frame: &mut Frame) {
+    if !frame.a11y_enabled() {
+        return;
+    }
+    let Some(label) = aria_label else {
+        return;
+    };
+    let bounds = area.intersection(&frame.buffer.current_scissor());
+    if bounds.is_empty() {
+        return;
+    }
+    use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+    frame.push_a11y(
+        A11yNodeInfo::new(
+            A11yNodeInfo::stable_id_for(A11yRole::Label, area),
+            A11yRole::Label,
+            bounds,
+        )
+        .with_name(label)
+        .with_description(format!("{}x{} canvas", bounds.width, bounds.height)),
+    );
 }
 
 impl Widget for Canvas {
@@ -1124,6 +1167,7 @@ impl Widget for Canvas {
         }
         self.painter
             .render_to_buffer(area, &mut frame.buffer, self.style);
+        push_canvas_a11y(self.aria_label.as_deref(), area, frame);
     }
 }
 
@@ -1134,6 +1178,7 @@ impl Widget for CanvasRef<'_> {
         }
         self.painter
             .render_to_buffer(area, &mut frame.buffer, self.style);
+        push_canvas_a11y(self.aria_label, area, frame);
     }
 }
 
@@ -2033,5 +2078,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn canvas_emits_a11y_node_when_aria_label_is_set() {
+        use ftui_a11y::node::A11yRole;
+        use ftui_a11y::tree::A11yTreeBuilder;
+
+        let mut p = Painter::new(10, 10, Mode::Braille);
+        p.point(2, 2);
+
+        let mut pool = GraphemePool::new();
+        let mut builder = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(20, 10, &mut pool);
+            frame.set_a11y(&mut builder);
+            Canvas::from_painter(&p)
+                .aria_label("Lissajous curve")
+                .render(Rect::new(0, 0, 10, 5), &mut frame);
+            CanvasRef::from_painter(&p)
+                .aria_label("Borrowed plot")
+                .render(Rect::new(10, 0, 10, 5), &mut frame);
+            frame.finish_a11y();
+        }
+        let tree = builder.build();
+        assert_eq!(tree.node_count(), 2);
+        assert!(
+            tree.nodes()
+                .any(|n| n.role == A11yRole::Label && n.name.as_deref() == Some("Lissajous curve")),
+            "Canvas with aria_label must emit an a11y node"
+        );
+        assert!(
+            tree.nodes()
+                .any(|n| n.role == A11yRole::Label && n.name.as_deref() == Some("Borrowed plot")),
+            "CanvasRef with aria_label must emit an a11y node"
+        );
     }
 }

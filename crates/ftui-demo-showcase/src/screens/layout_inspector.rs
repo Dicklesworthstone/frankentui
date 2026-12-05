@@ -3,10 +3,12 @@
 //! Layout Inspector screen — visualize constraints, computed rects, and solver steps.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use ftui_core::event::{Event, KeyCode, KeyEventKind, Modifiers, MouseButton, MouseEventKind};
 use ftui_core::geometry::Rect;
-use ftui_layout::{Constraint, Flex};
+use ftui_layout::debug::{LayoutDebugger as SolverDebugger, LayoutRecord as SolverLayoutRecord};
+use ftui_layout::{Constraint, Direction, Flex};
 use ftui_render::frame::Frame;
 use ftui_runtime::Cmd;
 use ftui_style::Style;
@@ -84,6 +86,8 @@ pub struct LayoutInspector {
     step_idx: usize,
     show_overlay: bool,
     show_tree: bool,
+    show_solver_trace: bool,
+    solver_debugger: Arc<SolverDebugger>,
     layout_info: Cell<Rect>,
     layout_viz: Cell<Rect>,
     layout_tree: Cell<Rect>,
@@ -99,17 +103,80 @@ impl Default for LayoutInspector {
 
 impl LayoutInspector {
     pub fn new() -> Self {
+        let solver_debugger = SolverDebugger::new();
+        solver_debugger.set_enabled(true);
         Self {
             scenario_idx: 0,
             step_idx: 0,
             show_overlay: true,
             show_tree: true,
+            show_solver_trace: false,
+            solver_debugger,
             layout_info: Cell::new(Rect::default()),
             layout_viz: Cell::new(Rect::default()),
             layout_tree: Cell::new(Rect::default()),
             pane_workspace: LayoutLab::new(),
             pane_workspace_visible: Cell::new(false),
         }
+    }
+
+    /// Access the live [`ftui_layout::debug::LayoutDebugger`] capturing each scenario's
+    /// real constraint solver records, utilization, overflow/underflow flags, and DOT graph.
+    #[must_use]
+    pub fn solver_debugger(&self) -> &Arc<SolverDebugger> {
+        &self.solver_debugger
+    }
+
+    fn record_flex_solve(
+        &self,
+        name: &str,
+        direction: Direction,
+        constraints: &[Constraint],
+        gap: u16,
+        input_area: Rect,
+        result_rects: &ftui_layout::Rects,
+    ) {
+        self.record_flex_solve_with_parent(
+            name,
+            direction,
+            constraints,
+            gap,
+            input_area,
+            result_rects,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_flex_solve_with_parent(
+        &self,
+        name: &str,
+        direction: Direction,
+        constraints: &[Constraint],
+        gap: u16,
+        input_area: Rect,
+        result_rects: &ftui_layout::Rects,
+        parent_index: Option<usize>,
+    ) {
+        let mut record = SolverLayoutRecord::new(name);
+        record.constraints = constraints.to_vec();
+        record.direction = direction;
+        record.gap = gap;
+        record.input_area = input_area;
+        record.available_size = match direction {
+            Direction::Horizontal => input_area.width,
+            Direction::Vertical => input_area.height,
+        };
+        record.computed_sizes = result_rects
+            .iter()
+            .map(|r| match direction {
+                Direction::Horizontal => r.width,
+                Direction::Vertical => r.height,
+            })
+            .collect();
+        record.result_rects = result_rects.clone();
+        record.parent_index = parent_index;
+        self.solver_debugger.record(record);
     }
 
     fn current_step(&self) -> StepKind {
@@ -278,6 +345,14 @@ impl LayoutInspector {
     fn build_flex_trio(&self, area: Rect) -> ScenarioRender {
         let constraints = [Constraint::Fixed(3), Constraint::Min(4), Constraint::Max(6)];
         let rows = Flex::vertical().constraints(constraints).gap(1).split(area);
+        self.record_flex_solve(
+            "FlexTrio",
+            Direction::Vertical,
+            &constraints,
+            1,
+            area,
+            &rows,
+        );
 
         let mut blocks = Vec::new();
         let accents = [
@@ -306,20 +381,48 @@ impl LayoutInspector {
     }
 
     fn build_tight_grid(&self, area: Rect) -> ScenarioRender {
+        let row_constraints = [Constraint::Percentage(50.0), Constraint::Percentage(50.0)];
         let rows = Flex::vertical()
-            .constraints([Constraint::Percentage(50.0), Constraint::Percentage(50.0)])
+            .constraints(row_constraints)
             .gap(1)
             .split(area);
+        self.record_flex_solve(
+            "GridRows",
+            Direction::Vertical,
+            &row_constraints,
+            1,
+            area,
+            &rows,
+        );
         let top = rows[0];
         let bottom = rows[1];
+        let col_constraints = [Constraint::Percentage(50.0), Constraint::Percentage(50.0)];
         let top_cols = Flex::horizontal()
-            .constraints([Constraint::Percentage(50.0), Constraint::Percentage(50.0)])
+            .constraints(col_constraints)
             .gap(1)
             .split(top);
+        self.record_flex_solve_with_parent(
+            "GridTopCols",
+            Direction::Horizontal,
+            &col_constraints,
+            1,
+            top,
+            &top_cols,
+            Some(0),
+        );
         let bottom_cols = Flex::horizontal()
-            .constraints([Constraint::Percentage(50.0), Constraint::Percentage(50.0)])
+            .constraints(col_constraints)
             .gap(1)
             .split(bottom);
+        self.record_flex_solve_with_parent(
+            "GridBottomCols",
+            Direction::Horizontal,
+            &col_constraints,
+            1,
+            bottom,
+            &bottom_cols,
+            Some(0),
+        );
 
         let cells = [top_cols[0], top_cols[1], bottom_cols[0], bottom_cols[1]];
         let labels = ["A", "B", "C", "D"];
@@ -368,13 +471,22 @@ impl LayoutInspector {
     }
 
     fn build_fit_content(&self, area: Rect) -> ScenarioRender {
+        let constraints = [
+            Constraint::FitContentBounded { min: 12, max: 18 },
+            Constraint::Min(10),
+        ];
         let cols = Flex::horizontal()
-            .constraints([
-                Constraint::FitContentBounded { min: 12, max: 18 },
-                Constraint::Min(10),
-            ])
+            .constraints(constraints)
             .gap(2)
             .split(area);
+        self.record_flex_solve(
+            "FitContent",
+            Direction::Horizontal,
+            &constraints,
+            2,
+            area,
+            &cols,
+        );
 
         let blocks = vec![
             BlockSpec {
@@ -476,6 +588,12 @@ impl Screen for LayoutInspector {
                 (KeyCode::Char('t'), Modifiers::NONE) => {
                     self.show_tree = !self.show_tree;
                 }
+                (KeyCode::Char('d'), Modifiers::NONE) => {
+                    self.show_solver_trace = !self.show_solver_trace;
+                }
+                (KeyCode::Char('e'), Modifiers::NONE) => {
+                    return Cmd::set_clipboard(self.solver_debugger.export_dot());
+                }
                 (KeyCode::Char('r'), Modifiers::NONE) => {
                     self.step_idx = 0;
                 }
@@ -572,6 +690,7 @@ impl Screen for LayoutInspector {
             .style(Style::new().fg(theme::fg::PRIMARY));
         let viz_inner = viz_block.inner(main_viz);
 
+        self.solver_debugger.clear();
         let render = self.build_scenario(viz_inner);
         let mut debugger = LayoutDebugger::new();
         debugger.set_enabled(true);
@@ -595,7 +714,15 @@ impl Screen for LayoutInspector {
             Paragraph::new(Text::from_lines(summary_lines))
                 .style(Style::new().fg(theme::fg::PRIMARY))
                 .render(rows[0], frame);
-            let table_lines = self.record_table(&render.root);
+            let table_lines: Vec<Line<'_>> = if self.show_solver_trace {
+                self.solver_debugger
+                    .report()
+                    .lines()
+                    .map(|line| Line::raw(line.to_owned()))
+                    .collect()
+            } else {
+                self.record_table(&render.root)
+            };
             Paragraph::new(Text::from_lines(table_lines))
                 .style(Style::new().fg(theme::fg::PRIMARY))
                 .render(rows[1], frame);
@@ -661,6 +788,14 @@ impl Screen for LayoutInspector {
             HelpEntry {
                 key: "t",
                 action: "Toggle tree panel",
+            },
+            HelpEntry {
+                key: "d",
+                action: "Toggle solver trace",
+            },
+            HelpEntry {
+                key: "e",
+                action: "Copy solver DOT",
             },
             HelpEntry {
                 key: "r",
@@ -1029,5 +1164,39 @@ mod tests {
         screen.show_tree = false;
         render_screen(&screen);
         assert!(screen.layout_tree.get().is_empty());
+    }
+
+    #[test]
+    fn solver_debugger_records_real_flex_solves_and_exports_dot() {
+        let mut screen = LayoutInspector::new();
+        render_screen(&screen);
+        let records = screen.solver_debugger().snapshot();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, "FlexTrio");
+        assert_eq!(records[0].constraints.len(), 3);
+
+        // Toggle solver trace view and export DOT via clipboard command.
+        let toggle_d = Event::Key(KeyEvent {
+            code: KeyCode::Char('d'),
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        });
+        screen.update(&toggle_d);
+        assert!(screen.show_solver_trace);
+        render_screen(&screen);
+
+        let export_e = Event::Key(KeyEvent {
+            code: KeyCode::Char('e'),
+            modifiers: Modifiers::NONE,
+            kind: KeyEventKind::Press,
+        });
+        let cmd = screen.update(&export_e);
+        match cmd {
+            Cmd::SetClipboard(dot) => {
+                assert!(dot.contains("digraph"), "expected Graphviz DOT: {dot}");
+                assert!(dot.contains("FlexTrio"), "expected FlexTrio node: {dot}");
+            }
+            other => panic!("expected Cmd::SetClipboard for DOT export, got {other:?}"),
+        }
     }
 }

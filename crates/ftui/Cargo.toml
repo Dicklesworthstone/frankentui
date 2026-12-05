@@ -42,6 +42,20 @@ serde = ["ftui-core/serde"]
 # it needs a nightly with `portable_simd`, and the scalar path is correct and
 # already fast enough for short runs.
 simd = ["ftui-core/simd"]
+# Dedicated background render/output thread (Mode B) for serialized terminal writes.
+render-thread = ["runtime", "ftui-runtime/render-thread"]
+# Best-effort stdio capture for inline mode to avoid accidental stdout/stderr corruption.
+stdio-capture = ["runtime", "ftui-runtime/stdio-capture"]
+# PTY-backed child process capture in `ftui::extras::pty_capture`.
+pty-capture = ["extras", "ftui-extras/pty-capture"]
+# JSON file storage backend for cross-session widget state persistence.
+state-persistence = ["runtime", "ftui-runtime/state-persistence"]
+# Deterministic JSONL + gzip event trace recording and replay.
+event-trace = ["runtime", "ftui-runtime/event-trace"]
+# OpenTelemetry OTLP telemetry export across the runtime loop.
+telemetry = ["runtime", "ftui-runtime/telemetry"]
+# Structured tracing spans across core, render, widgets, and runtime.
+tracing = ["ftui-core/tracing", "ftui-render/tracing", "ftui-widgets/tracing", "ftui-runtime?/tracing"]
 
 [lints]
 workspace = true
@@ -49,6 +63,7 @@ workspace = true
 [dependencies]
 ftui-a11y = { path = "../ftui-a11y", version = "0.11.1" }
 ftui-core = { path = "../ftui-core", version = "0.11.1" }
+ftui-i18n = { path = "../ftui-i18n", version = "0.11.1" }
 ftui-render = { path = "../ftui-render", version = "0.11.1" }
 ftui-style = { path = "../ftui-style", version = "0.11.1" }
 ftui-text = { path = "../ftui-text", version = "0.11.1" }

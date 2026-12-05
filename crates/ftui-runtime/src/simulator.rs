@@ -19,9 +19,15 @@
 //! // Assert on buffer contents...
 //! ```
 
-use crate::program::{ClipboardRequest, Cmd, Model};
+use crate::locale::{Locale, LocaleContext};
+use crate::program::{AccessibilityFrame, ClipboardRequest, Cmd, Model};
 use crate::state_persistence::StateRegistry;
 use crate::subscription::SubId;
+use ftui_a11y::preferences::AccessibilityPreferences;
+use ftui_a11y::tree::{
+    A11yTree, A11yTreeBuilder, ScreenReaderAnnouncement, ScreenReaderAnnouncements,
+    ScreenReaderMirror, ScreenReaderPolicy,
+};
 use ftui_core::event::Event;
 use ftui_render::buffer::Buffer;
 use ftui_render::frame::Frame;
@@ -134,6 +140,16 @@ pub struct ProgramSimulator<M: Model> {
     errors: Vec<String>,
     /// Optional state registry for persistence integration.
     state_registry: Option<Arc<StateRegistry>>,
+    /// Locale context governing `frame.text_direction` (defaults to global).
+    locale_context: LocaleContext,
+    /// Opt-in, local accessibility channel. No builder is allocated when off.
+    accessibility: Option<ScreenReaderPolicy>,
+    /// Host accessibility preferences (reduced motion, high contrast, forced colors).
+    a11y_preferences: AccessibilityPreferences,
+    a11y_tree: A11yTree,
+    a11y_order: Vec<u64>,
+    a11y_announcements: Vec<ScreenReaderAnnouncement>,
+    a11y_dropped: usize,
 }
 
 impl<M: Model> ProgramSimulator<M> {
@@ -162,6 +178,13 @@ impl<M: Model> ProgramSimulator<M> {
             clipboard_requests: Vec::new(),
             errors: Vec::new(),
             state_registry: None,
+            locale_context: LocaleContext::global(),
+            accessibility: None,
+            a11y_preferences: AccessibilityPreferences::none(),
+            a11y_tree: A11yTree::empty(),
+            a11y_order: Vec::new(),
+            a11y_announcements: Vec::new(),
+            a11y_dropped: 0,
         }
     }
 
@@ -184,6 +207,109 @@ impl<M: Model> ProgramSimulator<M> {
         self.tick_strategy = Some(Box::new(strategy));
         self.last_active_screen_for_strategy = None;
         self
+    }
+
+    /// Configure an explicit [`LocaleContext`] for rendered frames.
+    #[must_use]
+    pub fn with_locale_context(mut self, locale_context: LocaleContext) -> Self {
+        self.locale_context = locale_context;
+        self
+    }
+
+    /// Configure a fixed locale (setting `frame.text_direction` automatically).
+    #[must_use]
+    pub fn with_locale(mut self, locale: impl Into<Locale>) -> Self {
+        self.locale_context = LocaleContext::new(locale);
+        self
+    }
+
+    /// Update the active locale on the simulator's locale context.
+    pub fn set_locale(&mut self, locale: impl Into<Locale>) {
+        self.locale_context.set_locale(locale);
+    }
+
+    /// Access the simulator's [`LocaleContext`].
+    #[must_use]
+    pub fn locale_context(&self) -> &LocaleContext {
+        &self.locale_context
+    }
+
+    /// Enable the local accessibility channel, mirroring [`Program`] and `StepProgram`.
+    #[must_use]
+    pub fn with_accessibility(mut self, policy: ScreenReaderPolicy) -> Self {
+        self.set_accessibility_policy(Some(policy));
+        self
+    }
+
+    /// Enable, update, or disable accessibility collection at runtime.
+    pub fn set_accessibility_policy(&mut self, policy: Option<ScreenReaderPolicy>) {
+        if self.accessibility == policy {
+            return;
+        }
+        self.accessibility = policy;
+        self.a11y_announcements.clear();
+        self.a11y_dropped = 0;
+        if policy.is_none() {
+            self.a11y_tree = A11yTree::empty();
+            self.a11y_order.clear();
+        }
+    }
+
+    /// Active accessibility policy, or `None` when disabled.
+    #[must_use]
+    pub fn accessibility_policy(&self) -> Option<ScreenReaderPolicy> {
+        self.accessibility
+    }
+
+    /// Configure host accessibility preferences (reduced motion, high contrast, forced colors).
+    #[must_use]
+    pub fn with_a11y_preferences(mut self, preferences: AccessibilityPreferences) -> Self {
+        self.a11y_preferences = preferences;
+        self
+    }
+
+    /// Update host accessibility preferences at runtime.
+    pub fn set_a11y_preferences(&mut self, preferences: AccessibilityPreferences) {
+        self.a11y_preferences = preferences;
+    }
+
+    /// Active host accessibility preferences.
+    #[must_use]
+    pub const fn a11y_preferences(&self) -> AccessibilityPreferences {
+        self.a11y_preferences
+    }
+
+    /// Latest finalized accessibility tree, absent when disabled.
+    #[must_use]
+    pub fn accessibility_tree(&self) -> Option<&A11yTree> {
+        self.accessibility.map(|_| &self.a11y_tree)
+    }
+
+    /// Reading order from the latest captured frame.
+    #[must_use]
+    pub fn accessibility_order(&self) -> &[u64] {
+        &self.a11y_order
+    }
+
+    /// Announcements from the latest captured frame, unless already drained.
+    #[must_use]
+    pub fn accessibility_announcements(&self) -> &[ScreenReaderAnnouncement] {
+        &self.a11y_announcements
+    }
+
+    /// Drain the latest captured frame's bounded announcement batch.
+    pub fn take_accessibility_announcements(&mut self) -> ScreenReaderAnnouncements {
+        ScreenReaderAnnouncements {
+            announcements: std::mem::take(&mut self.a11y_announcements),
+            dropped_count: std::mem::take(&mut self.a11y_dropped),
+        }
+    }
+
+    /// Bounded text mirror of the latest accessibility tree, absent when disabled.
+    #[must_use]
+    pub fn accessibility_mirror(&self) -> Option<ScreenReaderMirror> {
+        self.accessibility
+            .map(|policy| self.a11y_tree.screen_reader_mirror(policy))
     }
 
     /// Name of the active tick strategy, if one is configured.
@@ -473,12 +599,54 @@ impl<M: Model> ProgramSimulator<M> {
     /// Capture the current frame at the given dimensions.
     ///
     /// Calls `Model::view()` to render into a fresh buffer and stores the
-    /// result. Returns a reference to the captured buffer.
+    /// result. When accessibility is enabled, finalizes the tree, filters
+    /// screen-reader announcements according to [`a11y_preferences`](Self::a11y_preferences),
+    /// and dispatches [`Model::on_accessibility`] when the tree changed.
+    /// Returns a reference to the captured buffer.
     pub fn capture_frame(&mut self, width: u16, height: u16) -> &Buffer {
-        let mut frame = Frame::new(width, height, &mut self.pool);
-        frame.set_links(&mut self.links);
-        self.model.view(&mut frame);
-        self.frames.push(frame.buffer);
+        let rendered_frame_idx = self.frames.len() as u64;
+        let mut a11y_builder = self.accessibility.map(|_| A11yTreeBuilder::new());
+        let (rendered_buffer, a11y_order) = {
+            let mut frame = Frame::new(width, height, &mut self.pool);
+            frame.set_links(&mut self.links);
+            frame.text_direction = self.locale_context.direction().into();
+            if let Some(builder) = a11y_builder.as_mut() {
+                frame.set_a11y(builder);
+            }
+            self.model.view(&mut frame);
+            frame.finish_a11y();
+            let order = frame.take_a11y_order();
+            (frame.buffer, order)
+        };
+        let a11y_tree = a11y_builder.map(A11yTreeBuilder::build);
+        self.frames.push(rendered_buffer);
+
+        if let (Some(tree), Some(policy)) = (a11y_tree, self.accessibility) {
+            let diff = tree.diff(&self.a11y_tree);
+            let changed = !diff.is_empty();
+            let raw_batch = diff.screen_reader_announcements(&tree, policy);
+            let batch = self
+                .a11y_preferences
+                .motion_profile()
+                .filter_announcements(&raw_batch);
+            self.a11y_tree = tree;
+            self.a11y_order = a11y_order;
+            self.a11y_announcements = batch.announcements;
+            self.a11y_dropped = batch.dropped_count;
+            if changed {
+                let cmd = self.model.on_accessibility(AccessibilityFrame {
+                    frame_idx: rendered_frame_idx,
+                    tree: &self.a11y_tree,
+                    order: &self.a11y_order,
+                    announcements: &self.a11y_announcements,
+                    dropped: self.a11y_dropped,
+                });
+                self.execute_cmd(cmd);
+                self.poll_subscriptions();
+                self.check_screen_transition();
+            }
+        }
+
         self.frames.last().expect("frame just pushed")
     }
 
@@ -721,6 +889,7 @@ impl<M: Model> ProgramSimulator<M> {
                 self.last_active_screen_for_strategy = None;
             }
             Cmd::SetA11yPreferences(preferences) => {
+                self.a11y_preferences = preferences;
                 self.command_log
                     .push(CmdRecord::SetA11yPreferences(preferences));
             }
@@ -2486,5 +2655,104 @@ mod tests {
             1,
             "repeating Cmd::tick with the same interval must not reset next_tick_at"
         );
+    }
+
+    #[test]
+    fn simulator_tracks_locale_direction_and_accessibility_lifecycle() {
+        use ftui_a11y::node::{A11yNodeInfo, A11yRole, A11yState};
+        use ftui_core::geometry::Rect;
+        use ftui_render::frame::TextDirection;
+
+        struct A11yLocaleModel {
+            directions: RefCell<Vec<TextDirection>>,
+            callbacks: usize,
+            label: &'static str,
+            saw_callback_msg: bool,
+        }
+
+        #[derive(Debug)]
+        enum Msg {
+            Event,
+            AckCallback,
+            SetReducedMotion,
+        }
+
+        impl From<Event> for Msg {
+            fn from(_event: Event) -> Self {
+                Self::Event
+            }
+        }
+
+        impl Model for A11yLocaleModel {
+            type Message = Msg;
+
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                match msg {
+                    Msg::Event => Cmd::none(),
+                    Msg::AckCallback => {
+                        self.saw_callback_msg = true;
+                        Cmd::none()
+                    }
+                    Msg::SetReducedMotion => Cmd::set_a11y_preferences(AccessibilityPreferences {
+                        reduced_motion: true,
+                        high_contrast: false,
+                        forced_colors: false,
+                    }),
+                }
+            }
+
+            fn view(&self, frame: &mut Frame) {
+                self.directions.borrow_mut().push(frame.text_direction);
+                if frame.a11y_enabled() {
+                    frame.push_a11y(
+                        A11yNodeInfo::new(1, A11yRole::Button, Rect::new(0, 0, 10, 1))
+                            .with_name(self.label)
+                            .with_state(A11yState {
+                                focused: true,
+                                ..A11yState::default()
+                            }),
+                    );
+                }
+            }
+
+            fn on_accessibility(&mut self, frame: AccessibilityFrame<'_>) -> Cmd<Self::Message> {
+                self.callbacks += 1;
+                assert_eq!(frame.tree.focused_id(), Some(1));
+                Cmd::msg(Msg::AckCallback)
+            }
+        }
+
+        let mut sim = ProgramSimulator::new(A11yLocaleModel {
+            directions: RefCell::new(Vec::new()),
+            callbacks: 0,
+            label: "Save",
+            saw_callback_msg: false,
+        })
+        .with_locale("ar")
+        .with_accessibility(ScreenReaderPolicy::default());
+
+        sim.init();
+        let _ = sim.capture_frame(20, 5);
+        assert_eq!(*sim.model().directions.borrow(), vec![TextDirection::Rtl]);
+        assert_eq!(sim.model().callbacks, 1);
+        assert!(sim.model().saw_callback_msg);
+        assert_eq!(
+            sim.accessibility_tree().and_then(A11yTree::focused_id),
+            Some(1)
+        );
+        assert!(!sim.accessibility_announcements().is_empty());
+
+        // Switching locale to English updates frame.text_direction to LTR.
+        sim.set_locale("en");
+        // Updating preferences via Cmd::SetA11yPreferences persists on the simulator.
+        sim.send(Msg::SetReducedMotion);
+        assert!(sim.a11y_preferences().reduced_motion);
+        sim.model_mut().label = "Saved";
+        let _ = sim.capture_frame(20, 5);
+        assert_eq!(
+            *sim.model().directions.borrow(),
+            vec![TextDirection::Rtl, TextDirection::Ltr]
+        );
+        assert_eq!(sim.model().callbacks, 2);
     }
 }

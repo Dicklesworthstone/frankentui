@@ -54,7 +54,7 @@ web-time = "1.1.0"
 rand = { version = "0.10.4", optional = true }
 
 [features]
-canvas = ["dep:ftui-core", "dep:ftui-render", "dep:ftui-style", "dep:ftui-widgets"]
+canvas = ["dep:ftui-a11y", "dep:ftui-core", "dep:ftui-render", "dep:ftui-style", "dep:ftui-widgets"]
 charts = ["canvas", "dep:ftui-a11y", "dep:unicode-segmentation"]
 clipboard = ["dep:base64", "dep:ftui-core"]
 console = [
