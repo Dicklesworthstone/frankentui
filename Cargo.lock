@@ -1441,6 +1441,7 @@ dependencies = [
  "ftui-core",
  "ftui-extras",
  "ftui-harness",
+ "ftui-i18n",
  "ftui-layout",
  "ftui-pty",
  "ftui-render",
