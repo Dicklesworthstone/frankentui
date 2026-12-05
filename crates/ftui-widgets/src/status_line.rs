@@ -280,10 +280,16 @@ impl Widget for StatusLine<'_> {
             frame.buffer.set_fast(x, area.y, cell);
         }
 
+        let (visual_left, visual_right) = if frame.text_direction.is_rtl() {
+            (&self.right, &self.left)
+        } else {
+            (&self.left, &self.right)
+        };
+
         let width = area.width as usize;
-        let left_width = self.items_fixed_width(&self.left);
+        let left_width = self.items_fixed_width(visual_left);
         let center_width = self.items_fixed_width(&self.center);
-        let right_width = self.items_fixed_width(&self.right);
+        let right_width = self.items_fixed_width(visual_right);
         let center_spacers = self.spacer_count(&self.center);
 
         // Calculate positions
@@ -310,9 +316,9 @@ impl Widget for StatusLine<'_> {
             && usize::from(center_x).saturating_add(center_target_width) <= usize::from(right_x);
         let left_max_x = if center_can_render { center_x } else { right_x };
 
-        // Render left items
-        if !self.left.is_empty() {
-            self.render_items(frame, &self.left, left_x, area.y, left_max_x, style);
+        // Render visual-left items
+        if !visual_left.is_empty() {
+            self.render_items(frame, visual_left, left_x, area.y, left_max_x, style);
         }
 
         // Render center items (if they fit)
@@ -320,9 +326,9 @@ impl Widget for StatusLine<'_> {
             self.render_items(frame, &self.center, center_x, area.y, right_x, style);
         }
 
-        // Render right items
-        if !self.right.is_empty() {
-            self.render_items(frame, &self.right, right_x, area.y, area.right(), style);
+        // Render visual-right items
+        if !visual_right.is_empty() {
+            self.render_items(frame, visual_right, right_x, area.y, area.right(), style);
         }
 
         if frame.a11y_enabled() {
@@ -753,6 +759,24 @@ mod tests {
         assert!(
             !row.contains('A'),
             "Oversized center should be skipped: '{row}'"
+        );
+    }
+
+    #[test]
+    fn status_line_rtl_swaps_start_and_end_regions() {
+        let status = StatusLine::new()
+            .left(StatusItem::text("START"))
+            .right(StatusItem::text("END"));
+        let area = Rect::new(0, 0, 20, 1);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 1, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+
+        status.render(area, &mut frame);
+        let row = row_full(&frame.buffer, 0, 20);
+        assert!(
+            row.starts_with("END") && row.ends_with("START"),
+            "RTL StatusLine must anchor left items on right and right items on left: '{row}'"
         );
     }
 }

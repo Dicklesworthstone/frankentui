@@ -164,6 +164,8 @@ pub struct StepProgram<M: Model> {
     uses_default_global_locale: bool,
     /// Last observed locale context version for reactive dirty tracking.
     locale_version: u64,
+    /// Optional deterministic gesture recognizer fed by events & simulated clock.
+    gesture_recognizer: Option<ftui_core::gesture::GestureRecognizer>,
 }
 
 impl<M: Model> StepProgram<M> {
@@ -202,6 +204,7 @@ impl<M: Model> StepProgram<M> {
             locale_context,
             uses_default_global_locale: true,
             locale_version,
+            gesture_recognizer: None,
         }
     }
 
@@ -244,6 +247,7 @@ impl<M: Model> StepProgram<M> {
             locale_context,
             uses_default_global_locale: true,
             locale_version,
+            gesture_recognizer: None,
         }
     }
 
@@ -315,6 +319,19 @@ impl<M: Model> StepProgram<M> {
     /// Set or clear the [`StateRegistry`] used by `Cmd::SaveState` and `Cmd::RestoreState`.
     pub fn set_state_registry(&mut self, registry: Option<Arc<StateRegistry>>) {
         self.state_registry = registry;
+    }
+
+    /// Enable deterministic gesture recognition (`Model::on_gesture`) driven by
+    /// queued events and the deterministic `StepProgram` clock.
+    #[must_use]
+    pub fn with_gestures(mut self, config: ftui_core::gesture::GestureConfig) -> Self {
+        self.gesture_recognizer = Some(ftui_core::gesture::GestureRecognizer::new(config));
+        self
+    }
+
+    /// Enable, reconfigure, or disable deterministic gesture recognition.
+    pub fn set_gestures(&mut self, config: Option<ftui_core::gesture::GestureConfig>) {
+        self.gesture_recognizer = config.map(ftui_core::gesture::GestureRecognizer::new);
     }
 
     /// Access the configured [`StateRegistry`], if any.
@@ -498,6 +515,18 @@ impl<M: Model> StepProgram<M> {
             self.handle_event(event);
             if !self.running {
                 break;
+            }
+        }
+
+        // 1b. Poll stationary long-press gesture deadline against the deterministic clock.
+        if self.running {
+            let now = self.backend.clock.now_mono();
+            if let Some(gesture) = self
+                .gesture_recognizer
+                .as_mut()
+                .and_then(|recognizer| recognizer.check_long_press_at(now))
+            {
+                self.deliver_gesture(gesture);
             }
         }
 
@@ -809,8 +838,32 @@ impl<M: Model> StepProgram<M> {
                 to_rows: clamped_height,
             });
         }
+        let now = self.backend.clock.now_mono();
+        let gestures = self
+            .gesture_recognizer
+            .as_mut()
+            .map(|recognizer| recognizer.process_at(&event, now))
+            .unwrap_or_default();
         let msg = M::Message::from(event);
         let cmd = self.model.update(msg);
+        self.dirty = true;
+        self.execute_cmd(cmd);
+        if self.running {
+            self.check_screen_transition();
+            for gesture in gestures {
+                self.deliver_gesture(gesture);
+                if !self.running {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn deliver_gesture(&mut self, gesture: ftui_core::semantic_event::SemanticEvent) {
+        if !self.running || self.shutdown_called {
+            return;
+        }
+        let cmd = self.model.on_gesture(gesture);
         self.dirty = true;
         self.execute_cmd(cmd);
         if self.running {
@@ -2630,5 +2683,89 @@ mod tests {
             1,
             "re-entrant error during on_error must not cause infinite recursion"
         );
+    }
+
+    #[test]
+    fn step_program_delivers_deterministic_gestures_and_long_press() {
+        use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ftui_core::gesture::GestureConfig;
+        use ftui_core::semantic_event::SemanticEvent;
+
+        struct GestureModel {
+            gestures: Vec<SemanticEvent>,
+        }
+
+        impl Model for GestureModel {
+            type Message = Event;
+
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                Cmd::none()
+            }
+
+            fn view(&self, _frame: &mut Frame) {}
+
+            fn on_gesture(&mut self, gesture: SemanticEvent) -> Cmd<Self::Message> {
+                self.gestures.push(gesture);
+                Cmd::none()
+            }
+        }
+
+        let mut prog = StepProgram::new(
+            GestureModel {
+                gestures: Vec::new(),
+            },
+            40,
+            12,
+        )
+        .with_gestures(GestureConfig {
+            multi_click_timeout: Duration::from_millis(300),
+            long_press_threshold: Duration::from_millis(500),
+            drag_threshold: 3,
+            ..GestureConfig::default()
+        });
+        prog.init().unwrap();
+
+        // Click then fast double-click
+        let down = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            4,
+            4,
+        ));
+        let up = Event::Mouse(MouseEvent::new(MouseEventKind::Up(MouseButton::Left), 4, 4));
+        prog.push_event(down.clone()).unwrap();
+        prog.step().unwrap();
+        prog.advance_time(Duration::from_millis(40));
+        prog.push_event(up.clone()).unwrap();
+        prog.step().unwrap();
+        prog.advance_time(Duration::from_millis(80));
+        prog.push_event(down).unwrap();
+        prog.step().unwrap();
+        prog.advance_time(Duration::from_millis(40));
+        prog.push_event(up).unwrap();
+        prog.step().unwrap();
+
+        assert!(matches!(
+            prog.model().gestures.as_slice(),
+            [
+                SemanticEvent::Click { .. },
+                SemanticEvent::DoubleClick { .. }
+            ]
+        ));
+
+        // Stationary mouse down + advance_time past threshold delivers LongPress on step().
+        prog.push_event(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            10,
+            6,
+        )))
+        .unwrap();
+        prog.step().unwrap();
+        prog.advance_time(Duration::from_millis(550));
+        let step = prog.step().unwrap();
+        assert!(step.rendered, "LongPress delivery must mark frame dirty");
+        assert!(matches!(
+            prog.model().gestures.last(),
+            Some(SemanticEvent::LongPress { .. })
+        ));
     }
 }

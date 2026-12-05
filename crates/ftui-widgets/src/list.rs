@@ -1040,34 +1040,88 @@ impl<'a> StatefulWidget for List<'a> {
                             item.marker
                         };
 
-                        let mut x = list_area.x;
+                        let rtl = frame.text_direction.is_rtl();
+                        if rtl {
+                            let content_right = if !symbol.is_empty() {
+                                let sym_w =
+                                    display_width(symbol).min(list_area.width as usize) as u16;
+                                let sym_x = list_area.right().saturating_sub(sym_w);
+                                draw_text_span(
+                                    frame,
+                                    sym_x,
+                                    y,
+                                    symbol,
+                                    item_style,
+                                    list_area.right(),
+                                );
+                                sym_x.saturating_sub(1).max(list_area.x)
+                            } else {
+                                list_area.right()
+                            };
 
-                        // Draw symbol if present
-                        if !symbol.is_empty() {
-                            x = draw_text_span(frame, x, y, symbol, item_style, list_area.right());
-                            // Add a space after symbol
-                            x = draw_text_span(frame, x, y, " ", item_style, list_area.right());
-                        }
+                            if let Some(line) = item.content.lines().first() {
+                                let line_w: usize =
+                                    line.spans().iter().map(|s| display_width(&s.content)).sum();
+                                let avail = content_right.saturating_sub(list_area.x) as usize;
+                                let mut x = content_right
+                                    .saturating_sub(line_w.min(avail) as u16)
+                                    .max(list_area.x);
+                                for span in line.spans() {
+                                    let span_style = match span.style {
+                                        Some(s) => s.merge(&item_style),
+                                        None => item_style,
+                                    };
+                                    x = draw_text_span_with_link(
+                                        frame,
+                                        x,
+                                        y,
+                                        &span.content,
+                                        span_style,
+                                        content_right,
+                                        span.link.as_deref(),
+                                    );
+                                    if x >= content_right {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut x = list_area.x;
 
-                        // Draw content
-                        // Note: List items are currently single-line for simplicity in v1
-                        if let Some(line) = item.content.lines().first() {
-                            for span in line.spans() {
-                                let span_style = match span.style {
-                                    Some(s) => s.merge(&item_style),
-                                    None => item_style,
-                                };
-                                x = draw_text_span_with_link(
+                            // Draw symbol if present
+                            if !symbol.is_empty() {
+                                x = draw_text_span(
                                     frame,
                                     x,
                                     y,
-                                    &span.content,
-                                    span_style,
+                                    symbol,
+                                    item_style,
                                     list_area.right(),
-                                    span.link.as_deref(),
                                 );
-                                if x >= list_area.right() {
-                                    break;
+                                // Add a space after symbol
+                                x = draw_text_span(frame, x, y, " ", item_style, list_area.right());
+                            }
+
+                            // Draw content
+                            // Note: List items are currently single-line for simplicity in v1
+                            if let Some(line) = item.content.lines().first() {
+                                for span in line.spans() {
+                                    let span_style = match span.style {
+                                        Some(s) => s.merge(&item_style),
+                                        None => item_style,
+                                    };
+                                    x = draw_text_span_with_link(
+                                        frame,
+                                        x,
+                                        y,
+                                        &span.content,
+                                        span_style,
+                                        list_area.right(),
+                                        span.link.as_deref(),
+                                    );
+                                    if x >= list_area.right() {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1081,7 +1135,11 @@ impl<'a> StatefulWidget for List<'a> {
                     }
 
                     if filtered_indices.len() > list_height && list_area.width > 0 {
-                        let indicator_x = list_area.right().saturating_sub(1);
+                        let indicator_x = if frame.text_direction.is_rtl() {
+                            list_area.x
+                        } else {
+                            list_area.right().saturating_sub(1)
+                        };
                         if state.offset > 0 {
                             draw_text_span(
                                 frame,
@@ -2980,5 +3038,20 @@ mod tests {
         // No selection, first item should render at row 0
         assert_eq!(row_text(&frame, 0), "alpha");
         assert_eq!(row_text(&frame, 1), "beta");
+    }
+
+    #[test]
+    fn list_rtl_places_highlight_symbol_on_right_and_right_aligns_text() {
+        let list = List::new(vec![ListItem::new("Hi")]).highlight_symbol(">");
+        let mut state = ListState::default();
+        state.select(Some(0));
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 1, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+        StatefulWidget::render(&list, Rect::new(0, 0, 10, 1), &mut frame, &mut state);
+
+        assert_eq!(frame.buffer.get(9, 0).unwrap().content.as_char(), Some('>'));
+        assert_eq!(frame.buffer.get(7, 0).unwrap().content.as_char(), Some('i'));
+        assert_eq!(frame.buffer.get(6, 0).unwrap().content.as_char(), Some('H'));
     }
 }

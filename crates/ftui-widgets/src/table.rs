@@ -1000,12 +1000,28 @@ impl<'a> StatefulWidget for Table<'a> {
 
         // Solve column widths across table area
         let column_rects_owned;
-        let column_rects: &[Rect] = if let Some(arena) = arena {
+        let solved_column_rects: &[Rect] = if let Some(arena) = arena {
             flex.split_with_measurer_stably_in(arena, col_area, measurer, &mut state.coherence)
         } else {
             column_rects_owned =
                 flex.split_with_measurer_stably(col_area, measurer, &mut state.coherence);
             &column_rects_owned
+        };
+        let mirrored_column_rects: Vec<Rect>;
+        let column_rects: &[Rect] = if frame.text_direction.is_rtl() {
+            mirrored_column_rects = solved_column_rects
+                .iter()
+                .map(|r| {
+                    let rel_x = r.x.saturating_sub(table_area.x);
+                    let mirrored_x = table_area
+                        .right()
+                        .saturating_sub(rel_x.saturating_add(r.width));
+                    Rect::new(mirrored_x, r.y, r.width, r.height)
+                })
+                .collect();
+            &mirrored_column_rects
+        } else {
+            solved_column_rects
         };
 
         // Viewport geometry for rows (below the header).
@@ -1786,8 +1802,11 @@ fn draw_vertical_dividers(
     }
 
     for pair in col_rects.windows(2) {
-        let left = pair[0];
-        let right = pair[1];
+        let (left, right) = if pair[0].x <= pair[1].x {
+            (pair[0], pair[1])
+        } else {
+            (pair[1], pair[0])
+        };
         let gap = right.x.saturating_sub(left.right());
         if gap == 0 {
             continue;
@@ -4306,5 +4325,29 @@ mod tests {
         assert!(!row_nodes[0].state.selected);
         assert!(row_nodes[1].state.selected);
         assert_eq!(row_nodes[1].name.as_deref(), Some("Beta | 20"));
+    }
+
+    #[test]
+    fn table_rtl_mirrors_columns_right_to_left_with_dividers() {
+        let rows = [Row::new(["AAA", "BBB"])];
+        let widths = [Constraint::Fixed(5), Constraint::Fixed(5)];
+        let table = Table::new(rows, widths).column_spacing(1);
+        let mut state = TableState::default();
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(11, 2, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+        StatefulWidget::render(&table, Rect::new(0, 0, 11, 2), &mut frame, &mut state);
+
+        let a_x = (0..11)
+            .find(|&x| frame.buffer.get(x, 0).and_then(|c| c.content.as_char()) == Some('A'))
+            .expect("column 0 rendered");
+        let b_x = (0..11)
+            .find(|&x| frame.buffer.get(x, 0).and_then(|c| c.content.as_char()) == Some('B'))
+            .expect("column 1 rendered");
+        assert!(
+            a_x > b_x,
+            "RTL table must place column 0 ('AAA') to the right of column 1 ('BBB'): a_x={a_x}, b_x={b_x}"
+        );
     }
 }

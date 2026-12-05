@@ -89,12 +89,31 @@ impl Default for GestureConfig {
 // Internal state
 // ---------------------------------------------------------------------------
 
+/// Timestamp representation allowing [`GestureRecognizer`] to operate on either
+/// wall-clock [`Instant`]s (native terminal loop) or deterministic [`Duration`]
+/// offsets (WASM [`StepProgram`](https://docs.rs/ftui-web) and simulators).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GestureTime {
+    Instant(Instant),
+    Offset(Duration),
+}
+
+impl GestureTime {
+    fn saturating_duration_since(self, earlier: Self) -> Duration {
+        match (self, earlier) {
+            (Self::Instant(later), Self::Instant(prev)) => later.saturating_duration_since(prev),
+            (Self::Offset(later), Self::Offset(prev)) => later.saturating_sub(prev),
+            _ => Duration::ZERO,
+        }
+    }
+}
+
 /// Tracks click timing for multi-click detection.
 #[derive(Debug, Clone)]
 struct ClickState {
     pos: Position,
     button: MouseButton,
-    time: Instant,
+    time: GestureTime,
     count: u8,
 }
 
@@ -107,7 +126,7 @@ struct DragTracker {
     started: bool,
     /// When the pointer first moved with the button held; swipe velocity is
     /// measured from here rather than from the press.
-    first_move: Option<Instant>,
+    first_move: Option<GestureTime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -116,9 +135,11 @@ struct DragTracker {
 
 /// Stateful gesture recognizer that transforms raw events into semantic events.
 ///
-/// Call [`process`](GestureRecognizer::process) for each incoming [`Event`].
-/// Call [`check_long_press`](GestureRecognizer::check_long_press) periodically
-/// (e.g., on tick) to detect long-press gestures.
+/// Call [`process`](GestureRecognizer::process) (or [`process_at`](GestureRecognizer::process_at)
+/// with a deterministic clock) for each incoming [`Event`].
+/// Call [`check_long_press`](GestureRecognizer::check_long_press) (or
+/// [`check_long_press_at`](GestureRecognizer::check_long_press_at)) periodically
+/// (e.g., on tick or clock advance) to detect long-press gestures.
 pub struct GestureRecognizer {
     config: GestureConfig,
 
@@ -126,16 +147,16 @@ pub struct GestureRecognizer {
     last_click: Option<ClickState>,
 
     // Drag tracking
-    mouse_down: Option<(Position, MouseButton, Instant)>,
+    mouse_down: Option<(Position, MouseButton, GestureTime)>,
     drag: Option<DragTracker>,
 
     // Long press tracking
-    long_press_pos: Option<(Position, Instant)>,
+    long_press_pos: Option<(Position, GestureTime)>,
     long_press_fired: bool,
 
     // Chord tracking
     chord_buffer: Vec<ChordKey>,
-    chord_start: Option<Instant>,
+    chord_start: Option<GestureTime>,
 }
 
 impl std::fmt::Debug for GestureRecognizer {
@@ -169,6 +190,19 @@ impl GestureRecognizer {
     /// multi-click sequence may produce both a `Click` and a `DoubleClick`.
     #[inline]
     pub fn process(&mut self, event: &Event, now: Instant) -> Vec<SemanticEvent> {
+        self.process_time(event, GestureTime::Instant(now))
+    }
+
+    /// Process a raw event against a deterministic monotonic [`Duration`] clock.
+    ///
+    /// Equivalent to [`process`](Self::process) without touching wall-clock
+    /// `Instant::now()`, suitable for WASM and deterministic test simulators.
+    #[inline]
+    pub fn process_at(&mut self, event: &Event, elapsed: Duration) -> Vec<SemanticEvent> {
+        self.process_time(event, GestureTime::Offset(elapsed))
+    }
+
+    fn process_time(&mut self, event: &Event, now: GestureTime) -> Vec<SemanticEvent> {
         let mut out = Vec::with_capacity(2);
 
         // Expire stale chord
@@ -263,6 +297,16 @@ impl GestureRecognizer {
     /// beyond the configured threshold.
     #[inline]
     pub fn check_long_press(&mut self, now: Instant) -> Option<SemanticEvent> {
+        self.check_long_press_time(GestureTime::Instant(now))
+    }
+
+    /// Check for long press timeout against a deterministic monotonic [`Duration`] clock.
+    #[inline]
+    pub fn check_long_press_at(&mut self, elapsed: Duration) -> Option<SemanticEvent> {
+        self.check_long_press_time(GestureTime::Offset(elapsed))
+    }
+
+    fn check_long_press_time(&mut self, now: GestureTime) -> Option<SemanticEvent> {
         if self.long_press_fired {
             return None;
         }
@@ -287,8 +331,27 @@ impl GestureRecognizer {
         if self.long_press_fired {
             return None;
         }
-        self.long_press_pos
-            .map(|(_, down_time)| down_time + self.config.long_press_threshold)
+        match self.long_press_pos {
+            Some((_, GestureTime::Instant(down_time))) => {
+                down_time.checked_add(self.config.long_press_threshold)
+            }
+            _ => None,
+        }
+    }
+
+    /// Deterministic deadline for a pending stationary press recorded via
+    /// [`process_at`](Self::process_at).
+    #[must_use]
+    pub fn long_press_deadline_at(&self) -> Option<Duration> {
+        if self.long_press_fired {
+            return None;
+        }
+        match self.long_press_pos {
+            Some((_, GestureTime::Offset(down_time))) => {
+                Some(down_time.saturating_add(self.config.long_press_threshold))
+            }
+            _ => None,
+        }
     }
 
     /// Whether a drag is currently in progress.
@@ -331,7 +394,7 @@ impl GestureRecognizer {
         &mut self,
         pos: Position,
         button: MouseButton,
-        now: Instant,
+        now: GestureTime,
         _out: &mut Vec<SemanticEvent>,
     ) {
         self.mouse_down = Some((pos, button, now));
@@ -350,7 +413,7 @@ impl GestureRecognizer {
         &mut self,
         pos: Position,
         button: MouseButton,
-        now: Instant,
+        now: GestureTime,
         out: &mut Vec<SemanticEvent>,
     ) {
         self.long_press_pos = None;
@@ -414,7 +477,7 @@ impl GestureRecognizer {
         &mut self,
         pos: Position,
         button: MouseButton,
-        now: Instant,
+        now: GestureTime,
         out: &mut Vec<SemanticEvent>,
     ) {
         // Cancel long press on any movement
@@ -471,7 +534,7 @@ impl GestureRecognizer {
         &self,
         drag: &DragTracker,
         end: Position,
-        now: Instant,
+        now: GestureTime,
     ) -> Option<SemanticEvent> {
         let dx = i32::from(end.x) - i32::from(drag.start_pos.x);
         let dy = i32::from(end.y) - i32::from(drag.start_pos.y);
@@ -501,7 +564,7 @@ impl GestureRecognizer {
         })
     }
 
-    fn expire_chord(&mut self, now: Instant) {
+    fn expire_chord(&mut self, now: GestureTime) {
         if let Some(start) = self.chord_start
             && now.saturating_duration_since(start) > self.config.chord_timeout
         {

@@ -182,7 +182,13 @@ impl<'a> Widget for ProgressBar<'a> {
                     self.label.map_or_else(|| "...".to_string(), String::from)
                 }
             };
-            crate::draw_text_span(frame, area.x, area.y, &text, Style::default(), area.right());
+            let text_x = if frame.text_direction.is_rtl() {
+                let w = display_width(&text).min(area.width as usize) as u16;
+                area.right().saturating_sub(w)
+            } else {
+                area.x
+            };
+            crate::draw_text_span(frame, text_x, area.y, &text, Style::default(), area.right());
             return;
         }
 
@@ -222,6 +228,15 @@ impl<'a> Widget for ProgressBar<'a> {
             ProgressMode::Indeterminate { phase } => {
                 Self::marquee_span(bar_area.width, phase).unwrap_or((0, 0))
             }
+        };
+
+        let (fill_start, fill_end) = if frame.text_direction.is_rtl() {
+            (
+                bar_area.width.saturating_sub(fill_end),
+                bar_area.width.saturating_sub(fill_start),
+            )
+        } else {
+            (fill_start, fill_end)
         };
 
         // Draw filled part
@@ -1731,5 +1746,26 @@ mod tests {
             row_tree.nodes().next().unwrap().bounds,
             Rect::new(1, 1, 12, 1)
         );
+    }
+
+    #[test]
+    fn progress_bar_rtl_fills_from_right_edge() {
+        let fill_bg = PackedRgba::rgb(0, 200, 100);
+        let bar = ProgressBar::new()
+            .ratio(0.4)
+            .gauge_style(Style::new().bg(fill_bg));
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 1, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+        bar.render(Rect::new(0, 0, 10, 1), &mut frame);
+
+        // 40% of 10 = 4 cells anchored at columns 6..10 in RTL.
+        for x in 0..6 {
+            assert_ne!(frame.buffer.get(x, 0).unwrap().bg, fill_bg);
+        }
+        for x in 6..10 {
+            assert_eq!(frame.buffer.get(x, 0).unwrap().bg, fill_bg);
+        }
     }
 }

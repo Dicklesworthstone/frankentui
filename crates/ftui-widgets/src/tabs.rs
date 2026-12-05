@@ -496,9 +496,15 @@ impl StatefulWidget for Tabs<'_> {
         #[cfg(feature = "tracing")]
         let _render_guard = render_span.enter();
 
+        let rtl = frame.text_direction.is_rtl();
         let mut left = area.x;
         let mut right = area.right();
-        if overflow_left {
+        let (visual_left_overflow, visual_right_overflow) = if rtl {
+            (overflow_right, overflow_left)
+        } else {
+            (overflow_left, overflow_right)
+        };
+        if visual_left_overflow {
             draw_text_span(
                 frame,
                 area.x,
@@ -509,7 +515,7 @@ impl StatefulWidget for Tabs<'_> {
             );
             left = left.saturating_add(display_width(self.overflow_left_marker) as u16);
         }
-        if overflow_right {
+        if visual_right_overflow {
             right = right.saturating_sub(display_width(self.overflow_right_marker) as u16);
             draw_text_span(
                 frame,
@@ -527,42 +533,106 @@ impl StatefulWidget for Tabs<'_> {
             Vec::new()
         };
 
-        let mut x = left;
-        for idx in start..end {
-            if x >= right {
-                break;
+        if rtl {
+            let sep_width = display_width(self.separator) as u16;
+            let mut cursor_right = right;
+            for idx in start..end {
+                if cursor_right <= left {
+                    break;
+                }
+                if idx > start && !self.separator.is_empty() {
+                    if cursor_right.saturating_sub(left) < sep_width {
+                        break;
+                    }
+                    let sep_x = cursor_right.saturating_sub(sep_width);
+                    draw_text_span(
+                        frame,
+                        sep_x,
+                        area.y,
+                        self.separator,
+                        base_style,
+                        cursor_right,
+                    );
+                    cursor_right = sep_x;
+                    if cursor_right <= left {
+                        break;
+                    }
+                }
+                let tab = &self.tabs[idx];
+                let active = idx == state.active;
+                let mut tab_style = base_style;
+                if deg.apply_styling() {
+                    tab_style = tab.style.merge(&self.style);
+                    if active {
+                        tab_style = self.active_style.merge(&tab_style);
+                    }
+                }
+                let tab_w = self.tab_label_width(tab).min(u16::MAX as usize) as u16;
+                let tab_x = cursor_right.saturating_sub(tab_w).max(left);
+                let mut x = tab_x;
+                let prefix = if active { "[" } else { " " };
+                let suffix = if active { "]" } else { " " };
+                x = draw_text_span(frame, x, area.y, prefix, tab_style, cursor_right);
+                x = draw_text_span(frame, x, area.y, tab.title(), tab_style, cursor_right);
+                if tab.is_closable() {
+                    x = draw_text_span(
+                        frame,
+                        x,
+                        area.y,
+                        self.close_marker,
+                        tab_style,
+                        cursor_right,
+                    );
+                }
+                x = draw_text_span(frame, x, area.y, suffix, tab_style, cursor_right);
+                let width = x.saturating_sub(tab_x).max(1);
+                let tab_rect = Rect::new(tab_x, area.y, width, 1);
+                if let Some(id) = self.hit_id {
+                    frame.register_hit(tab_rect, id, HitRegion::Content, idx as u64);
+                }
+                if a11y_root.is_some() {
+                    tab_rects.push((idx, tab_rect));
+                }
+                cursor_right = tab_x;
             }
-            if idx > start && !self.separator.is_empty() {
-                x = draw_text_span(frame, x, area.y, self.separator, base_style, right);
+        } else {
+            let mut x = left;
+            for idx in start..end {
                 if x >= right {
                     break;
                 }
-            }
-            let tab = &self.tabs[idx];
-            let active = idx == state.active;
-            let mut tab_style = base_style;
-            if deg.apply_styling() {
-                tab_style = tab.style.merge(&self.style);
-                if active {
-                    tab_style = self.active_style.merge(&tab_style);
+                if idx > start && !self.separator.is_empty() {
+                    x = draw_text_span(frame, x, area.y, self.separator, base_style, right);
+                    if x >= right {
+                        break;
+                    }
                 }
-            }
-            let before = x;
-            let prefix = if active { "[" } else { " " };
-            let suffix = if active { "]" } else { " " };
-            x = draw_text_span(frame, x, area.y, prefix, tab_style, right);
-            x = draw_text_span(frame, x, area.y, tab.title(), tab_style, right);
-            if tab.is_closable() {
-                x = draw_text_span(frame, x, area.y, self.close_marker, tab_style, right);
-            }
-            x = draw_text_span(frame, x, area.y, suffix, tab_style, right);
-            let width = x.saturating_sub(before).max(1);
-            let tab_rect = Rect::new(before, area.y, width, 1);
-            if let Some(id) = self.hit_id {
-                frame.register_hit(tab_rect, id, HitRegion::Content, idx as u64);
-            }
-            if a11y_root.is_some() {
-                tab_rects.push((idx, tab_rect));
+                let tab = &self.tabs[idx];
+                let active = idx == state.active;
+                let mut tab_style = base_style;
+                if deg.apply_styling() {
+                    tab_style = tab.style.merge(&self.style);
+                    if active {
+                        tab_style = self.active_style.merge(&tab_style);
+                    }
+                }
+                let before = x;
+                let prefix = if active { "[" } else { " " };
+                let suffix = if active { "]" } else { " " };
+                x = draw_text_span(frame, x, area.y, prefix, tab_style, right);
+                x = draw_text_span(frame, x, area.y, tab.title(), tab_style, right);
+                if tab.is_closable() {
+                    x = draw_text_span(frame, x, area.y, self.close_marker, tab_style, right);
+                }
+                x = draw_text_span(frame, x, area.y, suffix, tab_style, right);
+                let width = x.saturating_sub(before).max(1);
+                let tab_rect = Rect::new(before, area.y, width, 1);
+                if let Some(id) = self.hit_id {
+                    frame.register_hit(tab_rect, id, HitRegion::Content, idx as u64);
+                }
+                if a11y_root.is_some() {
+                    tab_rects.push((idx, tab_rect));
+                }
             }
         }
 
@@ -1344,5 +1414,34 @@ mod tests {
             .find(|&x| frame.buffer.get(x, 0).and_then(|c| c.content.as_char()) == Some('C'))
             .expect("Custom tab rendered");
         assert_eq!(frame.buffer.get(custom_x, 0).unwrap().fg, tab_fg);
+    }
+
+    #[test]
+    fn tabs_rtl_lays_out_tabs_from_right_to_left_with_hit_regions() {
+        let tabs = Tabs::new(vec![Tab::new("One"), Tab::new("Two")]).hit_id(HitId::new(7));
+        let mut state = TabsState::default();
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(20, 1, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+        StatefulWidget::render(&tabs, Rect::new(0, 0, 20, 1), &mut frame, &mut state);
+
+        let one_x = (0..20)
+            .find(|&x| frame.buffer.get(x, 0).and_then(|c| c.content.as_char()) == Some('O'))
+            .expect("One tab rendered");
+        let two_x = (0..20)
+            .find(|&x| frame.buffer.get(x, 0).and_then(|c| c.content.as_char()) == Some('T'))
+            .expect("Two tab rendered");
+        assert!(
+            one_x > two_x,
+            "RTL tabs must place tab 0 ('One') to the right of tab 1 ('Two'): one_x={one_x}, two_x={two_x}"
+        );
+        assert_eq!(
+            frame.hit_test(one_x, 0),
+            Some((HitId::new(7), HitRegion::Content, 0))
+        );
+        assert_eq!(
+            frame.hit_test(two_x, 0),
+            Some((HitId::new(7), HitRegion::Content, 1))
+        );
     }
 }

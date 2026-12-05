@@ -152,6 +152,8 @@ pub struct ProgramSimulator<M: Model> {
     a11y_order: Vec<u64>,
     a11y_announcements: Vec<ScreenReaderAnnouncement>,
     a11y_dropped: usize,
+    /// Optional deterministic gesture recognizer fed on injected events & clock advances.
+    gesture_recognizer: Option<ftui_core::gesture::GestureRecognizer>,
 }
 
 impl<M: Model> ProgramSimulator<M> {
@@ -188,7 +190,21 @@ impl<M: Model> ProgramSimulator<M> {
             a11y_order: Vec::new(),
             a11y_announcements: Vec::new(),
             a11y_dropped: 0,
+            gesture_recognizer: None,
         }
+    }
+
+    /// Enable deterministic gesture recognition (`Model::on_gesture`) driven by
+    /// the simulator's injected events and monotonic clock.
+    #[must_use]
+    pub fn with_gestures(mut self, config: ftui_core::gesture::GestureConfig) -> Self {
+        self.gesture_recognizer = Some(ftui_core::gesture::GestureRecognizer::new(config));
+        self
+    }
+
+    /// Enable, reconfigure, or disable deterministic gesture recognition.
+    pub fn set_gestures(&mut self, config: Option<ftui_core::gesture::GestureConfig>) {
+        self.gesture_recognizer = config.map(ftui_core::gesture::GestureRecognizer::new);
     }
 
     /// Create a new simulator with the given model and persistence registry.
@@ -341,17 +357,43 @@ impl<M: Model> ProgramSimulator<M> {
     ///
     /// Each event is converted to a message via `From<Event>` and dispatched
     /// through `Model::update()`. Commands returned from update are executed.
+    /// When gesture recognition is enabled via [`with_gestures`](Self::with_gestures),
+    /// any semantic gestures produced by the event are delivered to
+    /// [`Model::on_gesture`] immediately afterwards (matching native `Program`).
     pub fn inject_events(&mut self, events: &[Event]) {
         for event in events {
             if !self.running {
                 break;
             }
+            let gestures = self
+                .gesture_recognizer
+                .as_mut()
+                .map(|recognizer| recognizer.process_at(event, self.now))
+                .unwrap_or_default();
             let msg = M::Message::from(event.clone());
             let cmd = self.model.update(msg);
             self.execute_cmd(cmd);
             self.poll_subscriptions();
             self.check_screen_transition();
+            if self.running {
+                for gesture in gestures {
+                    self.deliver_gesture(gesture);
+                    if !self.running {
+                        break;
+                    }
+                }
+            }
         }
+    }
+
+    fn deliver_gesture(&mut self, gesture: ftui_core::semantic_event::SemanticEvent) {
+        if !self.running || self.shutdown_complete {
+            return;
+        }
+        let cmd = self.model.on_gesture(gesture);
+        self.execute_cmd(cmd);
+        self.poll_subscriptions();
+        self.check_screen_transition();
     }
 
     /// Inject a single terminal event into the model.
@@ -382,7 +424,8 @@ impl<M: Model> ProgramSimulator<M> {
         self.now
     }
 
-    /// Advance deterministic time and deliver every scheduled tick now due.
+    /// Advance deterministic time and deliver every scheduled tick and
+    /// long-press gesture deadline now due in chronological order.
     ///
     /// Positive tick intervals are delivered at their exact deadlines. A zero
     /// interval remains manually driven to avoid an unbounded loop.
@@ -391,23 +434,56 @@ impl<M: Model> ProgramSimulator<M> {
         let mut delivered = 0_usize;
 
         while self.running {
-            let Some(due) = self.next_tick_at else {
-                break;
-            };
-            if due > target {
-                break;
-            }
+            let next_tick = self.next_tick_at.filter(|&due| due <= target);
+            let next_long_press = self
+                .gesture_recognizer
+                .as_ref()
+                .and_then(ftui_core::gesture::GestureRecognizer::long_press_deadline_at)
+                .filter(|&due| due <= target);
 
-            self.now = due;
-            self.next_tick_at = self
-                .tick_rate
-                .filter(|rate| !rate.is_zero())
-                .and_then(|rate| due.checked_add(rate));
-            self.tick();
-            delivered = delivered.saturating_add(1);
+            match (next_tick, next_long_press) {
+                (None, None) => break,
+                (Some(tick_due), Some(lp_due)) if lp_due <= tick_due => {
+                    self.now = lp_due;
+                    if let Some(gesture) = self
+                        .gesture_recognizer
+                        .as_mut()
+                        .and_then(|r| r.check_long_press_at(self.now))
+                    {
+                        self.deliver_gesture(gesture);
+                    }
+                }
+                (None, Some(lp_due)) => {
+                    self.now = lp_due;
+                    if let Some(gesture) = self
+                        .gesture_recognizer
+                        .as_mut()
+                        .and_then(|r| r.check_long_press_at(self.now))
+                    {
+                        self.deliver_gesture(gesture);
+                    }
+                }
+                (Some(tick_due), _) => {
+                    self.now = tick_due;
+                    self.next_tick_at = self
+                        .tick_rate
+                        .filter(|rate| !rate.is_zero())
+                        .and_then(|rate| tick_due.checked_add(rate));
+                    self.tick();
+                    delivered = delivered.saturating_add(1);
+                }
+            }
         }
 
         self.now = target;
+        if self.running
+            && let Some(gesture) = self
+                .gesture_recognizer
+                .as_mut()
+                .and_then(|r| r.check_long_press_at(self.now))
+        {
+            self.deliver_gesture(gesture);
+        }
         delivered
     }
 
@@ -2769,5 +2845,91 @@ mod tests {
         sim.model_mut().label = "AfterCancel";
         let _ = sim.capture_frame(20, 5);
         assert_eq!(sim.model().callbacks, 2);
+    }
+
+    #[test]
+    fn simulator_delivers_deterministic_gestures_and_long_press_without_ticks() {
+        use ftui_core::event::{Modifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ftui_core::gesture::GestureConfig;
+        use ftui_core::semantic_event::SemanticEvent;
+
+        struct GestureModel {
+            gestures: Vec<SemanticEvent>,
+            raw_count: usize,
+        }
+
+        impl Model for GestureModel {
+            type Message = Event;
+
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                self.raw_count += 1;
+                Cmd::none()
+            }
+
+            fn view(&self, _frame: &mut Frame) {}
+
+            fn on_gesture(&mut self, gesture: SemanticEvent) -> Cmd<Self::Message> {
+                self.gestures.push(gesture);
+                Cmd::none()
+            }
+        }
+
+        let config = GestureConfig {
+            multi_click_timeout: Duration::from_millis(300),
+            long_press_threshold: Duration::from_millis(500),
+            drag_threshold: 3,
+            ..GestureConfig::default()
+        };
+        let mut sim = ProgramSimulator::new(GestureModel {
+            gestures: Vec::new(),
+            raw_count: 0,
+        })
+        .with_gestures(config);
+        sim.init();
+
+        // Click + DoubleClick within 300ms
+        let down = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            x: 5,
+            y: 5,
+            modifiers: Modifiers::NONE,
+            pixel: None,
+        });
+        let up = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            x: 5,
+            y: 5,
+            modifiers: Modifiers::NONE,
+            pixel: None,
+        });
+        sim.inject_event(down.clone());
+        sim.advance_time(Duration::from_millis(50));
+        sim.inject_event(up.clone());
+        sim.advance_time(Duration::from_millis(100));
+        sim.inject_event(down);
+        sim.advance_time(Duration::from_millis(50));
+        sim.inject_event(up);
+
+        assert!(matches!(
+            sim.model().gestures.as_slice(),
+            [
+                SemanticEvent::Click { .. },
+                SemanticEvent::DoubleClick { .. }
+            ]
+        ));
+
+        // Stationary hold triggers LongPress via advance_time with no tick rate configured.
+        sim.inject_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            x: 12,
+            y: 8,
+            modifiers: Modifiers::NONE,
+            pixel: None,
+        }));
+        sim.advance_time(Duration::from_millis(600));
+        assert!(matches!(
+            sim.model().gestures.last(),
+            Some(SemanticEvent::LongPress { .. })
+        ));
     }
 }
