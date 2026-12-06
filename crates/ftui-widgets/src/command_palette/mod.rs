@@ -42,13 +42,24 @@ pub use scorer::{
     MatchType, RankConfidence, RankStability, RankedItem, RankedResults, RankingSummary,
 };
 
+use std::cell::Cell as StdCell;
+
 use ftui_a11y::node::{A11yNodeInfo, A11yRole, LiveRegion};
-use ftui_core::event::{Event, KeyCode, KeyEvent, KeyEventKind, Modifiers};
+use ftui_core::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ftui_core::geometry::Rect;
 use ftui_render::cell::{Cell, CellAttrs, CellContent, PackedRgba, StyleFlags as CellStyleFlags};
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_text::{display_width, grapheme_width, graphemes};
+
+/// Hit-region data sentinel for clicks outside the palette box (backdrop dismiss).
+pub const PALETTE_HIT_BACKDROP: u64 = u64::MAX;
+/// Hit-region data sentinel for clicks on the palette frame/border.
+pub const PALETTE_HIT_BODY: u64 = u64::MAX - 1;
+/// Hit-region data sentinel for clicks on the query input line.
+pub const PALETTE_HIT_INPUT: u64 = u64::MAX - 2;
 
 use crate::Widget;
 use crate::adaptive_radix::AdaptiveRadixTree;
@@ -380,6 +391,16 @@ pub struct CommandPalette {
     fill_area: bool,
     /// Stable identity for this palette's semantic dialog tree.
     accessibility_id: u64,
+    /// Optional hit ID for registering hit-test regions during render.
+    hit_id: Option<HitId>,
+    /// Last rendered palette frame area for mouse hit-testing.
+    last_palette_area: StdCell<Rect>,
+    /// Last rendered query input area for mouse hit-testing.
+    last_input_area: StdCell<Rect>,
+    /// Last rendered results list area for mouse hit-testing.
+    last_results_area: StdCell<Rect>,
+    /// Whether the last render used RTL layout.
+    last_rtl: StdCell<bool>,
     /// Telemetry timing anchor (only when tracing feature is enabled).
     #[cfg(feature = "tracing")]
     opened_at: Option<Instant>,
@@ -423,6 +444,11 @@ impl CommandPalette {
             title: " Command Palette ".to_string(),
             fill_area: false,
             accessibility_id: Self::next_accessibility_id(),
+            hit_id: None,
+            last_palette_area: StdCell::new(Rect::default()),
+            last_input_area: StdCell::new(Rect::default()),
+            last_results_area: StdCell::new(Rect::default()),
+            last_rtl: StdCell::new(false),
             #[cfg(feature = "tracing")]
             opened_at: None,
         }
@@ -490,6 +516,24 @@ impl CommandPalette {
     /// Update the stable accessibility identity in place.
     pub fn set_accessibility_id(&mut self, id: u64) {
         self.accessibility_id = id;
+    }
+
+    /// Set a hit ID for registering mouse hit regions during render (builder).
+    #[must_use]
+    pub fn with_hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
+    }
+
+    /// Set or clear the hit ID for mouse hit regions.
+    pub fn set_hit_id(&mut self, id: Option<HitId>) {
+        self.hit_id = id;
+    }
+
+    /// Return the configured hit ID, if any.
+    #[must_use]
+    pub const fn hit_id(&self) -> Option<HitId> {
+        self.hit_id
     }
 
     /// Enable or disable evidence tracking for match results.
@@ -779,6 +823,105 @@ impl CommandPalette {
                 modifiers,
                 kind: KeyEventKind::Press,
             }) => self.handle_key(*code, *modifiers),
+            Event::Paste(paste) => self.handle_paste(&paste.text),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            _ => None,
+        }
+    }
+
+    /// Insert pasted text into the query (single-line sanitized).
+    fn handle_paste(&mut self, text: &str) -> Option<PaletteAction> {
+        let clean: String = text
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .filter(|c| !c.is_control())
+            .collect();
+        if clean.is_empty() {
+            return None;
+        }
+        let insert_at = self.cursor.min(self.query.len());
+        self.query.insert_str(insert_at, &clean);
+        self.cursor = insert_at + clean.len();
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.update_filtered(true);
+        None
+    }
+
+    /// Handle mouse scroll, result row click-to-execute, input cursor click, and backdrop dismiss.
+    fn handle_mouse(&mut self, mouse: &MouseEvent) -> Option<PaletteAction> {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if self.selected > 0 {
+                    self.selected -= 1;
+                    self.adjust_scroll();
+                }
+                None
+            }
+            MouseEventKind::ScrollDown => {
+                if !self.filtered.is_empty() && self.selected + 1 < self.filtered.len() {
+                    self.selected += 1;
+                    self.adjust_scroll();
+                }
+                None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let results_area = self.last_results_area.get();
+                if !results_area.is_empty() && results_area.contains(mouse.x, mouse.y) {
+                    let row = usize::from(mouse.y - results_area.y);
+                    let idx = self.scroll_offset.saturating_add(row);
+                    if let Some(si) = self.filtered.get(idx) {
+                        self.selected = idx;
+                        let id = self.actions[si.action_index].id.clone();
+                        #[cfg(feature = "tracing")]
+                        {
+                            let latency_ms =
+                                self.opened_at.map(|start| start.elapsed().as_millis());
+                            emit_palette_action_executed(&id, latency_ms);
+                        }
+                        self.close_with_reason(PaletteCloseReason::Execute);
+                        return Some(PaletteAction::Execute(id));
+                    }
+                    return None;
+                }
+
+                let input_area = self.last_input_area.get();
+                if !input_area.is_empty() && input_area.contains(mouse.x, mouse.y) {
+                    let target_col = if self.last_rtl.get() {
+                        let total_w = display_width(&self.query).min(input_area.width as usize);
+                        let text_start = input_area.right().saturating_sub(total_w as u16);
+                        usize::from(mouse.x.saturating_sub(text_start))
+                    } else {
+                        usize::from(mouse.x - input_area.x)
+                    };
+                    let mut col = 0usize;
+                    let mut byte_pos = 0usize;
+                    for g in graphemes(&self.query) {
+                        let w = grapheme_width(g);
+                        if col.saturating_add(w) > target_col {
+                            break;
+                        }
+                        col = col.saturating_add(w);
+                        byte_pos += g.len();
+                    }
+                    self.cursor = byte_pos.min(self.query.len());
+                    return None;
+                }
+
+                let palette_area = self.last_palette_area.get();
+                if !palette_area.is_empty() && !palette_area.contains(mouse.x, mouse.y) {
+                    self.close_with_reason(PaletteCloseReason::Dismiss);
+                    return Some(PaletteAction::Dismiss);
+                }
+
+                None
+            }
             _ => None,
         }
     }
@@ -1023,6 +1166,9 @@ impl CommandPalette {
 impl Widget for CommandPalette {
     fn render(&self, area: Rect, frame: &mut Frame) {
         if !self.visible || area.width < 10 || area.height < 5 {
+            self.last_palette_area.set(Rect::default());
+            self.last_input_area.set(Rect::default());
+            self.last_results_area.set(Rect::default());
             return;
         }
 
@@ -1078,13 +1224,50 @@ impl Widget for CommandPalette {
         );
         self.draw_results(results_area, frame);
 
+        let is_rtl = frame.text_direction.is_rtl();
+        self.last_palette_area.set(palette_area);
+        self.last_input_area.set(input_area);
+        self.last_results_area.set(results_area);
+        self.last_rtl.set(is_rtl);
+
+        if let Some(id) = self.hit_id {
+            frame.register_hit(area, id, HitRegion::Content, PALETTE_HIT_BACKDROP);
+            frame.register_hit(palette_area, id, HitRegion::Content, PALETTE_HIT_BODY);
+            frame.register_hit(input_area, id, HitRegion::Content, PALETTE_HIT_INPUT);
+            if !results_area.is_empty() {
+                let visible_end =
+                    (self.scroll_offset + results_area.height as usize).min(self.filtered.len());
+                for row_idx in 0..visible_end.saturating_sub(self.scroll_offset) {
+                    let y = results_area.y.saturating_add(row_idx as u16);
+                    frame.register_hit(
+                        Rect::new(results_area.x, y, results_area.width, 1),
+                        id,
+                        HitRegion::Content,
+                        (self.scroll_offset + row_idx) as u64,
+                    );
+                }
+            }
+        }
+
         self.emit_accessibility(palette_area, input_area, results_area, frame);
 
         // Position cursor in query input.
         // Calculate visual cursor position from byte offset by computing display width
         // of the text up to the cursor position.
         let cursor_visual_pos = display_width(&self.query[..self.cursor.min(self.query.len())]);
-        let cursor_x = input_area.x + cursor_visual_pos.min(input_area.width as usize) as u16;
+        let cursor_x = if is_rtl {
+            let total_w = display_width(&self.query).min(input_area.width as usize);
+            let text_start = input_area.right().saturating_sub(total_w as u16);
+            if total_w == 0 {
+                input_area.right().saturating_sub(1).max(input_area.x)
+            } else {
+                text_start
+                    .saturating_add(cursor_visual_pos.min(total_w) as u16)
+                    .min(input_area.right())
+            }
+        } else {
+            input_area.x + cursor_visual_pos.min(input_area.width as usize) as u16
+        };
         frame.cursor_position = Some((cursor_x, input_area.y));
         frame.cursor_visible = true;
     }
@@ -1242,19 +1425,29 @@ impl CommandPalette {
 
     /// Clear the palette area with a background color.
     fn clear_area(&self, area: Rect, frame: &mut Frame) {
+        let apply_styling = frame.buffer.degradation.apply_styling();
         let bg = self.palette_background();
         for y in area.y..area.bottom() {
             for x in area.x..area.right() {
                 if let Some(cell) = frame.buffer.get_mut(x, y) {
                     *cell = Cell::from_char(' ');
-                    cell.bg = bg;
+                    if apply_styling {
+                        cell.bg = bg;
+                    }
                 }
             }
         }
     }
 
-    /// Draw a rounded border around the palette.
+    /// Draw a rounded (or ASCII-degraded) border around the palette.
     fn draw_border(&self, area: Rect, frame: &mut Frame) {
+        let deg = frame.buffer.degradation;
+        let apply_styling = deg.apply_styling();
+        let (tl, h, tr, v, bl, br) = if deg.use_unicode_borders() {
+            ('╭', '─', '╮', '│', '╰', '╯')
+        } else {
+            ('+', '-', '+', '|', '+', '+')
+        };
         let border_fg = self
             .style
             .border
@@ -1262,72 +1455,69 @@ impl CommandPalette {
             .unwrap_or(PackedRgba::rgb(100, 100, 120));
         let bg = self.palette_background();
 
+        let make_border_cell = |ch: char| {
+            let mut cell = Cell::from_char(ch);
+            if apply_styling {
+                cell.fg = border_fg;
+                cell.bg = bg;
+            }
+            cell
+        };
+
         // Top border with title.
-        let mut cell = Cell::from_char('╭');
-        cell.fg = border_fg;
-        cell.bg = bg;
-        frame.buffer.set_fast(area.x, area.y, cell);
+        frame.buffer.set_fast(area.x, area.y, make_border_cell(tl));
 
         for x in (area.x + 1)..area.right().saturating_sub(1) {
-            let mut cell = Cell::from_char('─');
-            cell.fg = border_fg;
-            cell.bg = bg;
-            frame.buffer.set_fast(x, area.y, cell);
+            frame.buffer.set_fast(x, area.y, make_border_cell(h));
         }
         if area.width > 1 {
-            let mut cell = Cell::from_char('╮');
-            cell.fg = border_fg;
-            cell.bg = bg;
-            frame.buffer.set_fast(area.right() - 1, area.y, cell);
+            frame
+                .buffer
+                .set_fast(area.right() - 1, area.y, make_border_cell(tr));
         }
 
         // Title in top border.
         let title = &self.title;
         let title_width = display_width(title).min(area.width as usize);
         let title_x = area.x + (area.width.saturating_sub(title_width as u16)) / 2;
-        let title_style = Style::new().fg(PackedRgba::rgb(200, 200, 220)).bg(bg);
+        let title_style = if apply_styling {
+            Style::new().fg(PackedRgba::rgb(200, 200, 220)).bg(bg)
+        } else {
+            Style::default()
+        };
         crate::draw_text_span(frame, title_x, area.y, title, title_style, area.right());
 
         // Side borders.
         for y in (area.y + 1)..area.bottom().saturating_sub(1) {
-            let mut cell_l = Cell::from_char('│');
-            cell_l.fg = border_fg;
-            cell_l.bg = bg;
-            frame.buffer.set_fast(area.x, y, cell_l);
+            frame.buffer.set_fast(area.x, y, make_border_cell(v));
 
             if area.width > 1 {
-                let mut cell_r = Cell::from_char('│');
-                cell_r.fg = border_fg;
-                cell_r.bg = bg;
-                frame.buffer.set_fast(area.right() - 1, y, cell_r);
+                frame
+                    .buffer
+                    .set_fast(area.right() - 1, y, make_border_cell(v));
             }
         }
 
         // Bottom border.
         if area.height > 1 {
             let by = area.bottom() - 1;
-            let mut cell_bl = Cell::from_char('╰');
-            cell_bl.fg = border_fg;
-            cell_bl.bg = bg;
-            frame.buffer.set_fast(area.x, by, cell_bl);
+            frame.buffer.set_fast(area.x, by, make_border_cell(bl));
 
             for x in (area.x + 1)..area.right().saturating_sub(1) {
-                let mut cell = Cell::from_char('─');
-                cell.fg = border_fg;
-                cell.bg = bg;
-                frame.buffer.set_fast(x, by, cell);
+                frame.buffer.set_fast(x, by, make_border_cell(h));
             }
             if area.width > 1 {
-                let mut cell_br = Cell::from_char('╯');
-                cell_br.fg = border_fg;
-                cell_br.bg = bg;
-                frame.buffer.set_fast(area.right() - 1, by, cell_br);
+                frame
+                    .buffer
+                    .set_fast(area.right() - 1, by, make_border_cell(br));
             }
         }
     }
 
     /// Draw the query input line with prompt.
     fn draw_query_input(&self, area: Rect, frame: &mut Frame) {
+        let apply_styling = frame.buffer.degradation.apply_styling();
+        let is_rtl = frame.text_direction.is_rtl();
         let input_fg = self
             .style
             .input
@@ -1336,11 +1526,18 @@ impl CommandPalette {
         let bg = self.palette_background();
         let prompt_fg = PackedRgba::rgb(100, 180, 255);
 
-        // Draw ">" prompt.
-        if let Some(cell) = frame.buffer.get_mut(area.x.saturating_sub(1), area.y) {
-            cell.content = CellContent::from_char('>');
-            cell.fg = prompt_fg;
-            cell.bg = bg;
+        // Draw prompt: ">" on the left in LTR, "<" on the right in RTL.
+        let (prompt_x, prompt_ch) = if is_rtl {
+            (area.right(), '<')
+        } else {
+            (area.x.saturating_sub(1), '>')
+        };
+        if let Some(cell) = frame.buffer.get_mut(prompt_x, area.y) {
+            cell.content = CellContent::from_char(prompt_ch);
+            if apply_styling {
+                cell.fg = prompt_fg;
+                cell.bg = bg;
+            }
         }
 
         // Draw query text.
@@ -1348,20 +1545,33 @@ impl CommandPalette {
             // Placeholder.
             let hint = "Type to search...";
             let hint_fg = self.style.hint.fg.unwrap_or(PackedRgba::rgb(100, 100, 120));
+            let start_x = if is_rtl {
+                let w = display_width(hint).min(area.width as usize) as u16;
+                area.right().saturating_sub(w)
+            } else {
+                area.x
+            };
             for (i, ch) in hint.chars().enumerate() {
-                let x = area.x + i as u16;
+                let x = start_x.saturating_add(i as u16);
                 if x >= area.right() {
                     break;
                 }
                 if let Some(cell) = frame.buffer.get_mut(x, area.y) {
                     cell.content = CellContent::from_char(ch);
-                    cell.fg = hint_fg;
-                    cell.bg = bg;
+                    if apply_styling {
+                        cell.fg = hint_fg;
+                        cell.bg = bg;
+                    }
                 }
             }
         } else {
             // Render query text with proper grapheme/width handling.
-            let mut col = area.x;
+            let mut col = if is_rtl {
+                let w = display_width(&self.query).min(area.width as usize) as u16;
+                area.right().saturating_sub(w)
+            } else {
+                area.x
+            };
             for grapheme in graphemes(&self.query) {
                 let w = grapheme_width(grapheme);
                 if w == 0 {
@@ -1382,8 +1592,10 @@ impl CommandPalette {
                     continue;
                 };
                 let mut cell = Cell::new(content);
-                cell.fg = input_fg;
-                cell.bg = bg;
+                if apply_styling {
+                    cell.fg = input_fg;
+                    cell.bg = bg;
+                }
                 frame.buffer.set_fast(col, area.y, cell);
                 col = col.saturating_add(w as u16);
             }
@@ -1395,6 +1607,8 @@ impl CommandPalette {
         if area.is_empty() {
             return;
         }
+        let apply_styling = frame.buffer.degradation.apply_styling();
+        let is_rtl = frame.text_direction.is_rtl();
         if self.filtered.is_empty() {
             // Empty state.
             let msg = if self.query.is_empty() {
@@ -1404,15 +1618,23 @@ impl CommandPalette {
             };
             let hint_fg = self.style.hint.fg.unwrap_or(PackedRgba::rgb(100, 100, 120));
             let bg = self.palette_background();
+            let start_x = if is_rtl {
+                let msg_w = display_width(msg).min(area.width.saturating_sub(1) as usize) as u16;
+                area.right().saturating_sub(1).saturating_sub(msg_w)
+            } else {
+                area.x + 1
+            };
             for (i, ch) in msg.chars().enumerate() {
-                let x = area.x + 1 + i as u16;
+                let x = start_x.saturating_add(i as u16);
                 if x >= area.right() {
                     break;
                 }
                 if let Some(cell) = frame.buffer.get_mut(x, area.y) {
                     cell.content = CellContent::from_char(ch);
-                    cell.fg = hint_fg;
-                    cell.bg = bg;
+                    if apply_styling {
+                        cell.fg = hint_fg;
+                        cell.bg = bg;
+                    }
                 }
             }
             return;
@@ -1473,19 +1695,206 @@ impl CommandPalette {
             // Clear row.
             for x in area.x..area.right() {
                 if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    cell.content = CellContent::from_char(' ');
-                    cell.fg = row_fg;
-                    cell.bg = row_bg;
+                    *cell = Cell::from_char(' ');
+                    if apply_styling {
+                        cell.fg = row_fg;
+                        cell.bg = row_bg;
+                    }
                     cell.attrs = row_attrs;
                 }
+            }
+
+            if is_rtl {
+                // RTL row layout: right-aligned `<` selection marker, optional `[cat]`, title,
+                // and optional description to the left when space permits.
+                if is_selected
+                    && let Some(cell) = frame.buffer.get_mut(area.right().saturating_sub(1), y)
+                {
+                    cell.content = CellContent::from_char('<');
+                    if apply_styling {
+                        cell.fg = highlight_fg;
+                        cell.bg = row_bg;
+                    }
+                    cell.attrs = CellAttrs::new(CellStyleFlags::BOLD, 0);
+                }
+                let mut right_edge = area.right().saturating_sub(2);
+
+                if let Some(ref cat) = action.category {
+                    let badge = format!(" [{}]", cat);
+                    let badge_w = display_width(&badge)
+                        .min(right_edge.saturating_sub(area.x) as usize)
+                        as u16;
+                    let start = right_edge.saturating_sub(badge_w);
+                    let mut col = start;
+                    for grapheme in graphemes(&badge) {
+                        let w = grapheme_width(grapheme);
+                        if w == 0 {
+                            continue;
+                        }
+                        if col.saturating_add(w as u16) > right_edge {
+                            break;
+                        }
+                        let content = if w > 1 || grapheme.chars().count() > 1 {
+                            CellContent::from_grapheme(frame.intern_with_width(grapheme, w as u8))
+                        } else if let Some(ch) = grapheme.chars().next() {
+                            CellContent::from_char(ch)
+                        } else {
+                            continue;
+                        };
+                        let mut cell = Cell::new(content);
+                        if apply_styling {
+                            cell.fg = cat_fg;
+                            cell.bg = row_bg;
+                        }
+                        cell.attrs = row_attrs;
+                        frame.buffer.set_fast(col, y, cell);
+                        col = col.saturating_add(w as u16);
+                    }
+                    right_edge = start;
+                }
+
+                let title_max_width = right_edge.saturating_sub(area.x) as usize;
+                let title_width = display_width(action.title.as_str());
+                let needs_ellipsis = title_width > title_max_width && title_max_width > 3;
+                let rendered_title_w = if needs_ellipsis {
+                    title_max_width
+                } else {
+                    title_width.min(title_max_width)
+                };
+                let title_start = right_edge.saturating_sub(rendered_title_w as u16);
+                let title_display_width = if needs_ellipsis {
+                    title_max_width.saturating_sub(1)
+                } else {
+                    title_max_width
+                };
+                let mut col = title_start;
+                let mut title_used_width = 0usize;
+                let mut char_idx = 0usize;
+                let mut match_cursor = 0usize;
+                let match_positions = &si.result.match_positions;
+                for grapheme in graphemes(action.title.as_str()) {
+                    let g_chars = grapheme.chars().count();
+                    let char_end = char_idx + g_chars;
+                    while match_cursor < match_positions.len()
+                        && match_positions[match_cursor] < char_idx
+                    {
+                        match_cursor += 1;
+                    }
+                    let is_match = match_cursor < match_positions.len()
+                        && match_positions[match_cursor] < char_end;
+                    let w = grapheme_width(grapheme);
+                    if w == 0 {
+                        char_idx = char_end;
+                        continue;
+                    }
+                    if title_used_width + w > title_display_width
+                        || col.saturating_add(w as u16) > right_edge
+                    {
+                        break;
+                    }
+                    let content = if w > 1 || grapheme.chars().count() > 1 {
+                        CellContent::from_grapheme(frame.intern_with_width(grapheme, w as u8))
+                    } else if let Some(ch) = grapheme.chars().next() {
+                        CellContent::from_char(ch)
+                    } else {
+                        char_idx = char_end;
+                        continue;
+                    };
+                    let mut cell = Cell::new(content);
+                    if apply_styling {
+                        cell.fg = if is_match { highlight_fg } else { row_fg };
+                        cell.bg = row_bg;
+                    }
+                    cell.attrs = row_attrs;
+                    frame.buffer.set_fast(col, y, cell);
+                    col = col.saturating_add(w as u16);
+                    title_used_width += w;
+                    char_idx = char_end;
+                }
+                if needs_ellipsis
+                    && col < right_edge
+                    && let Some(cell) = frame.buffer.get_mut(col, y)
+                {
+                    cell.content = CellContent::from_char('\u{2026}');
+                    if apply_styling {
+                        cell.fg = row_fg;
+                        cell.bg = row_bg;
+                    }
+                    cell.attrs = row_attrs;
+                }
+                right_edge = title_start;
+
+                if let Some(ref desc) = action.description {
+                    let desc_right = right_edge.saturating_sub(2);
+                    let max_desc_width = desc_right.saturating_sub(area.x) as usize;
+                    if max_desc_width > 5 {
+                        let desc_width = display_width(desc.as_str());
+                        let desc_needs_ellipsis = desc_width > max_desc_width && max_desc_width > 3;
+                        let desc_rendered_w = if desc_needs_ellipsis {
+                            max_desc_width
+                        } else {
+                            desc_width.min(max_desc_width)
+                        };
+                        let desc_display_width = if desc_needs_ellipsis {
+                            max_desc_width.saturating_sub(1)
+                        } else {
+                            max_desc_width
+                        };
+                        let mut dcol = desc_right.saturating_sub(desc_rendered_w as u16);
+                        let mut desc_used_width = 0usize;
+                        for grapheme in graphemes(desc.as_str()) {
+                            let w = grapheme_width(grapheme);
+                            if w == 0 {
+                                continue;
+                            }
+                            if desc_used_width + w > desc_display_width
+                                || dcol.saturating_add(w as u16) > desc_right
+                            {
+                                break;
+                            }
+                            let content = if w > 1 || grapheme.chars().count() > 1 {
+                                CellContent::from_grapheme(
+                                    frame.intern_with_width(grapheme, w as u8),
+                                )
+                            } else if let Some(ch) = grapheme.chars().next() {
+                                CellContent::from_char(ch)
+                            } else {
+                                continue;
+                            };
+                            let mut cell = Cell::new(content);
+                            if apply_styling {
+                                cell.fg = desc_fg;
+                                cell.bg = row_bg;
+                            }
+                            cell.attrs = row_attrs;
+                            frame.buffer.set_fast(dcol, y, cell);
+                            dcol = dcol.saturating_add(w as u16);
+                            desc_used_width += w;
+                        }
+                        if desc_needs_ellipsis
+                            && dcol < desc_right
+                            && let Some(cell) = frame.buffer.get_mut(dcol, y)
+                        {
+                            cell.content = CellContent::from_char('\u{2026}');
+                            if apply_styling {
+                                cell.fg = desc_fg;
+                                cell.bg = row_bg;
+                            }
+                            cell.attrs = row_attrs;
+                        }
+                    }
+                }
+                continue;
             }
 
             // Selection marker (visible without color — structural indicator).
             let mut col = area.x;
             if is_selected && let Some(cell) = frame.buffer.get_mut(col, y) {
                 cell.content = CellContent::from_char('>');
-                cell.fg = highlight_fg;
-                cell.bg = row_bg;
+                if apply_styling {
+                    cell.fg = highlight_fg;
+                    cell.bg = row_bg;
+                }
                 cell.attrs = CellAttrs::new(CellStyleFlags::BOLD, 0);
             }
             col += 2;
@@ -1510,8 +1919,10 @@ impl CommandPalette {
                         continue;
                     };
                     let mut cell = Cell::new(content);
-                    cell.fg = cat_fg;
-                    cell.bg = row_bg;
+                    if apply_styling {
+                        cell.fg = cat_fg;
+                        cell.bg = row_bg;
+                    }
                     cell.attrs = row_attrs;
                     frame.buffer.set_fast(col, y, cell);
                     col = col.saturating_add(w as u16);
@@ -1566,8 +1977,10 @@ impl CommandPalette {
                 };
 
                 let mut cell = Cell::new(content);
-                cell.fg = if is_match { highlight_fg } else { row_fg };
-                cell.bg = row_bg;
+                if apply_styling {
+                    cell.fg = if is_match { highlight_fg } else { row_fg };
+                    cell.bg = row_bg;
+                }
                 cell.attrs = row_attrs;
                 frame.buffer.set_fast(col, y, cell);
 
@@ -1580,8 +1993,10 @@ impl CommandPalette {
             if needs_ellipsis && col < area.right() {
                 if let Some(cell) = frame.buffer.get_mut(col, y) {
                     cell.content = CellContent::from_char('\u{2026}'); // …
-                    cell.fg = row_fg;
-                    cell.bg = row_bg;
+                    if apply_styling {
+                        cell.fg = row_fg;
+                        cell.bg = row_bg;
+                    }
                     cell.attrs = row_attrs;
                 }
                 col += 1;
@@ -1621,8 +2036,10 @@ impl CommandPalette {
                             continue;
                         };
                         let mut cell = Cell::new(content);
-                        cell.fg = desc_fg;
-                        cell.bg = row_bg;
+                        if apply_styling {
+                            cell.fg = desc_fg;
+                            cell.bg = row_bg;
+                        }
                         cell.attrs = row_attrs;
                         frame.buffer.set_fast(col, y, cell);
                         col = col.saturating_add(w as u16);
@@ -1634,8 +2051,10 @@ impl CommandPalette {
                         && let Some(cell) = frame.buffer.get_mut(col, y)
                     {
                         cell.content = CellContent::from_char('\u{2026}');
-                        cell.fg = desc_fg;
-                        cell.bg = row_bg;
+                        if apply_styling {
+                            cell.fg = desc_fg;
+                            cell.bg = row_bg;
+                        }
                         cell.attrs = row_attrs;
                     }
                 }
@@ -3704,6 +4123,111 @@ mod widget_tests {
         assert!(
             !row3.contains("No actions"),
             "empty results must not overwrite bottom border: {row3:?}"
+        );
+    }
+
+    #[test]
+    fn paste_and_mouse_scroll_click_and_backdrop_dismiss() {
+        let mut palette = CommandPalette::new().with_hit_id(HitId::new(77));
+        palette.register("Open File", Some("Open from disk"), &["file"]);
+        palette.register("Save File", Some("Save to disk"), &["file"]);
+        palette.register("Quit App", Some("Exit"), &["app"]);
+        palette.open();
+
+        // Paste inserts single-line sanitized query and filters results.
+        let paste = Event::Paste(ftui_core::event::PasteEvent::bracketed("File\n\x07"));
+        assert_eq!(palette.handle_event(&paste), None);
+        assert_eq!(palette.query(), "File ");
+        palette.set_query("File");
+        assert_eq!(palette.result_count(), 2);
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(80, 24, &mut pool);
+        let area = Rect::new(0, 0, 80, 24);
+        Widget::render(&palette, area, &mut frame);
+
+        let results_area = palette.last_results_area.get();
+        let palette_area = palette.last_palette_area.get();
+        assert!(!results_area.is_empty());
+        assert_eq!(
+            frame.hit_test(results_area.x + 2, results_area.y + 1),
+            Some((HitId::new(77), HitRegion::Content, 1))
+        );
+        assert_eq!(
+            frame.hit_test(0, 0),
+            Some((HitId::new(77), HitRegion::Content, PALETTE_HIT_BACKDROP))
+        );
+
+        // ScrollDown / ScrollUp navigate results.
+        assert_eq!(palette.selected_index(), 0);
+        let scroll_down = Event::Mouse(MouseEvent::new(
+            MouseEventKind::ScrollDown,
+            results_area.x + 1,
+            results_area.y,
+        ));
+        assert_eq!(palette.handle_event(&scroll_down), None);
+        assert_eq!(palette.selected_index(), 1);
+        let scroll_up = Event::Mouse(MouseEvent::new(
+            MouseEventKind::ScrollUp,
+            results_area.x + 1,
+            results_area.y,
+        ));
+        assert_eq!(palette.handle_event(&scroll_up), None);
+        assert_eq!(palette.selected_index(), 0);
+
+        // Clicking row 1 executes that action.
+        let expected_second = palette.results().nth(1).unwrap().action.id.clone();
+        let click_row1 = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            results_area.x + 2,
+            results_area.y + 1,
+        ));
+        assert_eq!(
+            palette.handle_event(&click_row1),
+            Some(PaletteAction::Execute(expected_second))
+        );
+        assert!(!palette.is_visible());
+
+        // Reopen, render, click outside palette -> dismiss.
+        palette.open();
+        Widget::render(&palette, area, &mut frame);
+        assert!(palette_area.x > 0);
+        let click_outside = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            0,
+            0,
+        ));
+        assert_eq!(
+            palette.handle_event(&click_outside),
+            Some(PaletteAction::Dismiss)
+        );
+        assert!(!palette.is_visible());
+    }
+
+    #[test]
+    fn degradation_uses_ascii_border_and_rtl_places_prompt_and_marker_on_right() {
+        let mut palette = CommandPalette::new().with_fill_area(true);
+        palette.register("Alpha", Some("First"), &[]);
+        palette.open();
+
+        // SimpleBorders -> ASCII border.
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(30, 8, &mut pool);
+        frame.buffer.degradation = ftui_render::budget::DegradationLevel::SimpleBorders;
+        Widget::render(&palette, Rect::new(0, 0, 30, 8), &mut frame);
+        assert_eq!(frame.buffer.get(0, 0).unwrap().content.as_char(), Some('+'));
+
+        // RTL -> `<` prompt on right of input and `<` selection marker on right of result row.
+        let mut rtl_frame = Frame::new(30, 8, &mut pool);
+        rtl_frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        Widget::render(&palette, Rect::new(0, 0, 30, 8), &mut rtl_frame);
+        assert_eq!(
+            rtl_frame.buffer.get(28, 1).unwrap().content.as_char(),
+            Some('<')
+        );
+        assert_eq!(
+            rtl_frame.buffer.get(28, 2).unwrap().content.as_char(),
+            Some('<')
         );
     }
 }

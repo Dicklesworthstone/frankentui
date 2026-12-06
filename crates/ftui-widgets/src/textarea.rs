@@ -22,7 +22,7 @@ use ftui_core::event::{
 };
 use ftui_core::geometry::Rect;
 use ftui_core::gesture::GestureConfig;
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_text::editor::{Editor, Selection};
 use ftui_text::wrap::display_width;
@@ -88,6 +88,11 @@ pub struct TextArea {
     undo_clock: Instant,
     /// Area of the last render, for mapping mouse positions to text.
     last_area: std::cell::Cell<Rect>,
+    /// Optional hit ID for registering hit-test regions during render.
+    hit_id: Option<HitId>,
+    /// True after mouse-wheel scrolling so passive renders keep the scrolled
+    /// viewport until the next cursor/edit action.
+    manual_scroll: std::cell::Cell<bool>,
     /// The previous left press, for double and triple clicks.
     last_click: Option<LastClick>,
     /// A left press inside the area started a drag selection.
@@ -124,6 +129,8 @@ impl std::fmt::Debug for TextArea {
             .field("last_viewport_width", &self.last_viewport_width)
             .field("highlighter", &self.highlighter.as_ref().map(|_| "<fn>"))
             .field("last_area", &self.last_area)
+            .field("hit_id", &self.hit_id)
+            .field("manual_scroll", &self.manual_scroll)
             .field("last_click", &self.last_click)
             .field("mouse_selecting", &self.mouse_selecting)
             .finish()
@@ -190,6 +197,8 @@ impl TextArea {
             highlighter: None,
             undo_clock: Instant::now(),
             last_area: std::cell::Cell::new(Rect::default()),
+            hit_id: None,
+            manual_scroll: std::cell::Cell::new(false),
             last_click: None,
             mouse_selecting: false,
         }
@@ -263,6 +272,7 @@ impl TextArea {
                     y: mouse.y,
                     count,
                 });
+                self.manual_scroll.set(false);
                 self.mouse_selecting = count == 1;
                 match count {
                     1 => self.editor.set_cursor(pos),
@@ -281,6 +291,7 @@ impl TextArea {
                 let x = mouse.x.clamp(area.x, max_x);
                 let y = mouse.y.clamp(area.y, max_y);
                 let pos = self.position_in_area(area, x, y);
+                self.manual_scroll.set(false);
                 self.editor.extend_selection_to(pos);
                 true
             }
@@ -288,8 +299,135 @@ impl TextArea {
                 self.mouse_selecting = false;
                 false
             }
+            MouseEventKind::ScrollUp => {
+                let area = self.last_area.get();
+                if area.is_empty() || !area.contains(mouse.x, mouse.y) {
+                    return false;
+                }
+                self.scroll_viewport_by(-3)
+            }
+            MouseEventKind::ScrollDown => {
+                let area = self.last_area.get();
+                if area.is_empty() || !area.contains(mouse.x, mouse.y) {
+                    return false;
+                }
+                self.scroll_viewport_by(3)
+            }
             _ => false,
         }
+    }
+
+    /// Scroll the viewport vertically by `delta_rows` visual rows (negative = up,
+    /// positive = down) without moving the cursor. Returns `true` if the anchor moved.
+    fn scroll_viewport_by(&self, delta_rows: isize) -> bool {
+        if delta_rows == 0 {
+            return false;
+        }
+        if self.scroll_anchor.get().0 == usize::MAX {
+            self.ensure_cursor_visible();
+        }
+        let line_count = self.editor.line_count();
+        if line_count == 0 {
+            return false;
+        }
+        let vp_height = self.last_viewport_height.get().max(1);
+        let (cur_line, cur_vrow) = self.scroll_anchor.get();
+
+        if !self.soft_wrap {
+            let max_top = line_count.saturating_sub(vp_height);
+            let next_line = if delta_rows < 0 {
+                cur_line.saturating_sub(delta_rows.unsigned_abs())
+            } else {
+                cur_line.saturating_add(delta_rows as usize).min(max_top)
+            };
+            if next_line == cur_line && cur_vrow == 0 {
+                return false;
+            }
+            self.scroll_anchor.set((next_line, 0));
+            self.manual_scroll.set(true);
+            return true;
+        }
+
+        let vp_width = self.last_viewport_width.get().max(1);
+        let rope = self.editor.rope();
+        let wrap_count_of = |line_idx: usize| -> usize {
+            let line_text = rope
+                .line(line_idx)
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
+            let line_text = line_text.trim_end_matches(['\n', '\r']);
+            Self::measure_wrap_count(line_text, vp_width).max(1)
+        };
+
+        let (next_line, next_vrow) = if delta_rows < 0 {
+            let mut rem = delta_rows.unsigned_abs();
+            let mut line = cur_line.min(line_count - 1);
+            let mut vrow = cur_vrow.min(wrap_count_of(line).saturating_sub(1));
+            while rem > 0 {
+                if vrow >= rem {
+                    vrow -= rem;
+                    rem = 0;
+                } else if line > 0 {
+                    rem -= vrow + 1;
+                    line -= 1;
+                    vrow = wrap_count_of(line).saturating_sub(1);
+                } else {
+                    vrow = 0;
+                    break;
+                }
+            }
+            (line, vrow)
+        } else {
+            // Find max top anchor so the final `vp_height` visual rows stay visible.
+            let mut max_line = line_count - 1;
+            let mut needed = vp_height;
+            let max_vrow = loop {
+                let wc = wrap_count_of(max_line);
+                if wc >= needed {
+                    break wc - needed;
+                }
+                needed -= wc;
+                if max_line == 0 {
+                    break 0;
+                }
+                max_line -= 1;
+            };
+
+            let mut rem = delta_rows as usize;
+            let mut line = cur_line.min(line_count - 1);
+            let mut vrow = cur_vrow.min(wrap_count_of(line).saturating_sub(1));
+            while rem > 0 {
+                if (line, vrow) >= (max_line, max_vrow) {
+                    line = max_line;
+                    vrow = max_vrow;
+                    break;
+                }
+                let wc = wrap_count_of(line);
+                let left_in_line = wc.saturating_sub(1).saturating_sub(vrow);
+                if rem <= left_in_line {
+                    vrow += rem;
+                    rem = 0;
+                } else if line + 1 < line_count {
+                    rem -= left_in_line + 1;
+                    line += 1;
+                    vrow = 0;
+                } else {
+                    vrow = wc.saturating_sub(1);
+                    break;
+                }
+            }
+            if (line, vrow) > (max_line, max_vrow) {
+                (max_line, max_vrow)
+            } else {
+                (line, vrow)
+            }
+        };
+
+        if (next_line, next_vrow) == (cur_line, cur_vrow) {
+            return false;
+        }
+        self.scroll_anchor.set((next_line, next_vrow));
+        self.manual_scroll.set(true);
+        true
     }
 
     /// The text position under a cell of the last rendered area, or `None`
@@ -696,6 +834,24 @@ impl TextArea {
         self
     }
 
+    /// Set a hit ID for registering mouse hit regions during render (builder).
+    #[must_use]
+    pub fn with_hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
+    }
+
+    /// Set or clear the hit ID for mouse hit regions.
+    pub fn set_hit_id(&mut self, id: Option<HitId>) {
+        self.hit_id = id;
+    }
+
+    /// Return the configured hit ID, if any.
+    #[must_use]
+    pub const fn hit_id(&self) -> Option<HitId> {
+        self.hit_id
+    }
+
     // ── State access ───────────────────────────────────────────────
 
     /// Get the full text content.
@@ -709,6 +865,7 @@ impl TextArea {
         self.editor.set_text(text);
         self.scroll_anchor.set((0, 0));
         self.scroll_left.set(0);
+        self.manual_scroll.set(false);
     }
 
     /// Number of lines.
@@ -1805,6 +1962,7 @@ impl TextArea {
 
     /// Ensure the cursor line and column are visible in the viewport.
     fn ensure_cursor_visible(&self) {
+        self.manual_scroll.set(false);
         let cursor = self.editor.cursor();
 
         let last_height = self.last_viewport_height.get();
@@ -1990,6 +2148,7 @@ impl Widget for TextArea {
         };
         let area = Rect::new(area.x, area.y, area.width, effective_height);
         if area.width < 1 || area.height < 1 {
+            self.last_area.set(Rect::default());
             return;
         }
 
@@ -1999,6 +2158,9 @@ impl Widget for TextArea {
 
         self.last_viewport_height.set(area.height as usize);
         self.last_area.set(area);
+        if let Some(id) = self.hit_id {
+            frame.register_hit(area, id, HitRegion::Content, 0);
+        }
 
         let deg = frame.buffer.degradation;
         let base_style = if deg.apply_styling() {
@@ -2017,7 +2179,19 @@ impl Widget for TextArea {
 
         let cursor = self.editor.cursor();
 
-        self.ensure_cursor_visible();
+        if !self.manual_scroll.get() {
+            self.ensure_cursor_visible();
+        } else if self.scroll_anchor.get().0 == usize::MAX {
+            self.scroll_anchor.set((0, 0));
+        } else {
+            let max_line = self.editor.line_count().saturating_sub(1);
+            let (anchor_line, anchor_vrow) = self.scroll_anchor.get();
+            if anchor_line > max_line {
+                self.scroll_anchor.set((max_line, 0));
+            } else if !self.soft_wrap && anchor_vrow != 0 {
+                self.scroll_anchor.set((anchor_line, 0));
+            }
+        }
 
         // Re-fetch potentially updated anchor
         let (scroll_top_line, scroll_top_vrow) = self.scroll_anchor.get();
@@ -2405,9 +2579,9 @@ impl Widget for TextArea {
             }
         }
 
-        // Set cursor position if focused
-        if self.focused {
-            let cursor_row = cursor.line.saturating_sub(scroll_top_line);
+        // Set cursor position if focused and visible in the viewport.
+        if self.focused && cursor.line >= scroll_top_line {
+            let cursor_row = cursor.line - scroll_top_line;
             if cursor_row < vp_height {
                 let cursor_screen_x = (cursor.visual_col.saturating_sub(scroll_left) as u16)
                     .saturating_add(text_area_x);
@@ -4158,5 +4332,63 @@ mod tests {
             "pressing Up from end of wrapped slice 1 must land inside slice 0, got grapheme {}",
             ta.cursor().grapheme
         );
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_viewport_in_unwrap_and_soft_wrap_and_registers_hit() {
+        let lines = (0..20)
+            .map(|i| format!("line-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut ta = TextArea::new()
+            .with_text(&lines)
+            .with_focus(true)
+            .with_hit_id(HitId::new(91));
+        let area = Rect::new(1, 1, 20, 5);
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(30, 10, &mut pool);
+        Widget::render(&ta, area, &mut frame);
+
+        assert_eq!(
+            frame.hit_test(area.x + 2, area.y + 1),
+            Some((HitId::new(91), HitRegion::Content, 0))
+        );
+        assert_eq!(ta.scroll_anchor.get(), (0, 0));
+
+        // Wheel down scrolls 3 lines without moving cursor, and passive render preserves scroll.
+        let wheel_down = Event::Mouse(MouseEvent::new(
+            MouseEventKind::ScrollDown,
+            area.x + 2,
+            area.y + 1,
+        ));
+        assert!(ta.handle_event(&wheel_down));
+        assert_eq!(ta.scroll_anchor.get(), (3, 0));
+        assert_eq!(ta.cursor().line, 0);
+        frame.cursor_position = None;
+        Widget::render(&ta, area, &mut frame);
+        assert_eq!(ta.scroll_anchor.get(), (3, 0));
+        // Cursor is scrolled off the top, so frame must not place a ghost cursor at row 0.
+        assert_eq!(frame.cursor_position, None);
+
+        // Wheel up returns to top.
+        let wheel_up = Event::Mouse(MouseEvent::new(
+            MouseEventKind::ScrollUp,
+            area.x + 2,
+            area.y + 1,
+        ));
+        assert!(ta.handle_event(&wheel_up));
+        assert_eq!(ta.scroll_anchor.get(), (0, 0));
+        assert!(!ta.handle_event(&wheel_up));
+
+        // Soft-wrap mode scrolls across wrapped visual slices.
+        let mut wrapped = TextArea::new()
+            .with_text("aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj")
+            .with_soft_wrap(true);
+        let wrap_area = Rect::new(0, 0, 10, 2);
+        let mut wframe = Frame::new(10, 2, &mut pool);
+        Widget::render(&wrapped, wrap_area, &mut wframe);
+        let down = Event::Mouse(MouseEvent::new(MouseEventKind::ScrollDown, 1, 0));
+        assert!(wrapped.handle_event(&down));
+        assert_eq!(wrapped.scroll_anchor.get(), (0, 3));
     }
 }

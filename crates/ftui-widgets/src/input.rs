@@ -7,16 +7,30 @@
 
 use std::collections::VecDeque;
 
-use ftui_core::event::{Event, ImeEvent, ImePhase, KeyCode, KeyEvent, KeyEventKind, Modifiers};
+use ftui_core::event::{
+    Event, ImeEvent, ImePhase, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ftui_core::geometry::Rect;
+use ftui_core::gesture::GestureConfig;
 use ftui_render::cell::{Cell, CellContent};
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_text::grapheme_width;
 use unicode_segmentation::UnicodeSegmentation;
+use web_time::Instant;
 
 use crate::undo_support::{TextEditOperation, TextInputUndoExt, UndoSupport, UndoWidgetId};
 use crate::{Widget, clear_text_area};
+
+/// A left press remembered for double- and triple-click detection in [`TextInput`].
+#[derive(Debug, Clone, Copy)]
+struct InputLastClick {
+    at_ms: u64,
+    x: u16,
+    y: u16,
+    count: u8,
+}
 
 /// A single-line text input widget.
 #[derive(Debug, Clone, Default)]
@@ -63,6 +77,16 @@ pub struct TextInput {
     /// [`ftui_runtime::undo::HistoryManager`]. It is `None` until
     /// [`with_history`](TextInput::with_history) opts in.
     history: Option<InputHistory>,
+    /// Last rendered area for mouse hit-testing.
+    last_area: std::cell::Cell<Rect>,
+    /// Optional hit ID for registering hit-test regions during render.
+    hit_id: Option<HitId>,
+    /// Previous left click for multi-click detection.
+    last_click: Option<InputLastClick>,
+    /// Whether an active left-button drag selection is in progress.
+    mouse_selecting: bool,
+    /// Lazily initialized monotonic origin for live multi-click timing.
+    click_clock: Option<Instant>,
 }
 
 /// A bounded, command-line style entry-recall buffer for [`TextInput`].
@@ -283,6 +307,24 @@ impl TextInput {
         self
     }
 
+    /// Set a hit ID for registering mouse hit regions during render (builder).
+    #[must_use]
+    pub fn with_hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
+    }
+
+    /// Set or clear the hit ID for mouse hit regions.
+    pub fn set_hit_id(&mut self, id: Option<HitId>) {
+        self.hit_id = id;
+    }
+
+    /// Return the configured hit ID, if any.
+    #[must_use]
+    pub const fn hit_id(&self) -> Option<HitId> {
+        self.hit_id
+    }
+
     /// Opt in (or out) of UAX#9 visual-order bidi rendering and cursor navigation (builder).
     ///
     /// Off by default (logical order). When enabled on non-masked inputs that
@@ -333,16 +375,24 @@ impl TextInput {
         if area.is_empty() || screen_x < area.x || screen_x >= area.right() {
             return false;
         }
-        let rel_col = usize::from(screen_x - area.x);
-        let target_visual = self.effective_scroll(area.width as usize) + rel_col;
         self.selection_anchor = None;
+        self.move_cursor_to_screen_x(area, screen_x);
+        true
+    }
+
+    /// Update cursor (and bidi affinity) for `screen_x` clamped within `area`,
+    /// without clearing any active selection anchor.
+    fn move_cursor_to_screen_x(&mut self, area: Rect, screen_x: u16) {
+        let clamped_x = screen_x.clamp(area.x, area.right().saturating_sub(1));
+        let rel_col = usize::from(clamped_x - area.x);
+        let target_visual = self.effective_scroll(area.width as usize) + rel_col;
 
         #[cfg(feature = "bidi")]
         if let Some(layout) = self.visual_bidi_layout() {
             let (g, _, affinity) = layout.hit_test(target_visual);
             self.cursor = g;
             self.caret_affinity = affinity;
-            return true;
+            return;
         }
 
         let mut col = 0usize;
@@ -357,7 +407,29 @@ impl TextInput {
         }
         self.cursor = idx;
         self.normalize_caret_affinity();
-        true
+    }
+
+    /// Select the Unicode word segment (UAX #29) at the current cursor.
+    fn select_word_at_cursor(&mut self) {
+        if self.value.is_empty() {
+            self.selection_anchor = None;
+            return;
+        }
+        let cursor_byte = self.grapheme_byte_offset(self.cursor);
+        let segment = self
+            .value
+            .split_word_bound_indices()
+            .find(|(start, word)| cursor_byte < start + word.len())
+            .or_else(|| self.value.split_word_bound_indices().next_back());
+        let Some((start_byte, word)) = segment else {
+            return;
+        };
+        let end_byte = start_byte + word.len();
+        let start_g = self.value[..start_byte].graphemes(true).count();
+        let end_g = self.value[..end_byte].graphemes(true).count();
+        self.selection_anchor = Some(start_g);
+        self.cursor = end_g;
+        self.normalize_caret_affinity();
     }
 
     // --- Value access ---
@@ -561,6 +633,18 @@ impl TextInput {
     ///
     /// Returns `true` if the state changed.
     pub fn handle_event(&mut self, event: &Event) -> bool {
+        let now_ms = if matches!(event, Event::Mouse(_)) {
+            let origin = *self.click_clock.get_or_insert_with(Instant::now);
+            u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        self.handle_event_at(event, now_ms)
+    }
+
+    /// Handle a terminal event with an explicit monotonic millisecond timestamp
+    /// for deterministic multi-click replay and testing.
+    pub fn handle_event_at(&mut self, event: &Event, now_ms: u64) -> bool {
         let changed = match event {
             Event::Key(key)
                 if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
@@ -568,6 +652,7 @@ impl TextInput {
                 self.handle_key(key)
             }
             Event::Ime(ime) => self.handle_ime_event(ime),
+            Event::Mouse(mouse) => self.handle_mouse(mouse, now_ms),
             Event::Paste(paste) => {
                 let had_selection = self.selection_anchor.is_some();
 
@@ -603,6 +688,65 @@ impl TextInput {
         }
 
         changed
+    }
+
+    fn handle_mouse(&mut self, mouse: &MouseEvent, now_ms: u64) -> bool {
+        let area = self.last_area.get();
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if area.is_empty() || !area.contains(mouse.x, mouse.y) {
+                    self.mouse_selecting = false;
+                    return false;
+                }
+                let config = GestureConfig::default();
+                let window =
+                    u64::try_from(config.multi_click_timeout.as_millis()).unwrap_or(u64::MAX);
+                let count = match self.last_click {
+                    Some(last)
+                        if now_ms >= last.at_ms
+                            && now_ms - last.at_ms <= window
+                            && last.x.abs_diff(mouse.x) <= config.click_tolerance
+                            && last.y.abs_diff(mouse.y) <= config.click_tolerance =>
+                    {
+                        last.count % 3 + 1
+                    }
+                    _ => 1,
+                };
+                self.last_click = Some(InputLastClick {
+                    at_ms: now_ms,
+                    x: mouse.x,
+                    y: mouse.y,
+                    count,
+                });
+                self.mouse_selecting = count == 1;
+                match count {
+                    1 => {
+                        self.click_at(area, mouse.x);
+                    }
+                    2 => {
+                        self.click_at(area, mouse.x);
+                        self.select_word_at_cursor();
+                    }
+                    _ => {
+                        self.select_all();
+                    }
+                }
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.mouse_selecting => {
+                if area.is_empty() {
+                    return false;
+                }
+                self.ensure_selection_anchor();
+                self.move_cursor_to_screen_x(area, mouse.x);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.mouse_selecting = false;
+                false
+            }
+            _ => false,
+        }
     }
 
     fn handle_ime_event(&mut self, ime: &ImeEvent) -> bool {
@@ -1463,7 +1607,13 @@ impl Widget for TextInput {
         .entered();
 
         if area.width < 1 || area.height < 1 {
+            self.last_area.set(Rect::default());
             return;
+        }
+
+        self.last_area.set(area);
+        if let Some(id) = self.hit_id {
+            frame.register_hit(area, id, HitRegion::Content, 0);
         }
 
         let deg = frame.buffer.degradation;
@@ -3491,5 +3641,70 @@ mod scroll_edge_tests {
         assert_eq!(frame.pool.get(wide_id), Some("界"));
         assert!(frame.buffer.get(1, 0).unwrap().is_continuation());
         assert_eq!(frame.buffer.get(2, 0).unwrap().content.as_char(), Some('A'));
+    }
+
+    #[test]
+    fn mouse_click_double_triple_drag_and_hit_registration() {
+        let mut input = TextInput::new()
+            .with_value("hello brave world")
+            .with_hit_id(HitId::new(42));
+        let area = Rect::new(2, 1, 20, 1);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(30, 5, &mut pool);
+        input.render(area, &mut frame);
+
+        assert_eq!(
+            frame.hit_test(area.x + 3, area.y),
+            Some((HitId::new(42), HitRegion::Content, 0))
+        );
+
+        // Single click places cursor at column 8 ("brave").
+        let down = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            area.x + 8,
+            area.y,
+        ));
+        let up = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Up(MouseButton::Left),
+            area.x + 8,
+            area.y,
+        ));
+        assert!(input.handle_event_at(&down, 0));
+        assert_eq!(input.cursor(), 8);
+        assert_eq!(input.selected_text(), None);
+        assert!(!input.handle_event_at(&up, 10));
+
+        // Double click within 300ms selects word "brave".
+        assert!(input.handle_event_at(&down, 150));
+        assert_eq!(input.selected_text(), Some("brave"));
+        assert!(!input.handle_event_at(&up, 160));
+
+        // Triple click selects all.
+        assert!(input.handle_event_at(&down, 250));
+        assert_eq!(input.selected_text(), Some("hello brave world"));
+        assert!(!input.handle_event_at(&up, 260));
+
+        // Drag selection after single click.
+        let down_start = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            area.x + 6,
+            area.y,
+        ));
+        let drag_end = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Drag(MouseButton::Left),
+            area.x + 11,
+            area.y,
+        ));
+        assert!(input.handle_event_at(&down_start, 1000));
+        assert!(input.handle_event_at(&drag_end, 1020));
+        assert_eq!(input.selected_text(), Some("brave"));
+
+        // Click outside area is ignored.
+        let outside = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            0,
+            0,
+        ));
+        assert!(!input.handle_event_at(&outside, 1100));
     }
 }

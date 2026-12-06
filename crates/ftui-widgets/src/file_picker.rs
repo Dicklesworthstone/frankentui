@@ -15,10 +15,12 @@
 //! The widget uses [`StatefulWidget`] so the application owns the state
 //! and can read the selected path.
 
+use crate::mouse::MouseResult;
 use crate::{StatefulWidget, clear_text_area, clear_text_row, draw_text_span};
 use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
 use ftui_core::geometry::Rect;
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use std::{
     io,
@@ -75,6 +77,12 @@ pub struct FilePickerState {
     pub focused: bool,
     /// Navigation history for going back.
     history: Vec<(PathBuf, usize)>,
+    /// Last rendered widget area for mouse hit-testing.
+    last_area: Rect,
+    /// First row Y of the directory entry list on last render.
+    last_entries_y: u16,
+    /// Number of visible entry rows on last render.
+    last_visible_rows: usize,
 }
 
 impl FilePickerState {
@@ -89,6 +97,9 @@ impl FilePickerState {
             selected: None,
             focused: false,
             history: Vec::new(),
+            last_area: Rect::default(),
+            last_entries_y: 0,
+            last_visible_rows: 0,
         }
     }
 
@@ -270,6 +281,59 @@ impl FilePickerState {
         Ok(false)
     }
 
+    /// Handle a mouse event against the picker's last rendered bounds.
+    ///
+    /// - Left-clicking an unselected entry moves the cursor to it ([`MouseResult::Selected`]).
+    /// - Left-clicking the already-selected entry activates it via [`Self::enter`]
+    ///   ([`MouseResult::Activated`]).
+    /// - Mouse wheel moves the cursor up or down ([`MouseResult::Scrolled`]).
+    pub fn handle_mouse(&mut self, event: &MouseEvent) -> io::Result<MouseResult> {
+        if self.last_area.is_empty() || !self.last_area.contains(event.x, event.y) {
+            return Ok(MouseResult::Ignored);
+        }
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                let prev = self.cursor;
+                self.cursor_up();
+                if self.cursor != prev {
+                    Ok(MouseResult::Scrolled)
+                } else {
+                    Ok(MouseResult::Ignored)
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                let prev = self.cursor;
+                self.cursor_down();
+                if self.cursor != prev {
+                    Ok(MouseResult::Scrolled)
+                } else {
+                    Ok(MouseResult::Ignored)
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if event.y < self.last_entries_y || self.entries.is_empty() {
+                    return Ok(MouseResult::Ignored);
+                }
+                let row = usize::from(event.y - self.last_entries_y);
+                if row >= self.last_visible_rows {
+                    return Ok(MouseResult::Ignored);
+                }
+                let idx = self.offset.saturating_add(row);
+                if idx >= self.entries.len() {
+                    return Ok(MouseResult::Ignored);
+                }
+                if self.cursor == idx {
+                    self.enter()?;
+                    Ok(MouseResult::Activated(idx))
+                } else {
+                    self.cursor = idx;
+                    Ok(MouseResult::Selected(idx))
+                }
+            }
+            _ => Ok(MouseResult::Ignored),
+        }
+    }
+
     /// Ensure scroll offset keeps cursor visible for the given viewport height.
     fn adjust_scroll(&mut self, visible_rows: usize) {
         // `entries`, `cursor` and `offset` are public, so a caller may shrink
@@ -383,6 +447,8 @@ pub struct FilePicker {
     pub file_prefix: &'static str,
     /// Optional stable accessibility identity for this picker.
     pub accessibility_id: Option<u64>,
+    /// Optional hit ID for registering per-row mouse hit regions during render.
+    pub hit_id: Option<HitId>,
 }
 
 impl Default for FilePicker {
@@ -396,6 +462,7 @@ impl Default for FilePicker {
             dir_prefix: "📁 ",
             file_prefix: "  ",
             accessibility_id: None,
+            hit_id: None,
         }
     }
 }
@@ -445,6 +512,13 @@ impl FilePicker {
     #[must_use]
     pub fn accessibility_id(mut self, id: u64) -> Self {
         self.accessibility_id = Some(id);
+        self
+    }
+
+    /// Set a hit ID for registering per-row mouse hit regions during render.
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
         self
     }
 
@@ -528,11 +602,17 @@ impl StatefulWidget for FilePicker {
 
     fn render(&self, area: Rect, frame: &mut Frame, state: &mut Self::State) {
         if area.is_empty() {
+            state.last_area = Rect::default();
+            state.last_entries_y = 0;
+            state.last_visible_rows = 0;
             return;
         }
 
         let entries_y = area.y.saturating_add(if self.show_header { 1 } else { 0 });
         let visible_rows = area.bottom().saturating_sub(entries_y) as usize;
+        state.last_area = area;
+        state.last_entries_y = entries_y;
+        state.last_visible_rows = visible_rows;
         state.adjust_scroll(visible_rows);
         self.emit_accessibility(area, entries_y, visible_rows, frame, state);
 
@@ -631,6 +711,15 @@ impl StatefulWidget for FilePicker {
             // Draw prefix + name
             x = draw_text_span(frame, x, y, prefix, style, area.right());
             draw_text_span(frame, x, y, &entry.name, style, area.right());
+
+            if let Some(id) = self.hit_id {
+                frame.register_hit(
+                    Rect::new(area.x, y, area.width, 1),
+                    id,
+                    HitRegion::Content,
+                    actual_idx as u64,
+                );
+            }
 
             y += 1;
         }
@@ -1423,5 +1512,49 @@ mod tests {
         assert!(lines[1].starts_with(">   a"));
         assert_eq!(lines[2], " ".repeat(24));
         assert_eq!(lines[3], " ".repeat(24));
+    }
+
+    #[test]
+    fn mouse_click_selects_activates_scrolls_and_registers_hits() {
+        let picker = FilePicker::new().show_header(true).hit_id(HitId::new(88));
+        let mut state = make_state();
+        let area = Rect::new(2, 1, 24, 6);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(30, 10, &mut pool);
+        picker.render(area, &mut frame, &mut state);
+
+        // Row 0 is header (area.y), entries start at area.y + 1.
+        assert_eq!(
+            frame.hit_test(area.x + 2, area.y + 3),
+            Some((HitId::new(88), HitRegion::Content, 2))
+        );
+
+        // Clicking entry 2 ("README.md") selects it.
+        let click_readme = MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            area.x + 2,
+            area.y + 3,
+        );
+        assert_eq!(
+            state.handle_mouse(&click_readme).unwrap(),
+            MouseResult::Selected(2)
+        );
+        assert_eq!(state.cursor, 2);
+        assert_eq!(state.selected, None);
+
+        // Clicking selected file activates it (sets `selected`).
+        assert_eq!(
+            state.handle_mouse(&click_readme).unwrap(),
+            MouseResult::Activated(2)
+        );
+        assert_eq!(state.selected, Some(PathBuf::from("/tmp/README.md")));
+
+        // Wheel scrolls cursor down and up.
+        let down = MouseEvent::new(MouseEventKind::ScrollDown, area.x + 2, area.y + 2);
+        assert_eq!(state.handle_mouse(&down).unwrap(), MouseResult::Scrolled);
+        assert_eq!(state.cursor, 3);
+        let up = MouseEvent::new(MouseEventKind::ScrollUp, area.x + 2, area.y + 2);
+        assert_eq!(state.handle_mouse(&up).unwrap(), MouseResult::Scrolled);
+        assert_eq!(state.cursor, 2);
     }
 }

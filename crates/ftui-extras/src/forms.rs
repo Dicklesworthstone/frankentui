@@ -9,11 +9,13 @@
 //! Feature-gated under `forms`.
 
 use ftui_a11y::node::{A11yNodeInfo, A11yRole, LiveRegion};
-use ftui_core::event::{Event, KeyCode, KeyEvent, KeyEventKind, Modifiers};
+use ftui_core::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ftui_core::geometry::Rect;
 use ftui_render::buffer::Buffer;
 use ftui_render::cell::Cell;
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_widgets::{StatefulWidget, ValidationErrorDisplay, ValidationErrorState, Widget};
 
@@ -211,6 +213,8 @@ pub struct Form {
     /// Set this when the same logical form can move or resize between frames.
     /// Without it the fallback identity is derived from the rendered area.
     accessibility_id: Option<u64>,
+    /// Optional hit ID for registering per-field mouse hit regions during render.
+    hit_id: Option<HitId>,
 }
 
 impl Form {
@@ -231,6 +235,7 @@ impl Form {
             required: vec![false; count],
             disabled: vec![false; count],
             accessibility_id: None,
+            hit_id: None,
         }
     }
 
@@ -372,6 +377,18 @@ impl Form {
         self.accessibility_id = id;
     }
 
+    /// Set a hit ID for registering per-field mouse hit regions during render (builder).
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
+    }
+
+    /// Set or clear the hit ID for per-field mouse hit regions.
+    pub fn set_hit_id(&mut self, id: Option<HitId>) {
+        self.hit_id = id;
+    }
+
     /// Set fixed label width (0 = auto-detect from longest label).
     #[must_use]
     pub fn label_width(mut self, width: u16) -> Self {
@@ -503,6 +520,10 @@ pub struct FormState {
     /// When `true`, another panel owns keyboard focus so this form does not
     /// claim accessibility focus for its active field.
     unfocused: bool,
+    /// Last rendered form area for mouse wheel / hit-testing.
+    last_area: Rect,
+    /// Rendered `(field_index, row_rect, value_rect)` entries for mouse click dispatch.
+    field_rects: Vec<(usize, Rect, Rect)>,
 }
 
 impl FormState {
@@ -747,12 +768,131 @@ impl FormState {
             return false;
         }
 
-        if let Event::Key(key) = event
-            && (key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat)
-        {
-            return self.handle_key(form, key);
+        match event {
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
+            {
+                self.handle_key(form, key)
+            }
+            Event::Paste(paste) => self.handle_paste(form, &paste.text),
+            Event::Mouse(mouse) => self.handle_mouse(form, mouse),
+            _ => false,
+        }
+    }
+
+    fn handle_paste(&mut self, form: &mut Form, text: &str) -> bool {
+        self.sync_text_cursor(form);
+        if form.is_disabled(self.focused) {
+            return false;
+        }
+        let clean: String = text
+            .chars()
+            .map(|c| {
+                if c == '\n' || c == '\r' || c == '\t' {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .filter(|c| !c.is_control())
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some(FormField::Text { value, .. }) = form.fields.get_mut(self.focused) {
+            let before_count = grapheme_count(value);
+            let byte_offset = grapheme_byte_offset(value, self.text_cursor);
+            value.insert_str(byte_offset, &clean);
+            let after_count = grapheme_count(value);
+            self.text_cursor = self
+                .text_cursor
+                .saturating_add(after_count.saturating_sub(before_count))
+                .min(after_count);
+            self.update_dirty(form, self.focused);
+            return true;
         }
         false
+    }
+
+    fn handle_mouse(&mut self, form: &mut Form, mouse: &MouseEvent) -> bool {
+        if self.last_area.is_empty() || !self.last_area.contains(mouse.x, mouse.y) {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self
+                    .field_rects
+                    .iter()
+                    .find(|(_, row_rect, _)| row_rect.contains(mouse.x, mouse.y))
+                    .copied();
+                let Some((field_idx, _, value_rect)) = hit else {
+                    return false;
+                };
+                if form.is_disabled(field_idx) {
+                    return false;
+                }
+                if field_idx != self.focused {
+                    self.mark_touched(self.focused);
+                    self.focused = field_idx;
+                    self.sync_text_cursor(form);
+                }
+                if let Some(field) = form.fields.get_mut(field_idx) {
+                    match field {
+                        FormField::Checkbox { checked, .. } => {
+                            *checked = !*checked;
+                            self.update_dirty(form, field_idx);
+                        }
+                        FormField::Radio {
+                            options, selected, ..
+                        }
+                        | FormField::Select {
+                            options, selected, ..
+                        } => {
+                            if !options.is_empty() && value_rect.contains(mouse.x, mouse.y) {
+                                *selected = (*selected + 1) % options.len();
+                                self.update_dirty(form, field_idx);
+                            }
+                        }
+                        FormField::Text { value, .. } => {
+                            if value_rect.contains(mouse.x, mouse.y) {
+                                let target_col = usize::from(mouse.x - value_rect.x);
+                                let mut col = 0usize;
+                                let mut g_idx = 0usize;
+                                for g in unicode_segmentation::UnicodeSegmentation::graphemes(
+                                    value.as_str(),
+                                    true,
+                                ) {
+                                    let w = grapheme_width(g);
+                                    if col.saturating_add(w) > target_col {
+                                        break;
+                                    }
+                                    col = col.saturating_add(w);
+                                    g_idx += 1;
+                                }
+                                self.text_cursor = g_idx;
+                            }
+                        }
+                        FormField::Number { .. } => {}
+                    }
+                }
+                true
+            }
+            MouseEventKind::ScrollUp => {
+                let prev = self.focused;
+                self.mark_touched(self.focused);
+                self.focus_prev_enabled(form);
+                self.sync_text_cursor(form);
+                self.focused != prev
+            }
+            MouseEventKind::ScrollDown => {
+                let prev = self.focused;
+                self.mark_touched(self.focused);
+                self.focus_next_enabled(form);
+                self.sync_text_cursor(form);
+                self.focused != prev
+            }
+            _ => false,
+        }
     }
 
     fn handle_key(&mut self, form: &mut Form, key: &KeyEvent) -> bool {
@@ -1093,15 +1233,25 @@ impl StatefulWidget for Form {
 
     fn render(&self, area: Rect, frame: &mut Frame, state: &mut Self::State) {
         if area.is_empty() || self.fields.is_empty() {
+            state.last_area = Rect::default();
+            state.field_rects.clear();
             return;
         }
+
+        state.last_area = area;
+        state.field_rects.clear();
 
         // Apply base style
         set_style_area(&mut frame.buffer, area, self.style);
 
+        let is_rtl = frame.text_direction.is_rtl();
         let label_w = self.effective_label_width().min(area.width);
-        let value_x = area.x.saturating_add(label_w);
         let value_width = area.width.saturating_sub(label_w);
+        let (label_col_x, value_x) = if is_rtl {
+            (area.x.saturating_add(value_width), area.x)
+        } else {
+            (area.x, area.x.saturating_add(label_w))
+        };
 
         let visible_rows = area.height as usize;
         state.ensure_error_states(self.fields.len());
@@ -1208,29 +1358,54 @@ impl StatefulWidget for Form {
                 let label_width = display_width(label).min(label_space as usize) as u16;
                 let can_show_required =
                     self.is_required(i) && label_width.saturating_add(2) <= label_space;
-                draw_str(frame, area.x, y, label, label_style, label_space);
-                if can_show_required {
-                    let star_x = area.x.saturating_add(label_width);
-                    draw_str(
-                        frame,
-                        star_x,
-                        y,
-                        " *",
-                        self.required_style,
-                        label_space.saturating_sub(label_width),
-                    );
-                }
-
-                // Draw ": " separator
                 let label_render_width = if can_show_required {
                     label_width.saturating_add(2)
                 } else {
                     label_width
                 };
-                let sep_x = area.x.saturating_add(label_render_width);
-                let sep_width = area.right().saturating_sub(sep_x).min(2);
-                if sep_width > 0 {
-                    draw_str(frame, sep_x, y, ": ", label_style, sep_width);
+
+                if is_rtl {
+                    // RTL layout: value on the left, " :" separator, then right-aligned label.
+                    let label_col_right = label_col_x.saturating_add(label_w).min(area.right());
+                    let text_start = label_col_right.saturating_sub(label_render_width);
+                    let sep_x = text_start.saturating_sub(2).max(label_col_x);
+                    let sep_w = text_start.saturating_sub(sep_x).min(2);
+                    if sep_w > 0 {
+                        draw_str(frame, sep_x, y, " :", label_style, sep_w);
+                    }
+                    if can_show_required {
+                        draw_str(frame, text_start, y, "* ", self.required_style, 2);
+                        draw_str(
+                            frame,
+                            text_start.saturating_add(2),
+                            y,
+                            label,
+                            label_style,
+                            label_width,
+                        );
+                    } else {
+                        draw_str(frame, text_start, y, label, label_style, label_width);
+                    }
+                } else {
+                    draw_str(frame, label_col_x, y, label, label_style, label_space);
+                    if can_show_required {
+                        let star_x = label_col_x.saturating_add(label_width);
+                        draw_str(
+                            frame,
+                            star_x,
+                            y,
+                            " *",
+                            self.required_style,
+                            label_space.saturating_sub(label_width),
+                        );
+                    }
+
+                    // Draw ": " separator
+                    let sep_x = label_col_x.saturating_add(label_render_width);
+                    let sep_width = area.right().saturating_sub(sep_x).min(2);
+                    if sep_width > 0 {
+                        draw_str(frame, sep_x, y, ": ", label_style, sep_width);
+                    }
                 }
 
                 // Draw field value
@@ -1265,6 +1440,13 @@ impl StatefulWidget for Form {
                     focus_for_field,
                     state,
                 );
+
+                let row_rect = Rect::new(area.x, y, area.width, 1);
+                let value_rect = Rect::new(value_x, y, value_width, 1);
+                state.field_rects.push((i, row_rect, value_rect));
+                if let Some(id) = self.hit_id {
+                    frame.register_hit(row_rect, id, HitRegion::Content, i as u64);
+                }
 
                 if let Some(parent) = a11y_root {
                     let bounds = Rect::new(area.x, y, area.width, 1)
@@ -3758,5 +3940,84 @@ mod tests {
             }
             _ => panic!("expected FormField::Number"),
         }
+    }
+
+    #[test]
+    fn form_handles_paste_mouse_clicks_hits_and_rtl_layout() {
+        let mut form = Form::new(vec![
+            FormField::text("Name"),
+            FormField::checkbox("Agree", false),
+            FormField::select("Role", vec!["Admin".into(), "User".into()]),
+        ])
+        .hit_id(HitId::new(33));
+        let mut state = FormState::default();
+        let area = Rect::new(0, 0, 30, 5);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(30, 5, &mut pool);
+        StatefulWidget::render(&form, area, &mut frame, &mut state);
+
+        // Hit regions registered per field row.
+        assert_eq!(
+            frame.hit_test(2, 1),
+            Some((HitId::new(33), HitRegion::Content, 1))
+        );
+
+        // Paste inserts sanitized text into focused text field.
+        let paste = Event::Paste(ftui_core::event::PasteEvent::bracketed("Alice\n\x07Smith"));
+        assert!(state.handle_event(&mut form, &paste));
+        assert_eq!(
+            form.data().get("Name"),
+            Some(&FormValue::Text("Alice Smith".into()))
+        );
+
+        // Click checkbox row focuses and toggles it.
+        let click_checkbox = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            2,
+            1,
+        ));
+        assert!(state.handle_event(&mut form, &click_checkbox));
+        assert_eq!(state.focused, 1);
+        assert_eq!(form.data().get("Agree"), Some(&FormValue::Bool(true)));
+
+        // Click select value area focuses and cycles option.
+        let value_x = state.field_rects[2].2.x;
+        let click_select = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            value_x + 1,
+            2,
+        ));
+        assert!(state.handle_event(&mut form, &click_select));
+        assert_eq!(state.focused, 2);
+        assert_eq!(
+            form.data().get("Role"),
+            Some(&FormValue::Choice {
+                index: 1,
+                label: "User".into()
+            })
+        );
+
+        // Wheel scrolls focus back up.
+        let wheel_up = Event::Mouse(MouseEvent::new(MouseEventKind::ScrollUp, 2, 1));
+        assert!(state.handle_event(&mut form, &wheel_up));
+        assert_eq!(state.focused, 1);
+
+        // RTL mirrors label to the right and value to the left.
+        let mut rtl_frame = Frame::new(30, 5, &mut pool);
+        rtl_frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        StatefulWidget::render(&form, area, &mut rtl_frame, &mut state);
+        let row0: String = (0..30)
+            .map(|x| {
+                rtl_frame
+                    .buffer
+                    .get(x, 0)
+                    .and_then(|c| c.content.as_char())
+                    .unwrap_or(' ')
+            })
+            .collect();
+        assert!(
+            row0.starts_with("Alice Smith") && row0.ends_with("Name"),
+            "RTL form row must place value on left and label on right: {row0:?}"
+        );
     }
 }

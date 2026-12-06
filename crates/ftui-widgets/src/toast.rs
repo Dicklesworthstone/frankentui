@@ -19,13 +19,15 @@
 //!     .duration(Duration::from_secs(3));
 //! ```
 
+use std::cell::{Cell as StdCell, RefCell};
 use web_time::{Duration, Instant};
 
 use crate::{Widget, clear_text_area};
 use ftui_a11y::node::{A11yNodeInfo, A11yRole, LiveRegion};
+use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
 use ftui_core::geometry::Rect;
 use ftui_render::cell::Cell;
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_text::display_width;
 
@@ -821,6 +823,12 @@ pub struct Toast {
     action_style: Style,
     /// Style for the focused action button.
     action_focus_style: Style,
+    /// Optional hit ID for registering toast body and action button hit regions.
+    hit_id: Option<HitId>,
+    /// Last rendered toast bounds for mouse hit-testing.
+    last_area: StdCell<Rect>,
+    /// Last rendered bounds for each action button, indexed by `actions` position.
+    action_rects: RefCell<Vec<Rect>>,
 }
 
 impl Toast {
@@ -840,6 +848,9 @@ impl Toast {
             title_style: Style::default(),
             action_style: Style::default(),
             action_focus_style: Style::default(),
+            hit_id: None,
+            last_area: StdCell::new(Rect::default()),
+            action_rects: RefCell::new(Vec::new()),
         }
     }
 
@@ -856,6 +867,9 @@ impl Toast {
             title_style: Style::default(),
             action_style: Style::default(),
             action_focus_style: Style::default(),
+            hit_id: None,
+            last_area: StdCell::new(Rect::default()),
+            action_rects: RefCell::new(Vec::new()),
         }
     }
 
@@ -1021,6 +1035,22 @@ impl Toast {
         self
     }
 
+    /// Set a hit ID for registering toast body and action button hit regions (builder).
+    ///
+    /// When set, `render()` registers the toast body with `HitRegion::Content` (data `0`)
+    /// and each visible action button with `HitRegion::Button` (data `index + 1`).
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
+    }
+
+    /// Last rendered bounds of this toast (empty if not visible or not yet rendered).
+    #[must_use]
+    pub fn last_area(&self) -> Rect {
+        self.last_area.get()
+    }
+
     /// Disable all animations.
     #[must_use]
     pub fn no_animation(mut self) -> Self {
@@ -1180,6 +1210,44 @@ impl Toast {
         }
     }
 
+    /// Handle a mouse event against the toast's last rendered bounds and action buttons.
+    ///
+    /// Left-clicking an action button invokes [`ToastEvent::Action`] and dismisses the
+    /// toast; left-clicking elsewhere inside a dismissable toast body dismisses it and
+    /// returns [`ToastEvent::Dismissed`].
+    pub fn handle_mouse(&mut self, event: &MouseEvent) -> ToastEvent {
+        if !self.is_visible() || self.state.dismissed {
+            return ToastEvent::None;
+        }
+        if event.kind != MouseEventKind::Down(MouseButton::Left) {
+            return ToastEvent::None;
+        }
+
+        let clicked_action =
+            self.action_rects
+                .borrow()
+                .iter()
+                .enumerate()
+                .find_map(|(idx, rect)| {
+                    (!rect.is_empty() && rect.contains(event.x, event.y)).then_some(idx)
+                });
+        if let Some(idx) = clicked_action
+            && let Some(action) = self.actions.get(idx)
+        {
+            let id = action.id.clone();
+            self.dismiss();
+            return ToastEvent::Action(id);
+        }
+
+        let bounds = self.last_area.get();
+        if !bounds.is_empty() && bounds.contains(event.x, event.y) && self.config.dismissable {
+            self.dismiss();
+            return ToastEvent::Dismissed;
+        }
+
+        ToastEvent::None
+    }
+
     /// Pause the auto-dismiss timer.
     pub fn pause_timer(&mut self) {
         if !self.state.timer_paused {
@@ -1333,6 +1401,8 @@ impl Widget for Toast {
         .entered();
 
         if area.is_empty() {
+            self.last_area.set(Rect::default());
+            self.action_rects.borrow_mut().clear();
             return;
         }
 
@@ -1342,14 +1412,24 @@ impl Widget for Toast {
         let height = area.height.min(content_height);
 
         if width < 3 || height < 3 {
+            self.last_area.set(Rect::default());
+            self.action_rects.borrow_mut().clear();
             return; // Too small to render
         }
 
         let render_area = Rect::new(area.x, area.y, width, height);
 
         if !self.is_visible() {
+            self.last_area.set(Rect::default());
+            self.action_rects.borrow_mut().clear();
             clear_text_area(frame, render_area, Style::default());
             return;
+        }
+
+        self.last_area.set(render_area);
+        self.action_rects.borrow_mut().clear();
+        if let Some(id) = self.hit_id {
+            frame.register_hit(render_area, id, HitRegion::Content, 0);
         }
 
         // A visible toast is a live region independent of visual degradation:
@@ -1557,11 +1637,18 @@ impl Widget for Toast {
                 let button_x = btn_x;
                 btn_x = crate::draw_text_span(frame, btn_x, content_y, &label, btn_style, max_x);
 
+                let button_width =
+                    display_width(&label).min(max_x.saturating_sub(button_x) as usize) as u16;
+                let button_rect = Rect::new(button_x, content_y, button_width, 1);
+                self.action_rects.borrow_mut().push(button_rect);
+                if let Some(id) = self.hit_id
+                    && !button_rect.is_empty()
+                {
+                    frame.register_hit(button_rect, id, HitRegion::Button, (idx as u64) + 1);
+                }
+
                 if let Some(parent) = a11y_root {
-                    let button_width =
-                        display_width(&label).min(max_x.saturating_sub(button_x) as usize) as u16;
-                    let bounds = Rect::new(button_x, content_y, button_width, 1)
-                        .intersection(&frame.buffer.current_scissor());
+                    let bounds = button_rect.intersection(&frame.buffer.current_scissor());
                     if !bounds.is_empty() {
                         let mut node = A11yNodeInfo::new(
                             self.accessibility_action_id(parent, idx),
@@ -3379,5 +3466,50 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn mouse_click_invokes_action_button_or_dismisses_toast_and_registers_hits() {
+        let mut toast = Toast::new("Connection failed")
+            .title("Error")
+            .action(ToastAction::new("Retry", "retry"))
+            .action(ToastAction::new("Ignore", "ignore"))
+            .hit_id(HitId::new(55))
+            .no_animation();
+        let area = Rect::new(4, 2, 30, 6);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(40, 12, &mut pool);
+        toast.render(area, &mut frame);
+
+        // Action row sits at y = area.y + 3 (border + title + message).
+        let retry_x = area.x + 2;
+        let action_y = area.y + 3;
+        assert_eq!(
+            frame.hit_test(retry_x, action_y),
+            Some((HitId::new(55), HitRegion::Button, 1))
+        );
+        assert_eq!(
+            frame.hit_test(area.x + 1, area.y + 1),
+            Some((HitId::new(55), HitRegion::Content, 0))
+        );
+
+        let click_retry =
+            MouseEvent::new(MouseEventKind::Down(MouseButton::Left), retry_x, action_y);
+        assert_eq!(
+            toast.handle_mouse(&click_retry),
+            ToastEvent::Action("retry".to_string())
+        );
+        assert!(toast.state.dismissed);
+
+        // Body click on a dismissable toast dismisses it.
+        let mut body_toast = Toast::new("Saved").no_animation();
+        body_toast.render(area, &mut frame);
+        let click_body = MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            area.x + 2,
+            area.y + 1,
+        );
+        assert_eq!(body_toast.handle_mouse(&click_body), ToastEvent::Dismissed);
+        assert!(body_toast.state.dismissed);
     }
 }

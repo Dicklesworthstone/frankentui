@@ -18,9 +18,9 @@
 use std::collections::HashSet;
 
 use crate::{StatefulWidget, Widget, draw_text_span};
-use ftui_core::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+use ftui_core::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use ftui_core::geometry::Rect;
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 
 /// A classified JSON token for rendering.
@@ -112,6 +112,8 @@ pub struct JsonViewState {
     pub scroll: usize,
     /// Foldable path per visible line, cached on render for `handle_event`.
     visible_paths: Vec<Option<JsonPath>>,
+    /// Last rendered area, cached on render for mouse hit-testing.
+    last_area: Rect,
 }
 
 impl JsonViewState {
@@ -166,51 +168,87 @@ impl JsonViewState {
         self.folded.len()
     }
 
-    /// Handle a key event against the last rendered layout: `Enter`/`Space`
-    /// toggle the node on the cursor line (no-op on a leaf), `Up`/`Down` move
-    /// the cursor, `PageUp`/`PageDown` move by ten, `Home`/`End` jump to the
-    /// ends. Returns whether the state changed. Requires a prior render to have
+    /// Handle a key or mouse event against the last rendered layout:
+    /// - `Enter`/`Space`: toggle the node on the cursor line (no-op on a leaf)
+    /// - `Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`: move the cursor
+    /// - Left-click inside the rendered area: move cursor to the clicked row
+    ///   and toggle its fold state if foldable
+    /// - Mouse wheel up/down inside the rendered area: scroll the cursor by 3 rows
+    ///
+    /// Returns whether the state changed. Requires a prior render to have
     /// cached the visible layout.
     pub fn handle_event(&mut self, event: &Event) -> bool {
-        let Event::Key(KeyEvent { code, kind, .. }) = event else {
-            return false;
-        };
-        if *kind == KeyEventKind::Release {
-            return false;
-        }
         let count = self.visible_paths.len();
         if count == 0 {
             return false;
         }
         let last = count - 1;
-        match code {
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(Some(path)) = self.visible_paths.get(self.cursor_line) {
-                    let path = path.clone();
-                    self.toggle(&path);
-                    true
-                } else {
-                    false
+        match event {
+            Event::Mouse(mouse) => {
+                if self.last_area.is_empty() || !self.last_area.contains(mouse.x, mouse.y) {
+                    return false;
+                }
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let row = usize::from(mouse.y - self.last_area.y);
+                        let idx = self.scroll.saturating_add(row);
+                        if idx >= count {
+                            return false;
+                        }
+                        let moved = self.set_cursor(idx);
+                        if let Some(Some(path)) = self.visible_paths.get(idx) {
+                            let path = path.clone();
+                            self.toggle(&path);
+                            return true;
+                        }
+                        moved
+                    }
+                    MouseEventKind::ScrollUp => {
+                        let next = self.cursor_line.saturating_sub(3);
+                        self.set_cursor(next)
+                    }
+                    MouseEventKind::ScrollDown => {
+                        let next = (self.cursor_line + 3).min(last);
+                        self.set_cursor(next)
+                    }
+                    _ => false,
                 }
             }
-            KeyCode::Up => {
-                let next = self.cursor_line.saturating_sub(1);
-                self.set_cursor(next)
+            Event::Key(KeyEvent { code, kind, .. }) => {
+                if *kind == KeyEventKind::Release {
+                    return false;
+                }
+                match code {
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(Some(path)) = self.visible_paths.get(self.cursor_line) {
+                            let path = path.clone();
+                            self.toggle(&path);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    KeyCode::Up => {
+                        let next = self.cursor_line.saturating_sub(1);
+                        self.set_cursor(next)
+                    }
+                    KeyCode::Down => {
+                        let next = (self.cursor_line + 1).min(last);
+                        self.set_cursor(next)
+                    }
+                    KeyCode::PageUp => {
+                        let next = self.cursor_line.saturating_sub(10);
+                        self.set_cursor(next)
+                    }
+                    KeyCode::PageDown => {
+                        let next = (self.cursor_line + 10).min(last);
+                        self.set_cursor(next)
+                    }
+                    KeyCode::Home => self.set_cursor(0),
+                    KeyCode::End => self.set_cursor(last),
+                    _ => false,
+                }
             }
-            KeyCode::Down => {
-                let next = (self.cursor_line + 1).min(last);
-                self.set_cursor(next)
-            }
-            KeyCode::PageUp => {
-                let next = self.cursor_line.saturating_sub(10);
-                self.set_cursor(next)
-            }
-            KeyCode::PageDown => {
-                let next = (self.cursor_line + 10).min(last);
-                self.set_cursor(next)
-            }
-            KeyCode::Home => self.set_cursor(0),
-            KeyCode::End => self.set_cursor(last),
             _ => false,
         }
     }
@@ -237,6 +275,7 @@ pub struct JsonView {
     punct_style: Style,
     error_style: Style,
     cursor_style: Style,
+    hit_id: Option<HitId>,
 }
 
 impl Default for JsonView {
@@ -259,6 +298,7 @@ impl JsonView {
             punct_style: Style::default(),
             error_style: Style::default(),
             cursor_style: Style::new().reverse(),
+            hit_id: None,
         }
     }
 
@@ -316,6 +356,13 @@ impl JsonView {
     #[must_use]
     pub fn with_cursor_style(mut self, style: Style) -> Self {
         self.cursor_style = style;
+        self
+    }
+
+    /// Set a hit ID for registering per-row mouse hit regions during render.
+    #[must_use]
+    pub fn with_hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
         self
     }
 
@@ -853,6 +900,14 @@ impl Widget for JsonView {
                     x = draw_text_span(frame, x, y, text, Style::default(), max_x);
                 }
             }
+            if let Some(id) = self.hit_id {
+                frame.register_hit(
+                    Rect::new(area.x, y, area.width, 1),
+                    id,
+                    HitRegion::Content,
+                    row_idx as u64,
+                );
+            }
         }
 
         if frame.a11y_enabled() {
@@ -951,14 +1006,17 @@ impl StatefulWidget for JsonView {
 
     fn render(&self, area: Rect, frame: &mut Frame, state: &mut JsonViewState) {
         if area.width == 0 || area.height == 0 {
+            state.last_area = Rect::default();
             return;
         }
         let deg = frame.buffer.degradation;
         frame.buffer.fill(area, ftui_render::cell::Cell::default());
         if !deg.render_content() {
             state.visible_paths.clear();
+            state.last_area = Rect::default();
             return;
         }
+        state.last_area = area;
 
         #[cfg(feature = "tracing")]
         let _span = tracing::debug_span!(
@@ -1024,6 +1082,14 @@ impl StatefulWidget for JsonView {
                 idx == state.cursor_line,
                 deg.apply_styling(),
             );
+            if let Some(id) = self.hit_id {
+                frame.register_hit(
+                    Rect::new(area.x, y, area.width, 1),
+                    id,
+                    HitRegion::Content,
+                    idx as u64,
+                );
+            }
         }
 
         if frame.a11y_enabled() {
@@ -2028,5 +2094,38 @@ mod tests {
             })
             .expect("sibling 'b' after empty object must get its own JsonPath [Key(\"b\")]");
         assert!(b_line.foldable);
+    }
+
+    #[test]
+    fn mouse_click_folds_scrolls_and_registers_hits() {
+        let view = JsonView::new(r#"{"a": {"x": 1, "y": 2}, "b": 3}"#).with_hit_id(HitId::new(66));
+        let mut state = JsonViewState::new();
+        let area = Rect::new(2, 1, 30, 8);
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(40, 12, &mut pool);
+        StatefulWidget::render(&view, area, &mut frame, &mut state);
+
+        // Row 1 is `"a": {` (foldable).
+        assert_eq!(
+            frame.hit_test(area.x + 2, area.y + 1),
+            Some((HitId::new(66), HitRegion::Content, 1))
+        );
+        let click_a = Event::Mouse(ftui_core::event::MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            area.x + 2,
+            area.y + 1,
+        ));
+        assert!(state.handle_event(&click_a));
+        assert_eq!(state.cursor_line, 1);
+        assert!(state.is_folded(&vec![JsonPathSegment::Key("a".into())]));
+
+        // Wheel scrolls cursor.
+        let scroll_down = Event::Mouse(ftui_core::event::MouseEvent::new(
+            MouseEventKind::ScrollDown,
+            area.x + 2,
+            area.y + 1,
+        ));
+        assert!(state.handle_event(&scroll_down));
+        assert!(state.cursor_line > 1);
     }
 }

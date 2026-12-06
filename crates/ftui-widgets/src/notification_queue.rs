@@ -32,11 +32,12 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use web_time::{Duration, Instant};
 
+use ftui_core::event::MouseEvent;
 use ftui_core::geometry::Rect;
 use ftui_render::frame::Frame;
 
 use crate::Widget;
-use crate::toast::{Toast, ToastId, ToastPosition};
+use crate::toast::{Toast, ToastEvent, ToastId, ToastPosition};
 
 /// Priority level for notifications.
 ///
@@ -369,6 +370,23 @@ impl NotificationQueue {
         }
         self.stats.user_dismissed += dismissed_visible + self.queue.len() as u64;
         self.queue.clear();
+    }
+
+    /// Route a mouse event to the topmost rendered visible toast that contains the pointer.
+    ///
+    /// Returns `Some((toast_id, event))` if a toast action button was clicked or a
+    /// dismissable toast body was clicked, updating `user_dismissed` statistics.
+    pub fn handle_mouse(&mut self, event: &MouseEvent) -> Option<(ToastId, ToastEvent)> {
+        for toast in self.visible.iter_mut().rev() {
+            let outcome = toast.handle_mouse(event);
+            if outcome != ToastEvent::None {
+                if matches!(outcome, ToastEvent::Dismissed | ToastEvent::Action(_)) {
+                    self.stats.user_dismissed += 1;
+                }
+                return Some((toast.id, outcome));
+            }
+        }
+        None
     }
 
     /// Process a time tick, handling expiry and promotion.

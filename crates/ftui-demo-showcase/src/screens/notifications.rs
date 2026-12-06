@@ -22,7 +22,7 @@ use ftui_widgets::notification_queue::{
     NotificationPriority, NotificationQueue, NotificationStack, QueueConfig,
 };
 use ftui_widgets::paragraph::Paragraph;
-use ftui_widgets::toast::{Toast, ToastAction, ToastIcon, ToastPosition, ToastStyle};
+use ftui_widgets::toast::{Toast, ToastAction, ToastEvent, ToastIcon, ToastPosition, ToastStyle};
 
 use super::{HelpEntry, Screen};
 use crate::theme;
@@ -144,8 +144,16 @@ impl Notifications {
                             _ => self.push_urgent(),
                         }
                     } else if notifications.contains(mouse.x, mouse.y) {
-                        // Click notification panel: dismiss all
-                        self.queue.dismiss_all();
+                        // Click a specific toast action or body; click empty background to dismiss all.
+                        match self.queue.handle_mouse(mouse) {
+                            Some((_, ToastEvent::Action(action_id))) => {
+                                self.last_action = Some(action_id);
+                            }
+                            Some((_, ToastEvent::Dismissed)) => {}
+                            _ => {
+                                self.queue.dismiss_all();
+                            }
+                        }
                     }
                 }
                 MouseEventKind::ScrollUp
@@ -635,6 +643,39 @@ mod tests {
         assert!(
             bindings.iter().any(|h| h.key == "Scroll"),
             "missing Scroll keybinding"
+        );
+    }
+
+    #[test]
+    fn mouse_click_toast_action_records_last_action_without_dismissing_siblings() {
+        use super::Screen;
+        let mut screen = Notifications::new();
+        screen.push_error();
+        screen.push_success();
+        screen.tick(1);
+        assert_eq!(screen.queue.visible().len(), 2);
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(100, 30, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 100, 30));
+
+        // First visible toast is the High-priority Error toast with a [Retry] button.
+        let error_bounds = screen.queue.visible()[0].last_area();
+        assert!(!error_bounds.is_empty());
+        let click_action = Event::Mouse(ftui_core::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            x: error_bounds.x + 2,
+            y: error_bounds.y + 3,
+            pixel: None,
+            modifiers: ftui_core::event::Modifiers::NONE,
+        });
+        screen.update(&click_action);
+
+        assert_eq!(screen.last_action.as_deref(), Some("retry"));
+        assert!(screen.queue.visible()[0].state.dismissed);
+        assert!(
+            !screen.queue.visible()[1].state.dismissed,
+            "clicking one toast must not dismiss its sibling"
         );
     }
 }
