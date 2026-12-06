@@ -452,24 +452,37 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
         let (thumb_offset, thumb_size) = state.calc_thumb_geometry(track_len);
 
         // Symbols
+        let mirror_rtl_arrow = |sym: &'a str| -> &'a str {
+            match sym {
+                "◄" => "►",
+                "►" => "◄",
+                "←" => "→",
+                "→" => "←",
+                "<" => ">",
+                ">" => "<",
+                "◀" => "▶",
+                "▶" => "◀",
+                "«" => "»",
+                "»" => "«",
+                other => other,
+            }
+        };
         let track_char = self
             .track_symbol
             .unwrap_or(if is_vertical { "│" } else { "─" });
         let thumb_char = self.thumb_symbol.unwrap_or("█");
-        let begin_char = self.begin_symbol.unwrap_or(if is_vertical {
-            "▲"
-        } else if rtl_horizontal {
-            "►"
+        let begin_char = if rtl_horizontal {
+            self.begin_symbol.map(mirror_rtl_arrow).unwrap_or("►")
         } else {
-            "◄"
-        });
-        let end_char = self.end_symbol.unwrap_or(if is_vertical {
-            "▼"
-        } else if rtl_horizontal {
-            "◄"
+            self.begin_symbol
+                .unwrap_or(if is_vertical { "▲" } else { "◄" })
+        };
+        let end_char = if rtl_horizontal {
+            self.end_symbol.map(mirror_rtl_arrow).unwrap_or("◄")
         } else {
-            "►"
-        });
+            self.end_symbol
+                .unwrap_or(if is_vertical { "▼" } else { "►" })
+        };
 
         // Update track layout for mouse interaction fallback
         let max_w = display_width(track_char)
@@ -1209,5 +1222,24 @@ mod tests {
             MouseResult::Scrolled
         );
         assert_eq!(state.position, 80);
+
+        // With explicit LTR arrow buttons, RTL mirrors them so arrows still point outward.
+        let sb_btn = Scrollbar::new(ScrollbarOrientation::HorizontalBottom).symbols(
+            "─",
+            "█",
+            Some("◄"),
+            Some("►"),
+        );
+        let mut btn_frame = Frame::new(10, 1, &mut pool);
+        btn_frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        StatefulWidget::render(&sb_btn, Rect::new(0, 0, 10, 1), &mut btn_frame, &mut state);
+        assert_eq!(
+            btn_frame.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('◄')
+        );
+        assert_eq!(
+            btn_frame.buffer.get(9, 0).unwrap().content.as_char(),
+            Some('►')
+        );
     }
 }

@@ -1426,12 +1426,6 @@ impl Widget for Toast {
             return;
         }
 
-        self.last_area.set(render_area);
-        self.action_rects.borrow_mut().clear();
-        if let Some(id) = self.hit_id {
-            frame.register_hit(render_area, id, HitRegion::Content, 0);
-        }
-
         // A visible toast is a live region independent of visual degradation:
         // reduced rendering must not make an error or notification disappear
         // from assistive output. Stable ToastId-derived IDs keep animation and
@@ -1455,7 +1449,15 @@ impl Widget for Toast {
 
         let deg = frame.buffer.degradation;
         if !deg.render_content() {
+            self.last_area.set(Rect::default());
+            self.action_rects.borrow_mut().clear();
             return;
+        }
+
+        self.last_area.set(render_area);
+        self.action_rects.borrow_mut().clear();
+        if let Some(id) = self.hit_id {
+            frame.register_hit(render_area, id, HitRegion::Content, 0);
         }
 
         let base_style = if deg.apply_styling() {
@@ -1689,16 +1691,17 @@ impl Widget for Toast {
                         .min(usize::from(btn_right.saturating_sub(content_x)))
                         as u16;
                     let x = btn_right.saturating_sub(w);
-                    crate::draw_text_span(frame, x, content_y, &label, btn_style, btn_right);
+                    let end_x =
+                        crate::draw_text_span(frame, x, content_y, &label, btn_style, btn_right);
                     btn_right = x;
-                    (x, w)
+                    (x, end_x.saturating_sub(x))
                 } else {
                     let max_x = content_right;
                     let x = btn_x;
-                    btn_x =
+                    let end_x =
                         crate::draw_text_span(frame, btn_x, content_y, &label, btn_style, max_x);
-                    let w = display_width(&label).min(max_x.saturating_sub(x) as usize) as u16;
-                    (x, w)
+                    btn_x = end_x;
+                    (x, end_x.saturating_sub(x))
                 };
 
                 let button_rect = Rect::new(button_x, content_y, button_width, 1);
@@ -3638,6 +3641,21 @@ mod tests {
         assert_eq!(
             toast.handle_mouse(&click),
             ToastEvent::Action("undo".to_string())
+        );
+
+        // At Skeleton degradation, render clears last_area so invisible toast isn't clickable.
+        let mut skel_toast = Toast::new("Hidden").no_animation();
+        let mut skel_frame = Frame::new(20, 5, &mut pool);
+        skel_frame.buffer.degradation = ftui_render::budget::DegradationLevel::Skeleton;
+        skel_toast.render(area, &mut skel_frame);
+        assert!(skel_toast.last_area().is_empty());
+        assert_eq!(
+            skel_toast.handle_mouse(&MouseEvent::new(
+                MouseEventKind::Down(MouseButton::Left),
+                1,
+                1
+            )),
+            ToastEvent::None
         );
     }
 }

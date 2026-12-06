@@ -651,10 +651,12 @@ impl Tree {
                     } else {
                         ("    ", Style::default())
                     };
-                    let seg_start = right_edge.saturating_sub(seg_w);
-                    if seg_start >= area.x {
-                        draw_text_span(frame, seg_start, y, guide, g_style, right_edge);
+                    if right_edge.saturating_sub(area.x) < seg_w {
+                        right_edge = area.x;
+                        break;
                     }
+                    let seg_start = right_edge - seg_w;
+                    draw_text_span(frame, seg_start, y, guide, g_style, right_edge);
                     right_edge = seg_start;
                 }
             }
@@ -3024,6 +3026,16 @@ mod tests {
             row_str(2).ends_with("last ──┘"),
             "row 2 must mirror last guide: {:?}",
             row_str(2)
+        );
+
+        // Narrow RTL width at area.x == 0 must not emit a misaligned truncated guide prefix.
+        let mut narrow = Frame::new(2, 3, &mut pool);
+        narrow.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        tree.render(Rect::new(0, 0, 2, 3), &mut narrow);
+        assert_ne!(
+            narrow.buffer.get(1, 1).and_then(|c| c.content.as_char()),
+            Some('─'),
+            "narrow RTL tree at x=0 must not draw truncated guide prefix"
         );
     }
 }

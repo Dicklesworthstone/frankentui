@@ -251,6 +251,9 @@ impl RunnerCore {
     /// Enable or disable deterministic gesture recognition (`Model::on_gesture`)
     /// driven by queued events and the deterministic runner clock.
     pub fn set_gestures_enabled(&mut self, enabled: bool) {
+        if self.gestures_enabled == enabled {
+            return;
+        }
         self.gestures_enabled = enabled;
         self.inner
             .set_gestures(enabled.then(ftui_core::gesture::GestureConfig::default));

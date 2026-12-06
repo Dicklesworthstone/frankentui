@@ -145,14 +145,20 @@ impl Notifications {
                         }
                     } else if notifications.contains(mouse.x, mouse.y) {
                         // Click a specific toast action or body; click empty background to dismiss all.
+                        let clicked_toast = self
+                            .queue
+                            .visible()
+                            .iter()
+                            .any(|t| t.last_area().contains(mouse.x, mouse.y));
                         match self.queue.handle_mouse(mouse) {
                             Some((_, ToastEvent::Action(action_id))) => {
                                 self.last_action = Some(action_id);
                             }
                             Some((_, ToastEvent::Dismissed)) => {}
-                            _ => {
+                            _ if !clicked_toast => {
                                 self.queue.dismiss_all();
                             }
+                            _ => {}
                         }
                     }
                 }

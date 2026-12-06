@@ -406,6 +406,7 @@ See `docs/telemetry.md` for integration patterns and trace‑parent attachment.
 | `ftui` | `shaping` | OpenType/HarfBuzz complex script shaping via `ftui-text/shaping` |
 | `ftui` | `caps-probe` | Runtime terminal capability probing (DA/OSC queries) via `ftui-core/caps-probe` |
 | `ftui` | `serde` | Keymap (`KeyMap`) and theme (`Theme`) serde serialization via `ftui-core/serde` and `ftui-style/serde` |
+| `ftui` | `simd` | Portable SIMD acceleration paths via `ftui-core/simd` |
 | `ftui` | `regex-search` | Regular-expression search mode in `LogViewer` via `ftui-widgets/regex-search` |
 | `ftui` | `debug-overlay` | Widget bounding-box and hit-region debug overlay via `ftui-widgets/debug-overlay` |
 | `ftui` | `hamt` | Persistent HAMT snapshots for O(1) undo/redo via `ftui-runtime/hamt` |
@@ -1019,7 +1020,7 @@ log-odds = Σ log BF_i
 P = 1 / (1 + exp(−log-odds))   →   upgrade when P ≥ 0.8
 ```
 
-In code: `ftui_core::caps_probe::CapabilityLedger` with weights, threshold $P \ge 0.8$, upgrade-only refinement (`refine_from_ledgers`), evidence event `capability_decision` per capability at startup, feature `caps-probe` (enabled by the showcase; consumers enable it on `ftui-core`), and the probe preconditions (currently: native backend, stdin is a TTY, color depth Ansi256 for the truecolor probe; G05 extends to DECRPM 2026 on all non-mux terminals).
+In code: `ftui_core::caps_probe::CapabilityLedger` with weights, threshold $P \ge 0.8$, upgrade-only refinement (`refine_from_ledgers`), evidence event `capability_decision` per capability at startup, feature `caps-probe` (enabled by the showcase and forwarded by `ftui`; consumers can enable it on `ftui` or `ftui-core`), and the probe preconditions (currently: native backend, stdin is a TTY, color depth Ansi256 for the truecolor probe; G05 extends to DECRPM 2026 on all non-mux terminals).
 
 | Constant | Value | Description |
 |----------|-------|-------------|

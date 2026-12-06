@@ -1622,6 +1622,7 @@ impl TextArea {
     /// Select all.
     pub fn select_all(&mut self) {
         self.editor.select_all();
+        self.ensure_cursor_visible();
     }
 
     /// Clear selection.
@@ -2188,8 +2189,22 @@ impl Widget for TextArea {
             let (anchor_line, anchor_vrow) = self.scroll_anchor.get();
             if anchor_line > max_line {
                 self.scroll_anchor.set((max_line, 0));
-            } else if !self.soft_wrap && anchor_vrow != 0 {
-                self.scroll_anchor.set((anchor_line, 0));
+            } else if !self.soft_wrap {
+                if anchor_vrow != 0 {
+                    self.scroll_anchor.set((anchor_line, 0));
+                }
+            } else {
+                let line_text = self
+                    .editor
+                    .rope()
+                    .line(anchor_line)
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
+                let line_text = line_text.trim_end_matches(['\n', '\r']);
+                let max_vrow =
+                    Self::measure_wrap_count(line_text, text_area_w.max(1)).saturating_sub(1);
+                if anchor_vrow > max_vrow {
+                    self.scroll_anchor.set((anchor_line, max_vrow));
+                }
             }
         }
 
@@ -4390,5 +4405,26 @@ mod tests {
         let down = Event::Mouse(MouseEvent::new(MouseEventKind::ScrollDown, 1, 0));
         assert!(wrapped.handle_event(&down));
         assert_eq!(wrapped.scroll_anchor.get(), (0, 3));
+
+        // Widening the viewport while manual_scroll is active clamps anchor_vrow so
+        // the line still renders instead of skipping past all wrapped slices.
+        drop(wframe);
+        let wide_area = Rect::new(0, 0, 60, 2);
+        let mut wide_frame = Frame::new(60, 2, &mut pool);
+        Widget::render(&wrapped, wide_area, &mut wide_frame);
+        assert_eq!(wrapped.scroll_anchor.get(), (0, 0));
+        assert_eq!(
+            wide_frame.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('a')
+        );
+
+        // select_all() clears manual_scroll so viewport returns to cursor.
+        drop(wide_frame);
+        let mut wframe2 = Frame::new(10, 2, &mut pool);
+        Widget::render(&wrapped, wrap_area, &mut wframe2);
+        assert!(wrapped.handle_event(&down));
+        assert!(wrapped.manual_scroll.get());
+        wrapped.select_all();
+        assert!(!wrapped.manual_scroll.get());
     }
 }

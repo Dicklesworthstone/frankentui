@@ -428,9 +428,8 @@ impl ShapedLineLayout {
 // Helper functions
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 struct ClusterGlyphMetrics {
-    byte_start: u32,
     x_advance_subcell: i32,
     first_y_offset_subcell: i32,
 }
@@ -451,7 +450,6 @@ fn cluster_glyph_metrics(run: &ShapedRun) -> Vec<ClusterGlyphMetrics> {
         }
 
         metrics.push(ClusterGlyphMetrics {
-            byte_start: cluster,
             x_advance_subcell,
             first_y_offset_subcell,
         });

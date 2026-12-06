@@ -1636,13 +1636,6 @@ impl<'t> RenderState<'t> {
 
         self.prepare_inline_content();
 
-        if self.in_kbd {
-            self.kbd_buffer.push_str(text);
-            return;
-        }
-
-        let style = self.current_style();
-        let link = self.current_link();
         let content = if self.in_sub {
             to_unicode_subscript(text)
         } else if self.in_sup {
@@ -1650,6 +1643,14 @@ impl<'t> RenderState<'t> {
         } else {
             text.to_string()
         };
+
+        if self.in_kbd {
+            self.kbd_buffer.push_str(&content);
+            return;
+        }
+
+        let style = self.current_style();
+        let link = self.current_link();
 
         let mut span = match style {
             Some(s) => Span::styled(content, s),
@@ -4196,6 +4197,11 @@ The time complexity is **O(2^n)** which can be improved with memoization."#;
         assert!(
             unclosed_nested_kbd.contains("[Ctrl ]") && unclosed_nested_kbd.contains("[C]"),
             "unclosed <kbd> before nested <kbd> must not drop buffered text: {unclosed_nested_kbd:?}"
+        );
+        let sub_in_kbd = plain(&renderer.render("<kbd>x<sub>2</sub></kbd>"));
+        assert!(
+            sub_in_kbd.contains("[x₂]"),
+            "split <sub> inside <kbd> must apply subscript conversion: {sub_in_kbd:?}"
         );
     }
 }

@@ -270,6 +270,9 @@ impl Spring {
             }
 
             let next_remaining = remaining - step_dt;
+            if next_remaining <= 0.0 {
+                break;
+            }
             if next_remaining >= remaining || steps >= MAX_SUBSTEPS {
                 if self.damping > 0.0 && self.stiffness > 0.0 {
                     self.position = self.target;
@@ -1153,6 +1156,19 @@ mod tests {
         assert!(spring.is_complete());
         assert!((spring.position() - 1.0).abs() < f64::EPSILON);
         assert!(spring.velocity().is_finite());
+    }
+
+    #[test]
+    fn spring_advance_exact_max_substeps_does_not_force_snap_to_rest() {
+        // Lightly damped spring is still oscillating after 4096 * 4ms = 16.384s.
+        let mut spring = Spring::new(0.0, 1.0)
+            .with_stiffness(100.0)
+            .with_damping(0.05);
+        spring.advance(Duration::from_millis(16_382));
+        assert!(
+            !spring.is_at_rest(),
+            "exact MAX_SUBSTEPS advance with zero truncated time must not spuriously snap to rest"
+        );
     }
 }
 

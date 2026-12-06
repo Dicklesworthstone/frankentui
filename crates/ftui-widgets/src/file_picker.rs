@@ -610,16 +610,20 @@ impl StatefulWidget for FilePicker {
 
         let entries_y = area.y.saturating_add(if self.show_header { 1 } else { 0 });
         let visible_rows = area.bottom().saturating_sub(entries_y) as usize;
-        state.last_area = area;
-        state.last_entries_y = entries_y;
-        state.last_visible_rows = visible_rows;
         state.adjust_scroll(visible_rows);
         self.emit_accessibility(area, entries_y, visible_rows, frame, state);
 
         let deg = frame.buffer.degradation;
         if !deg.render_content() {
+            state.last_area = Rect::default();
+            state.last_entries_y = 0;
+            state.last_visible_rows = 0;
             return;
         }
+
+        state.last_area = area;
+        state.last_entries_y = entries_y;
+        state.last_visible_rows = visible_rows;
 
         clear_text_area(frame, area, Style::default());
 
@@ -707,22 +711,42 @@ impl StatefulWidget for FilePicker {
             clear_text_row(frame, Rect::new(area.x, y, area.width, 1), style);
 
             if is_rtl {
-                let cursor_col = area.right().saturating_sub(2);
-                if is_cursor && cursor_col >= area.x {
-                    draw_text_span(frame, cursor_col, y, " <", cursor_style, area.right());
+                if area.width == 1 {
+                    if is_cursor {
+                        draw_text_span(frame, area.x, y, "<", cursor_style, area.right());
+                    }
+                } else {
+                    let cursor_col = area.right().saturating_sub(2);
+                    if is_cursor && cursor_col >= area.x {
+                        draw_text_span(frame, cursor_col, y, " <", cursor_style, area.right());
+                    }
+                    let mut right_edge = cursor_col.max(area.x);
+                    let rtl_prefix: std::borrow::Cow<'_, str> = if !prefix.is_empty()
+                        && prefix.ends_with(' ')
+                        && !prefix.starts_with(' ')
+                    {
+                        let trimmed = prefix.trim_end_matches(' ');
+                        if trimmed.is_empty() {
+                            std::borrow::Cow::Borrowed(prefix)
+                        } else {
+                            let spaces = &prefix[trimmed.len()..];
+                            std::borrow::Cow::Owned(format!("{spaces}{trimmed}"))
+                        }
+                    } else {
+                        std::borrow::Cow::Borrowed(prefix)
+                    };
+                    let prefix_w = ftui_text::display_width(&rtl_prefix)
+                        .min(usize::from(right_edge.saturating_sub(area.x)))
+                        as u16;
+                    let prefix_x = right_edge.saturating_sub(prefix_w);
+                    draw_text_span(frame, prefix_x, y, &rtl_prefix, style, right_edge);
+                    right_edge = prefix_x;
+                    let name_w = ftui_text::display_width(&entry.name)
+                        .min(usize::from(right_edge.saturating_sub(area.x)))
+                        as u16;
+                    let name_x = right_edge.saturating_sub(name_w);
+                    draw_text_span(frame, name_x, y, &entry.name, style, right_edge);
                 }
-                let mut right_edge = cursor_col.max(area.x);
-                let prefix_w = ftui_text::display_width(prefix)
-                    .min(usize::from(right_edge.saturating_sub(area.x)))
-                    as u16;
-                let prefix_x = right_edge.saturating_sub(prefix_w);
-                draw_text_span(frame, prefix_x, y, prefix, style, right_edge);
-                right_edge = prefix_x;
-                let name_w = ftui_text::display_width(&entry.name)
-                    .min(usize::from(right_edge.saturating_sub(area.x)))
-                    as u16;
-                let name_x = right_edge.saturating_sub(name_w);
-                draw_text_span(frame, name_x, y, &entry.name, style, right_edge);
             } else {
                 // Draw cursor indicator
                 let mut x = area.x;
@@ -1603,6 +1627,52 @@ mod tests {
             lines[1].ends_with("notes.txt   <"),
             "selected entry row must place cursor on right: {:?}",
             lines[1]
+        );
+
+        // Directory prefix mirrors trailing space so it doesn't glue to name in RTL.
+        let mut dir_state = FilePickerState::new(
+            PathBuf::from("/tmp"),
+            vec![DirEntry::dir("docs", "/tmp/docs")],
+        );
+        let mut dir_frame = Frame::new(20, 3, &mut pool);
+        dir_frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        picker.render(area, &mut dir_frame, &mut dir_state);
+        // "docs" occupies cols 11..15, mirrored leading space at col 15,
+        // 2-cell "📁" grapheme at cols 16..18, and " <" at cols 18..20.
+        assert_eq!(
+            dir_frame.buffer.get(14, 1).unwrap().content.as_char(),
+            Some('s')
+        );
+        assert_eq!(
+            dir_frame.buffer.get(15, 1).unwrap().content.as_char(),
+            Some(' ')
+        );
+        let icon_id = dir_frame
+            .buffer
+            .get(16, 1)
+            .unwrap()
+            .content
+            .grapheme_id()
+            .expect("folder icon should sit at col 16");
+        assert_eq!(dir_frame.pool.get(icon_id), Some("📁"));
+        assert_eq!(
+            dir_frame.buffer.get(18, 1).unwrap().content.as_char(),
+            Some(' ')
+        );
+        assert_eq!(
+            dir_frame.buffer.get(19, 1).unwrap().content.as_char(),
+            Some('<')
+        );
+
+        // Width-1 RTL row still renders '<' cursor marker.
+        let mut w1_frame = Frame::new(1, 2, &mut pool);
+        w1_frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        picker
+            .show_header(false)
+            .render(Rect::new(0, 0, 1, 2), &mut w1_frame, &mut dir_state);
+        assert_eq!(
+            w1_frame.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('<')
         );
     }
 }

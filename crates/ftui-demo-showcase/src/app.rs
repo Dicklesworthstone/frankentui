@@ -2864,12 +2864,13 @@ impl AppAction {
     }
 }
 
-fn default_app_keymap() -> (KeyMap<AppAction>, ContextId, ContextId) {
+fn default_app_keymap() -> (KeyMap<AppAction>, ContextId, ContextId, ContextId) {
     let mut map = KeyMap::with_config(
         KeyMapConfig::default().with_esc(SequenceConfig::default().disable_sequences()),
     );
     let text_input_ctx = map.context("text_input");
     let screen_owns_key_ctx = map.context("screen_owns_key");
+    let screen_owns_help_ctx = map.context("screen_owns_help");
 
     for (chord, action) in [
         ("q", AppAction::Quit),
@@ -2932,7 +2933,7 @@ fn default_app_keymap() -> (KeyMap<AppAction>, ContextId, ContextId) {
 
     // Intentional PassThrough shadowing when the current screen owns single-key bindings.
     for chord in [
-        "A", "m", "L", "H", "?", "Shift+?", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+        "A", "m", "L", "H", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
     ] {
         let parsed = Chord::parse(chord).expect("valid screen_owns_key shadow chord");
         map.bind_in(
@@ -2943,12 +2944,29 @@ fn default_app_keymap() -> (KeyMap<AppAction>, ContextId, ContextId) {
         );
     }
 
+    // Intentional PassThrough shadowing when the current screen owns `?` (e.g.
+    // Mermaid legend toggle) without hiding global `?` on Kanban/Quake help views.
+    for chord in ["?", "Shift+?"] {
+        let parsed = Chord::parse(chord).expect("valid screen_owns_help shadow chord");
+        map.bind_in(
+            parsed,
+            AppAction::PassThrough,
+            Priority::Widget,
+            Some(screen_owns_help_ctx),
+        );
+    }
+
     let conflicts = map.conflicts();
     tracing::debug!(
         conflict_count = conflicts.len(),
         "Constructed AppModel keymap with intentional context shadowing"
     );
-    (map, text_input_ctx, screen_owns_key_ctx)
+    (
+        map,
+        text_input_ctx,
+        screen_owns_key_ctx,
+        screen_owns_help_ctx,
+    )
 }
 
 /// Active Sinkhorn optimal-transport transition state between two screens.
@@ -3083,6 +3101,8 @@ pub struct AppModel {
     text_input_context: ContextId,
     /// Context ID active when current screen owns single-key global shortcuts.
     screen_owns_key_context: ContextId,
+    /// Context ID active when current screen owns `?` while global help is closed.
+    screen_owns_help_context: ContextId,
     /// Pending terminal mouse-capture command requested by a status-bar click.
     pending_mouse_capture_cmd: Option<bool>,
     /// Optional filesystem-backed LayoutLab pane workspace persistence path.
@@ -3115,7 +3135,8 @@ impl AppModel {
         let deterministic_tick_ms = determinism::demo_tick_ms_override();
         let exit_after_ticks = determinism::demo_exit_after_ticks();
         init_showcase_diagnostics();
-        let (keymap, text_input_context, screen_owns_key_context) = default_app_keymap();
+        let (keymap, text_input_context, screen_owns_key_context, screen_owns_help_context) =
+            default_app_keymap();
         let mut app = Self {
             last_content_area: Cell::new(Rect::default()),
             tour_pointer_origin: None,
@@ -3168,6 +3189,7 @@ impl AppModel {
             key_dispatcher: KeyDispatcher::new(keymap),
             text_input_context,
             screen_owns_key_context,
+            screen_owns_help_context,
             pending_mouse_capture_cmd: None,
             pane_workspace_path: None,
             pane_workspace_next_save_tick: 0,
@@ -4696,9 +4718,13 @@ impl AppModel {
                     // digit, m or Shift+letter shortcut below. Unclaimed,
                     // those bindings never fired.
                     let screen_owns_key = text_input_active
-                        || (!self.help_visible
-                            && matches!(code, KeyCode::Char(ch)
-                                if self.screens.consumes_key(self.display_screen(), *ch)));
+                        || matches!(code, KeyCode::Char(ch)
+                            if self.screens.consumes_key(self.display_screen(), *ch));
+
+                    if self.help_visible && !text_input_active && matches!(code, KeyCode::Char('?'))
+                    {
+                        return self.handle_msg(AppMsg::ToggleHelp, source);
+                    }
 
                     if self.a11y_panel_visible && !text_input_active {
                         match (*code, *modifiers) {
@@ -4739,6 +4765,9 @@ impl AppModel {
                     }
                     if screen_owns_key {
                         active_contexts.push(self.screen_owns_key_context);
+                        if matches!(code, KeyCode::Char('?')) {
+                            active_contexts.push(self.screen_owns_help_context);
+                        }
                     }
                     self.key_dispatcher.set_active_contexts(&active_contexts);
 
@@ -12077,6 +12106,23 @@ mod tests {
         assert!(
             !app.a11y_panel_visible,
             "'A' on AsyncTasks must pass through to toggle aging, not open A11y panel"
+        );
+
+        // AsyncTasks owns 'A' even while global Help is open (must not open A11y panel behind Help).
+        app.help_visible = true;
+        app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('A')))));
+        assert!(
+            !app.a11y_panel_visible,
+            "'A' on AsyncTasks must remain screen-owned even while global Help is open"
+        );
+        app.help_visible = false;
+
+        // KanbanBoard does not consume '?' — its Help::from_keymap must still advertise '?'.
+        app.current_screen = ScreenId::KanbanBoard;
+        let kanban_help = app.help_from_keymap();
+        assert!(
+            kanban_help.entries().iter().any(|e| e.key == "?"),
+            "KanbanBoard help must retain global '?' shortcut"
         );
 
         #[cfg(feature = "screen-mermaid")]

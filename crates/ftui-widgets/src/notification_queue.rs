@@ -240,7 +240,13 @@ impl<'a> NotificationStack<'a> {
 
 impl Widget for NotificationStack<'_> {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if area.is_empty() || self.queue.visible().is_empty() {
+        if self.queue.visible().is_empty() {
+            return;
+        }
+        if area.is_empty() {
+            for toast in self.queue.visible() {
+                toast.render(Rect::default(), frame);
+            }
             return;
         }
 
@@ -254,9 +260,7 @@ impl Widget for NotificationStack<'_> {
             let y = area.y.saturating_add(*rel_y);
             let toast_area = Rect::new(x, y, toast_width, toast_height);
             let render_area = toast_area.intersection(&area);
-            if !render_area.is_empty() {
-                toast.render(render_area, frame);
-            }
+            toast.render(render_area, frame);
         }
     }
 }
@@ -378,12 +382,16 @@ impl NotificationQueue {
     /// dismissable toast body was clicked, updating `user_dismissed` statistics.
     pub fn handle_mouse(&mut self, event: &MouseEvent) -> Option<(ToastId, ToastEvent)> {
         for toast in self.visible.iter_mut().rev() {
+            let hit_toast = toast.is_visible() && toast.last_area().contains(event.x, event.y);
             let outcome = toast.handle_mouse(event);
             if outcome != ToastEvent::None {
                 if matches!(outcome, ToastEvent::Dismissed | ToastEvent::Action(_)) {
                     self.stats.user_dismissed += 1;
                 }
                 return Some((toast.id, outcome));
+            }
+            if hit_toast {
+                return None;
             }
         }
         None
@@ -432,6 +440,7 @@ impl NotificationQueue {
                 queued.toast.state.animation.phase_started = now;
                 queued.toast.state.total_paused = Duration::ZERO;
                 queued.toast.state.pause_started = None;
+                queued.toast.state.timer_paused = false;
                 let id = queued.toast.id;
                 self.visible.push(queued.toast);
                 actions.push(QueueAction::Show(id));
@@ -1087,9 +1096,10 @@ mod tests {
         );
         let t1 = Toast::new("blocker").duration(Duration::from_millis(500));
         let mut t2 = Toast::new("queued-old").duration(Duration::from_millis(500));
-        // Backdate created_at so it would already be expired if not reset on promotion.
+        // Backdate created_at and pause timer so we verify promotion resets both.
         t2.state.created_at = Instant::now() - Duration::from_secs(10);
         t2.state.animation.phase_started = Instant::now() - Duration::from_secs(10);
+        t2.pause_timer();
         q2.push(t1, NotificationPriority::Normal);
         q2.push(t2, NotificationPriority::Normal);
         q2.tick(Duration::from_millis(16));
@@ -1104,5 +1114,31 @@ mod tests {
             !q2.visible()[0].is_expired(),
             "promoted toast must get a fresh display timer upon becoming visible"
         );
+        assert!(
+            !q2.visible()[0].state.timer_paused,
+            "promoted toast must clear stale timer_paused flag"
+        );
+
+        // 3. A non-dismissable foreground toast must absorb body clicks instead of
+        // letting them fall through to dismiss an obscured toast behind it.
+        let mut q3 = NotificationQueue::new(QueueConfig::default().max_visible(2));
+        let back = Toast::new("back").no_animation();
+        let front = Toast::new("front").dismissable(false).no_animation();
+        q3.push(back, NotificationPriority::Normal);
+        q3.push(front, NotificationPriority::Normal);
+        q3.tick(Duration::from_millis(16));
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(30, 10, &mut pool);
+        let overlap = Rect::new(0, 0, 20, 4);
+        for t in q3.visible() {
+            t.render(overlap, &mut frame);
+        }
+        let click = MouseEvent::new(
+            ftui_core::event::MouseEventKind::Down(ftui_core::event::MouseButton::Left),
+            2,
+            1,
+        );
+        assert_eq!(q3.handle_mouse(&click), None);
+        assert!(!q3.visible()[0].state.dismissed);
     }
 }

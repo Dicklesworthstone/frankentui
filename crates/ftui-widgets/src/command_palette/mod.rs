@@ -1263,7 +1263,7 @@ impl Widget for CommandPalette {
             } else {
                 text_start
                     .saturating_add(cursor_visual_pos.min(total_w) as u16)
-                    .min(input_area.right())
+                    .min(input_area.right().saturating_sub(1).max(input_area.x))
             }
         } else {
             input_area.x + cursor_visual_pos.min(input_area.width as usize) as u16
@@ -4228,6 +4228,16 @@ mod widget_tests {
         assert_eq!(
             rtl_frame.buffer.get(28, 2).unwrap().content.as_char(),
             Some('<')
+        );
+
+        // Non-empty query in RTL must keep hardware cursor inside input_area (not on '<' at x=28).
+        palette.set_query("ab");
+        Widget::render(&palette, Rect::new(0, 0, 30, 8), &mut rtl_frame);
+        let (cx, cy) = rtl_frame.cursor_position.expect("RTL cursor position");
+        assert_eq!(cy, 1);
+        assert!(
+            cx < 28,
+            "RTL cursor must not overlap '<' prompt at col 28, got {cx}"
         );
     }
 }

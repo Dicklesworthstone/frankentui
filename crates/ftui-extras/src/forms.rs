@@ -828,7 +828,7 @@ impl FormState {
                 let Some((field_idx, _, value_rect)) = hit else {
                     return false;
                 };
-                if form.is_disabled(field_idx) {
+                if field_idx >= form.fields.len() || form.is_disabled(field_idx) {
                     return false;
                 }
                 if field_idx != self.focused {
@@ -879,17 +879,25 @@ impl FormState {
             }
             MouseEventKind::ScrollUp => {
                 let prev = self.focused;
-                self.mark_touched(self.focused);
                 self.focus_prev_enabled(form);
-                self.sync_text_cursor(form);
-                self.focused != prev
+                if self.focused != prev {
+                    self.mark_touched(prev);
+                    self.sync_text_cursor(form);
+                    true
+                } else {
+                    false
+                }
             }
             MouseEventKind::ScrollDown => {
                 let prev = self.focused;
-                self.mark_touched(self.focused);
                 self.focus_next_enabled(form);
-                self.sync_text_cursor(form);
-                self.focused != prev
+                if self.focused != prev {
+                    self.mark_touched(prev);
+                    self.sync_text_cursor(form);
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         }
@@ -4019,5 +4027,23 @@ mod tests {
             row0.starts_with("Alice Smith") && row0.ends_with("Name"),
             "RTL form row must place value on left and label on right: {row0:?}"
         );
+
+        // Scrolling when focus cannot move must not mark touched, and stale field_rects
+        // after shrinking `form.fields` must not set `focused` out of bounds.
+        let mut single = Form::new(vec![FormField::text("Only")]);
+        let mut single_state = FormState::default();
+        StatefulWidget::render(&single, area, &mut rtl_frame, &mut single_state);
+        assert!(!single_state.handle_event(&mut single, &wheel_up));
+        assert!(single_state.is_pristine());
+
+        form.fields.truncate(1);
+        state.focused = 0;
+        let stale_click = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            2,
+            2,
+        ));
+        assert!(!state.handle_event(&mut form, &stale_click));
+        assert_eq!(state.focused, 0);
     }
 }

@@ -378,23 +378,41 @@ impl TextInput {
             return false;
         }
         self.selection_anchor = None;
-        self.move_cursor_to_screen_x(area, screen_x);
+        self.move_cursor_to_screen_x(area, screen_x, false);
         true
+    }
+
+    fn rtl_content_metrics(&self, area: Rect, effective_scroll: usize) -> (usize, u16) {
+        let value_w: usize = self
+            .value
+            .graphemes(true)
+            .map(|g| self.grapheme_width(g))
+            .sum();
+        let ime_w: usize = self
+            .ime_composition
+            .as_deref()
+            .map(|ime| ime.graphemes(true).map(|g| self.grapheme_width(g)).sum())
+            .unwrap_or(0);
+        let total_w = value_w.saturating_add(ime_w);
+        let visible_w = total_w
+            .saturating_sub(effective_scroll)
+            .min(area.width as usize);
+        let base_x = area.right().saturating_sub(visible_w as u16);
+        (visible_w, base_x)
     }
 
     /// Update cursor (and bidi affinity) for `screen_x` clamped within `area`,
     /// without clearing any active selection anchor.
-    fn move_cursor_to_screen_x(&mut self, area: Rect, screen_x: u16) {
-        let clamped_x = screen_x.clamp(area.x, area.right().saturating_sub(1));
+    fn move_cursor_to_screen_x(&mut self, area: Rect, screen_x: u16, allow_past_end: bool) {
+        let max_x = if allow_past_end {
+            area.right()
+        } else {
+            area.right().saturating_sub(1)
+        };
+        let clamped_x = screen_x.clamp(area.x, max_x);
         let scroll = self.effective_scroll(area.width as usize);
         let rel_col = if self.last_rtl.get() {
-            let total_w: usize = self
-                .value
-                .graphemes(true)
-                .map(|g| self.grapheme_width(g))
-                .sum();
-            let visible_w = total_w.saturating_sub(scroll).min(area.width as usize);
-            let base_x = area.right().saturating_sub(visible_w as u16);
+            let (_, base_x) = self.rtl_content_metrics(area, scroll);
             usize::from(clamped_x.saturating_sub(base_x))
         } else {
             usize::from(clamped_x - area.x)
@@ -566,11 +584,23 @@ impl TextInput {
         let cursor_visual = self.cursor_visual_pos();
         let effective_scroll = self.effective_scroll(area.width as usize);
         let rel_x = cursor_visual.saturating_sub(effective_scroll);
-        let x = area
-            .x
-            .saturating_add(rel_x as u16)
-            .min(area.right().saturating_sub(1));
-        (x, area.y)
+        if self.last_rtl.get() {
+            let (content_visible_w, rtl_base_x) = self.rtl_content_metrics(area, effective_scroll);
+            let x = if content_visible_w == 0 {
+                area.right().saturating_sub(1).max(area.x)
+            } else {
+                rtl_base_x
+                    .saturating_add(rel_x.min(area.width as usize) as u16)
+                    .min(area.right().saturating_sub(1))
+            };
+            (x, area.y)
+        } else {
+            let x = area
+                .x
+                .saturating_add(rel_x as u16)
+                .min(area.right().saturating_sub(1));
+            (x, area.y)
+        }
     }
 
     /// Get selected text, if any.
@@ -752,7 +782,7 @@ impl TextInput {
                     return false;
                 }
                 self.ensure_selection_anchor();
-                self.move_cursor_to_screen_x(area, mouse.x);
+                self.move_cursor_to_screen_x(area, mouse.x, true);
                 true
             }
             MouseEventKind::Up(MouseButton::Left) => {
@@ -3794,5 +3824,16 @@ mod scroll_edge_tests {
         ));
         assert!(input.handle_event_at(&click, 0));
         assert_eq!(input.cursor(), 2);
+        // cursor_position() agrees with RTL right-aligned layout ("hello" at cols 5..10 -> idx 2 at col 7).
+        assert_eq!(input.cursor_position(area), (7, 0));
+
+        // Dragging across to the right edge selects the final character 'o'.
+        let drag_to_end = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Drag(MouseButton::Left),
+            area.right(),
+            0,
+        ));
+        assert!(input.handle_event_at(&drag_to_end, 10));
+        assert_eq!(input.selected_text(), Some("llo"));
     }
 }

@@ -293,17 +293,10 @@ impl ClusterMap {
                     }
                 }
             }
+        } else if let Some(entry_idx) = self.byte_order_entry_index(byte_offset) {
+            self.entries[entry_idx].cell_start as usize
         } else {
-            let key = byte_offset as u32;
-            let pos = self
-                .byte_order
-                .partition_point(|&idx| self.entries[idx as usize].byte_start <= key);
-            if pos > 0 {
-                let entry = &self.entries[self.byte_order[pos - 1] as usize];
-                entry.cell_start as usize
-            } else {
-                0
-            }
+            0
         }
     }
 
@@ -331,19 +324,35 @@ impl ClusterMap {
             }
         } else {
             let key = byte_offset as u32;
-            let pos = self
-                .byte_order
-                .partition_point(|&idx| self.entries[idx as usize].byte_start <= key);
-            if pos > 0 {
-                let entry = &self.entries[self.byte_order[pos - 1] as usize];
-                if key < entry.byte_end {
-                    Some(entry)
-                } else {
-                    None
-                }
+            let entry_idx = self.byte_order_entry_index(byte_offset)?;
+            let entry = &self.entries[entry_idx];
+            if key < entry.byte_end {
+                Some(entry)
             } else {
                 None
             }
+        }
+    }
+
+    /// Resolve `byte_offset` in `self.byte_order`, preferring the earliest
+    /// visual cell (`cell_start`) when multiple entries share `byte_start`.
+    fn byte_order_entry_index(&self, byte_offset: usize) -> Option<usize> {
+        let key = byte_offset as u32;
+        let pos = self
+            .byte_order
+            .partition_point(|&idx| self.entries[idx as usize].byte_start < key);
+        if pos < self.byte_order.len()
+            && self.entries[self.byte_order[pos] as usize].byte_start == key
+        {
+            Some(self.byte_order[pos] as usize)
+        } else if pos > 0 {
+            let prev_start = self.entries[self.byte_order[pos - 1] as usize].byte_start;
+            let first_pos = self
+                .byte_order
+                .partition_point(|&idx| self.entries[idx as usize].byte_start < prev_start);
+            Some(self.byte_order[first_pos] as usize)
+        } else {
+            None
         }
     }
 
@@ -476,15 +485,21 @@ impl ClusterMap {
         }
 
         if !self.byte_order.is_empty() {
+            if cell_start >= self.total_cells as usize {
+                return (self.total_bytes as usize, self.total_bytes as usize);
+            }
             let mut first = self
                 .entries
                 .partition_point(|e| (e.cell_start as usize) < cell_start);
             if first > 0 && (self.entries[first - 1].cell_end() as usize) > cell_start {
                 first -= 1;
             }
-            let end_idx = self
-                .entries
-                .partition_point(|e| (e.cell_start as usize) < cell_end);
+            let end_idx = if cell_end >= self.total_cells as usize {
+                self.entries.len()
+            } else {
+                self.entries
+                    .partition_point(|e| (e.cell_start as usize) < cell_end)
+            };
             if first >= end_idx {
                 return (0, 0);
             }
@@ -1348,6 +1363,51 @@ mod tests {
         assert_eq!(map.byte_to_cell(6), 0);
         assert_eq!(map.byte_to_entry(1).unwrap().byte_start, 0);
         assert_eq!(map.byte_range_to_cell_range(0, 4), (2, 4));
+        assert_eq!(map.cell_range_to_byte_range(4, 5), (8, 8));
+
+        // Duplicate RTL byte_start resolves to earliest visual cell, and a
+        // trailing zero-width cluster at total_cells is preserved in full range.
+        let rtl_zw = "\u{200F}ש";
+        let zw_run = ShapedRun {
+            glyphs: vec![
+                ShapedGlyph {
+                    glyph_id: 10,
+                    cluster: 3,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+                ShapedGlyph {
+                    glyph_id: 11,
+                    cluster: 4,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+                ShapedGlyph {
+                    glyph_id: 12,
+                    cluster: 0,
+                    x_advance: 0,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+            ],
+            total_advance: 2,
+        };
+        let zw_map = ClusterMap::from_shaped_run(rtl_zw, &zw_run);
+        assert_eq!(zw_map.byte_to_cell(3), 0);
+        assert_eq!(zw_map.byte_to_entry(4).unwrap().cell_start, 0);
+        assert_eq!(
+            zw_map.cell_range_to_byte_range(0, zw_map.total_cells()),
+            (0, rtl_zw.len())
+        );
+        assert_eq!(
+            zw_map.cell_range_to_byte_range(zw_map.total_cells(), zw_map.total_cells() + 1),
+            (rtl_zw.len(), rtl_zw.len())
+        );
         assert_eq!(map.cell_range_to_byte_range(0, 2), (4, 8));
         assert_eq!(map.extract_text_for_cells(text, 0, 2), "ום");
     }
