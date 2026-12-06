@@ -80,6 +80,8 @@ pub struct RunnerCore {
     workspace_generation: u64,
     /// Last workspace generation the host confirmed was durably saved.
     last_saved_workspace_generation: u64,
+    /// Whether deterministic pointer/key gesture recognition is enabled.
+    gestures_enabled: bool,
 }
 
 const PATCH_HASH_ALGO: &str = "fnv1a64";
@@ -193,6 +195,7 @@ impl RunnerCore {
             intelligence_mode: PaneLayoutIntelligenceMode::Focus,
             workspace_generation: 0,
             last_saved_workspace_generation: 0,
+            gestures_enabled: false,
         }
     }
 
@@ -231,6 +234,32 @@ impl RunnerCore {
         &self,
     ) -> ftui_web::step_program::AccessibilityPreferences {
         self.inner.a11y_preferences()
+    }
+
+    /// Update the active BCP-47 locale for rendered frames (automatically updating
+    /// `frame.text_direction` for RTL locales such as `"ar"` or `"he"`).
+    pub fn set_locale(&mut self, tag: &str) {
+        self.inner.set_locale(tag);
+    }
+
+    /// Return the active BCP-47 locale tag for this runner.
+    #[must_use]
+    pub fn locale(&self) -> String {
+        self.inner.locale_context().current_locale().to_string()
+    }
+
+    /// Enable or disable deterministic gesture recognition (`Model::on_gesture`)
+    /// driven by queued events and the deterministic runner clock.
+    pub fn set_gestures_enabled(&mut self, enabled: bool) {
+        self.gestures_enabled = enabled;
+        self.inner
+            .set_gestures(enabled.then(ftui_core::gesture::GestureConfig::default));
+    }
+
+    /// Whether deterministic gesture recognition is enabled.
+    #[must_use]
+    pub const fn gestures_enabled(&self) -> bool {
+        self.gestures_enabled
     }
 
     /// Export the latest bounded text mirror and drain that frame's speech.

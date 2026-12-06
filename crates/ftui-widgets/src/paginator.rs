@@ -111,7 +111,7 @@ impl<'a> Paginator<'a> {
         format!("Page {current}/{total}")
     }
 
-    fn format_dots(&self, max_width: usize) -> Option<String> {
+    fn format_dots_dir(&self, max_width: usize, rtl: bool) -> Option<String> {
         let (current, total) = self.normalized_pages();
         if total == 0 || max_width == 0 {
             return None;
@@ -135,11 +135,21 @@ impl<'a> Paginator<'a> {
         }
 
         let mut out = String::new();
-        for idx in 1..=total_usize {
-            if idx as u64 == current {
-                out.push_str(self.active_symbol);
-            } else {
-                out.push_str(self.inactive_symbol);
+        if rtl {
+            for idx in (1..=total_usize).rev() {
+                if idx as u64 == current {
+                    out.push_str(self.active_symbol);
+                } else {
+                    out.push_str(self.inactive_symbol);
+                }
+            }
+        } else {
+            for idx in 1..=total_usize {
+                if idx as u64 == current {
+                    out.push_str(self.active_symbol);
+                } else {
+                    out.push_str(self.inactive_symbol);
+                }
             }
         }
 
@@ -149,7 +159,12 @@ impl<'a> Paginator<'a> {
         Some(out)
     }
 
+    #[cfg(test)]
     fn format_for_width(&self, max_width: usize) -> String {
+        self.format_for_width_dir(max_width, false)
+    }
+
+    fn format_for_width_dir(&self, max_width: usize, rtl: bool) -> String {
         if max_width == 0 {
             return String::new();
         }
@@ -158,7 +173,7 @@ impl<'a> Paginator<'a> {
             PaginatorMode::Page => self.format_page(),
             PaginatorMode::Compact => self.format_compact(),
             PaginatorMode::Dots => self
-                .format_dots(max_width)
+                .format_dots_dir(max_width, rtl)
                 .unwrap_or_else(|| self.format_compact()),
         }
     }
@@ -193,12 +208,19 @@ impl Widget for Paginator<'_> {
 
         clear_text_row(frame, area, style);
 
-        let text = self.format_for_width(area.width as usize);
+        let is_rtl = frame.text_direction.is_rtl();
+        let text = self.format_for_width_dir(area.width as usize, is_rtl);
         if text.is_empty() {
             return;
         }
 
-        draw_text_span(frame, area.x, area.y, &text, style, area.right());
+        let draw_x = if is_rtl {
+            let text_w = display_width(text.as_str()).min(area.width as usize) as u16;
+            area.right().saturating_sub(text_w)
+        } else {
+            area.x
+        };
+        draw_text_span(frame, draw_x, area.y, &text, style, area.right());
 
         if frame.a11y_enabled() {
             let row = Rect::new(area.x, area.y, area.width, 1);
@@ -531,5 +553,28 @@ mod tests {
         assert_eq!(frame.buffer.get(2, 0).unwrap().content.as_char(), Some('0'));
         assert_eq!(frame.buffer.get(3, 0).unwrap().content.as_char(), Some(' '));
         assert_eq!(frame.buffer.get(4, 0).unwrap().content.as_char(), Some(' '));
+    }
+
+    #[test]
+    fn rtl_paginator_right_aligns_and_reverses_dot_progression() {
+        let area = Rect::new(0, 0, 10, 1);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 1, &mut pool);
+        frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+
+        // Page 1 of 5 in Dots mode should place '*' on the rightmost dot, right-aligned in the row.
+        Paginator::with_pages(1, 5)
+            .mode(PaginatorMode::Dots)
+            .render(area, &mut frame);
+        let row: String = (0..10)
+            .map(|x| {
+                frame
+                    .buffer
+                    .get(x, 0)
+                    .and_then(|c| c.content.as_char())
+                    .unwrap_or(' ')
+            })
+            .collect();
+        assert_eq!(row, "     ....*");
     }
 }

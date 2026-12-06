@@ -36,8 +36,12 @@ crossterm = ["runtime", "ftui-core/crossterm", "ftui-runtime/crossterm-compat"]
 bidi = ["ftui-widgets/bidi"]
 # Unicode normalization (NFC/NFD/NFKC/NFKD) and case-folded/policy-aware search.
 normalization = ["ftui-text/normalization"]
+# Styled inline markup parser (`[bold red]text[/]`) in `ftui::text::markup`.
+markup = ["ftui-text/markup"]
 # OpenType/HarfBuzz complex script shaping in `ftui::text`.
 shaping = ["ftui-text/shaping"]
+# Runtime terminal capability probing (DA/OSC queries) in `ftui::core::caps_probe`.
+caps-probe = ["ftui-core/caps-probe"]
 # Load/save keymaps (`ftui::prelude::KeyMap`) and themes (`ftui::style::Theme`) as TOML/JSON.
 serde = ["ftui-core/serde", "ftui-style/serde"]
 # Portable-SIMD kernels for the printable-ASCII width fast path. Not default:
@@ -73,6 +77,7 @@ canvas = ["extras", "ftui-extras/canvas"]
 charts = ["extras", "ftui-extras/charts"]
 clipboard = ["extras", "ftui-extras/clipboard"]
 clipboard-fallback = ["extras", "ftui-extras/clipboard-fallback"]
+clipboard-logging = ["extras", "ftui-extras/clipboard-logging"]
 console = ["extras", "ftui-extras/console"]
 diagram = ["extras", "ftui-extras/diagram"]
 export = ["extras", "ftui-extras/export"]
@@ -96,6 +101,8 @@ timer = ["extras", "ftui-extras/timer"]
 traceback = ["extras", "ftui-extras/traceback"]
 validation = ["extras", "ftui-extras/validation"]
 visual-fx = ["extras", "ftui-extras/visual-fx"]
+visual-fx-metaballs = ["extras", "ftui-extras/visual-fx-metaballs"]
+visual-fx-plasma = ["extras", "ftui-extras/visual-fx-plasma"]
 
 [lints]
 workspace = true

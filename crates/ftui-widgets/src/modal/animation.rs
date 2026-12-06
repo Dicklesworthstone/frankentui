@@ -268,6 +268,20 @@ impl ModalEasing {
     pub fn can_overshoot(self) -> bool {
         matches!(self, Self::Back)
     }
+
+    /// Return the corresponding core [`ftui_core::animation::EasingFn`] curve for
+    /// composing modal transitions with [`ftui_core::animation::Fade`],
+    /// [`ftui_core::animation::Slide`], or [`ftui_core::animation::Timeline`].
+    #[must_use]
+    pub const fn as_core_easing(self) -> ftui_core::animation::EasingFn {
+        match self {
+            Self::Linear => ftui_core::animation::linear,
+            Self::EaseOut => ftui_core::animation::ease_out_cubic,
+            Self::EaseIn => ftui_core::animation::ease_in_cubic,
+            Self::EaseInOut => ftui_core::animation::ease_in_out,
+            Self::Back => ftui_core::animation::ease_out_cubic,
+        }
+    }
 }
 
 // ============================================================================

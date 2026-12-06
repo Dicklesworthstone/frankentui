@@ -612,6 +612,31 @@ impl ShowcaseRunner {
             .set_accessibility_preferences(reduced_motion, high_contrast, forced_colors);
     }
 
+    /// Update the active BCP-47 locale tag (automatically configuring RTL layout
+    /// for RTL locales such as `"ar"` or `"he"`).
+    #[wasm_bindgen(js_name = setLocale)]
+    pub fn set_locale(&mut self, tag: &str) {
+        self.inner.set_locale(tag);
+    }
+
+    /// Return the active BCP-47 locale tag for this runner.
+    pub fn locale(&self) -> String {
+        self.inner.locale()
+    }
+
+    /// Enable or disable deterministic gesture recognition driven by queued
+    /// events and the runner's deterministic clock.
+    #[wasm_bindgen(js_name = setGesturesEnabled)]
+    pub fn set_gestures_enabled(&mut self, enabled: bool) {
+        self.inner.set_gestures_enabled(enabled);
+    }
+
+    /// Whether deterministic gesture recognition is currently enabled.
+    #[wasm_bindgen(js_name = gesturesEnabled)]
+    pub fn gestures_enabled(&self) -> bool {
+        self.inner.gestures_enabled()
+    }
+
     /// Drain pending clipboard requests emitted by the showcase model.
     ///
     /// Returns `Array<{ kind: "set", text: string } | { kind: "get" }>`.

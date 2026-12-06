@@ -79,6 +79,8 @@ pub struct TextInput {
     history: Option<InputHistory>,
     /// Last rendered area for mouse hit-testing.
     last_area: std::cell::Cell<Rect>,
+    /// Whether the last render used RTL text direction.
+    last_rtl: std::cell::Cell<bool>,
     /// Optional hit ID for registering hit-test regions during render.
     hit_id: Option<HitId>,
     /// Previous left click for multi-click detection.
@@ -384,8 +386,20 @@ impl TextInput {
     /// without clearing any active selection anchor.
     fn move_cursor_to_screen_x(&mut self, area: Rect, screen_x: u16) {
         let clamped_x = screen_x.clamp(area.x, area.right().saturating_sub(1));
-        let rel_col = usize::from(clamped_x - area.x);
-        let target_visual = self.effective_scroll(area.width as usize) + rel_col;
+        let scroll = self.effective_scroll(area.width as usize);
+        let rel_col = if self.last_rtl.get() {
+            let total_w: usize = self
+                .value
+                .graphemes(true)
+                .map(|g| self.grapheme_width(g))
+                .sum();
+            let visible_w = total_w.saturating_sub(scroll).min(area.width as usize);
+            let base_x = area.right().saturating_sub(visible_w as u16);
+            usize::from(clamped_x.saturating_sub(base_x))
+        } else {
+            usize::from(clamped_x - area.x)
+        };
+        let target_visual = scroll + rel_col;
 
         #[cfg(feature = "bidi")]
         if let Some(layout) = self.visual_bidi_layout() {
@@ -1611,7 +1625,9 @@ impl Widget for TextInput {
             return;
         }
 
+        let is_rtl = frame.text_direction.is_rtl();
         self.last_area.set(area);
+        self.last_rtl.set(is_rtl);
         if let Some(id) = self.hit_id {
             frame.register_hit(area, id, HitRegion::Content, 0);
         }
@@ -1647,12 +1663,23 @@ impl Widget for TextInput {
         // Render content
         let mut visual_x: usize = 0;
         let y = area.y;
+        let mut content_visible_w: usize = 0;
+        let mut rtl_base_x = area.x;
 
         if show_placeholder {
             let placeholder_style = if deg.apply_styling() {
                 self.placeholder_style
             } else {
                 Style::default()
+            };
+            let ph_base_x = if is_rtl {
+                let total_ph_w: usize = self.placeholder.graphemes(true).map(grapheme_width).sum();
+                let vis = total_ph_w
+                    .saturating_sub(effective_scroll)
+                    .min(viewport_width);
+                area.right().saturating_sub(vis as u16)
+            } else {
+                area.x
             };
             for g in self.placeholder.graphemes(true) {
                 let w = grapheme_width(g);
@@ -1697,7 +1724,7 @@ impl Widget for TextInput {
 
                 frame
                     .buffer
-                    .set(area.x.saturating_add(rel_x as u16), y, cell);
+                    .set(ph_base_x.saturating_add(rel_x as u16), y, cell);
                 visual_x += w;
             }
         } else {
@@ -1812,6 +1839,16 @@ impl Widget for TextInput {
                 }
             }
 
+            if is_rtl {
+                let total_w: usize = display_spans
+                    .iter()
+                    .map(|(g, _, _)| self.grapheme_width(g))
+                    .sum();
+                content_visible_w = total_w.saturating_sub(effective_scroll).min(viewport_width);
+                rtl_base_x = area.right().saturating_sub(content_visible_w as u16);
+            }
+
+            let draw_base_x = if is_rtl { rtl_base_x } else { area.x };
             for (g, cell_style, is_ime) in display_spans {
                 let w = self.grapheme_width(g);
                 if w == 0 {
@@ -1860,7 +1897,7 @@ impl Widget for TextInput {
 
                 frame
                     .buffer
-                    .set(area.x.saturating_add(rel_x as u16), y, cell);
+                    .set(draw_base_x.saturating_add(rel_x as u16), y, cell);
                 visual_x += w;
             }
         }
@@ -1868,29 +1905,50 @@ impl Widget for TextInput {
         if self.focused {
             // Set cursor style at cursor position
             let cursor_rel_x = cursor_visual_pos.saturating_sub(effective_scroll);
-            if cursor_rel_x < viewport_width {
-                let cursor_screen_x = area.x.saturating_add(cursor_rel_x as u16);
+            if is_rtl {
+                let cursor_screen_x = if content_visible_w == 0 {
+                    area.right().saturating_sub(1).max(area.x)
+                } else {
+                    rtl_base_x
+                        .saturating_add(cursor_rel_x.min(viewport_width) as u16)
+                        .min(area.right().saturating_sub(1))
+                };
                 if let Some(cell) = frame.buffer.get_mut(cursor_screen_x, y) {
-                    if !deg.apply_styling() {
-                        // At NoStyling, just use reverse video for cursor
+                    if !deg.apply_styling() || self.cursor_style.is_empty() {
                         use ftui_render::cell::StyleFlags;
                         let current_flags = cell.attrs.flags();
-                        let new_flags = current_flags ^ StyleFlags::REVERSE;
-                        cell.attrs = cell.attrs.with_flags(new_flags);
-                    } else if self.cursor_style.is_empty() {
-                        // Default: toggle reverse video for cursor visibility
-                        use ftui_render::cell::StyleFlags;
-                        let current_flags = cell.attrs.flags();
-                        let new_flags = current_flags ^ StyleFlags::REVERSE;
-                        cell.attrs = cell.attrs.with_flags(new_flags);
+                        cell.attrs = cell.attrs.with_flags(current_flags ^ StyleFlags::REVERSE);
                     } else {
                         crate::apply_style(cell, self.cursor_style);
                     }
                 }
-            }
+                frame.set_cursor(Some((cursor_screen_x, y)));
+                frame.set_cursor_visible(true);
+            } else {
+                if cursor_rel_x < viewport_width {
+                    let cursor_screen_x = area.x.saturating_add(cursor_rel_x as u16);
+                    if let Some(cell) = frame.buffer.get_mut(cursor_screen_x, y) {
+                        if !deg.apply_styling() {
+                            // At NoStyling, just use reverse video for cursor
+                            use ftui_render::cell::StyleFlags;
+                            let current_flags = cell.attrs.flags();
+                            let new_flags = current_flags ^ StyleFlags::REVERSE;
+                            cell.attrs = cell.attrs.with_flags(new_flags);
+                        } else if self.cursor_style.is_empty() {
+                            // Default: toggle reverse video for cursor visibility
+                            use ftui_render::cell::StyleFlags;
+                            let current_flags = cell.attrs.flags();
+                            let new_flags = current_flags ^ StyleFlags::REVERSE;
+                            cell.attrs = cell.attrs.with_flags(new_flags);
+                        } else {
+                            crate::apply_style(cell, self.cursor_style);
+                        }
+                    }
+                }
 
-            frame.set_cursor(Some(self.cursor_position(area)));
-            frame.set_cursor_visible(true);
+                frame.set_cursor(Some(self.cursor_position(area)));
+                frame.set_cursor_visible(true);
+            }
         }
     }
 
@@ -3706,5 +3764,35 @@ mod scroll_edge_tests {
             0,
         ));
         assert!(!input.handle_event_at(&outside, 1100));
+    }
+
+    #[test]
+    fn rtl_text_input_right_aligns_value_placeholder_and_hit_testing() {
+        let mut input = TextInput::new().with_value("hello").with_focused(true);
+        let area = Rect::new(0, 0, 10, 1);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 1, &mut pool);
+        frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        input.render(area, &mut frame);
+
+        let row: String = (0..10)
+            .map(|x| {
+                frame
+                    .buffer
+                    .get(x, 0)
+                    .and_then(|c| c.content.as_char())
+                    .unwrap_or(' ')
+            })
+            .collect();
+        assert_eq!(row, "     hello");
+
+        // Clicking column 7 hits 'l' (index 2) in right-aligned "hello" (cols 5..10).
+        let click = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            7,
+            0,
+        ));
+        assert!(input.handle_event_at(&click, 0));
+        assert_eq!(input.cursor(), 2);
     }
 }

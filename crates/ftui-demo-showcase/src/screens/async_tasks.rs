@@ -2272,6 +2272,10 @@ impl Screen for AsyncTaskManager {
         ]
     }
 
+    fn consumes_key(&self, key: char) -> bool {
+        matches!(key, 'a' | 'A')
+    }
+
     fn title(&self) -> &'static str {
         "Async Tasks"
     }

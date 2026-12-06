@@ -1639,4 +1639,30 @@ mod tests {
         let wasm_rs = include_str!("wasm.rs");
         verify_exports_match_contract_doc(&contract_md, wasm_rs);
     }
+
+    #[test]
+    fn runner_core_supports_locale_rtl_and_gestures_toggle() {
+        let mut core = RunnerCore::new(80, 24);
+        core.init();
+        let initial_locale = core.locale();
+        assert!(!initial_locale.is_empty());
+
+        // Switching to Arabic triggers a re-render on next step and persists locale.
+        core.set_locale("ar");
+        assert_eq!(core.locale(), "ar");
+        let step_ar = core.step();
+        assert!(step_ar.rendered, "locale switch must mark runner dirty");
+
+        // Switching back to English triggers another re-render.
+        core.set_locale("en");
+        assert_eq!(core.locale(), "en");
+        assert!(core.step().rendered);
+
+        // Gestures toggle updates state cleanly.
+        assert!(!core.gestures_enabled());
+        core.set_gestures_enabled(true);
+        assert!(core.gestures_enabled());
+        core.set_gestures_enabled(false);
+        assert!(!core.gestures_enabled());
+    }
 }

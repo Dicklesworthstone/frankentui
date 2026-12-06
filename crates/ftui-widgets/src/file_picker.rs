@@ -646,12 +646,19 @@ impl StatefulWidget for FilePicker {
 
         let mut y = area.y;
         let max_y = area.bottom();
+        let is_rtl = frame.text_direction.is_rtl();
 
         // Header: current directory path
         if self.show_header && y < max_y {
             clear_text_row(frame, Rect::new(area.x, y, area.width, 1), header_style);
             let header = state.current_dir.to_string_lossy();
-            draw_text_span(frame, area.x, y, &header, header_style, area.right());
+            let header_x = if is_rtl {
+                let w = ftui_text::display_width(&header).min(usize::from(area.width)) as u16;
+                area.right().saturating_sub(w)
+            } else {
+                area.x
+            };
+            draw_text_span(frame, header_x, y, &header, header_style, area.right());
             y += 1;
         }
 
@@ -663,14 +670,14 @@ impl StatefulWidget for FilePicker {
 
         if state.entries.is_empty() {
             clear_text_row(frame, Rect::new(area.x, y, area.width, 1), file_style);
-            draw_text_span(
-                frame,
-                area.x,
-                y,
-                "(empty directory)",
-                file_style,
-                area.right(),
-            );
+            let empty_text = "(empty directory)";
+            let empty_x = if is_rtl {
+                let w = ftui_text::display_width(empty_text).min(usize::from(area.width)) as u16;
+                area.right().saturating_sub(w)
+            } else {
+                area.x
+            };
+            draw_text_span(frame, empty_x, y, empty_text, file_style, area.right());
             return;
         }
 
@@ -699,18 +706,37 @@ impl StatefulWidget for FilePicker {
 
             clear_text_row(frame, Rect::new(area.x, y, area.width, 1), style);
 
-            // Draw cursor indicator
-            let mut x = area.x;
-            if is_cursor {
-                draw_text_span(frame, x, y, "> ", cursor_style, area.right());
-                x = x.saturating_add(2);
+            if is_rtl {
+                let cursor_col = area.right().saturating_sub(2);
+                if is_cursor && cursor_col >= area.x {
+                    draw_text_span(frame, cursor_col, y, " <", cursor_style, area.right());
+                }
+                let mut right_edge = cursor_col.max(area.x);
+                let prefix_w = ftui_text::display_width(prefix)
+                    .min(usize::from(right_edge.saturating_sub(area.x)))
+                    as u16;
+                let prefix_x = right_edge.saturating_sub(prefix_w);
+                draw_text_span(frame, prefix_x, y, prefix, style, right_edge);
+                right_edge = prefix_x;
+                let name_w = ftui_text::display_width(&entry.name)
+                    .min(usize::from(right_edge.saturating_sub(area.x)))
+                    as u16;
+                let name_x = right_edge.saturating_sub(name_w);
+                draw_text_span(frame, name_x, y, &entry.name, style, right_edge);
             } else {
-                x = x.saturating_add(2);
-            }
+                // Draw cursor indicator
+                let mut x = area.x;
+                if is_cursor {
+                    draw_text_span(frame, x, y, "> ", cursor_style, area.right());
+                    x = x.saturating_add(2);
+                } else {
+                    x = x.saturating_add(2);
+                }
 
-            // Draw prefix + name
-            x = draw_text_span(frame, x, y, prefix, style, area.right());
-            draw_text_span(frame, x, y, &entry.name, style, area.right());
+                // Draw prefix + name
+                x = draw_text_span(frame, x, y, prefix, style, area.right());
+                draw_text_span(frame, x, y, &entry.name, style, area.right());
+            }
 
             if let Some(id) = self.hit_id {
                 frame.register_hit(
@@ -1556,5 +1582,27 @@ mod tests {
         let up = MouseEvent::new(MouseEventKind::ScrollUp, area.x + 2, area.y + 2);
         assert_eq!(state.handle_mouse(&up).unwrap(), MouseResult::Scrolled);
         assert_eq!(state.cursor, 2);
+    }
+
+    #[test]
+    fn rtl_file_picker_mirrors_header_cursor_and_entry_alignment() {
+        let picker = FilePicker::new().show_header(true);
+        let mut state = FilePickerState::new(
+            PathBuf::from("/tmp"),
+            vec![DirEntry::file("notes.txt", "/tmp/notes.txt")],
+        );
+        let area = Rect::new(0, 0, 20, 3);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 3, &mut pool);
+        frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        picker.render(area, &mut frame, &mut state);
+
+        let lines = buf_to_lines(&frame.buffer);
+        assert!(lines[0].ends_with("/tmp"), "header: {:?}", lines[0]);
+        assert!(
+            lines[1].ends_with("notes.txt   <"),
+            "selected entry row must place cursor on right: {:?}",
+            lines[1]
+        );
     }
 }

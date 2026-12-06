@@ -121,6 +121,7 @@ pub struct ScrollbarState {
 pub(crate) struct TrackLayout {
     rect: Rect,
     is_vertical: bool,
+    rtl_horizontal: bool,
 }
 
 impl ScrollbarState {
@@ -271,6 +272,12 @@ impl ScrollbarState {
                     // Fallback: calculate from mouse event relative to track rect
                     let rel = if layout.is_vertical {
                         event.y.saturating_sub(layout.rect.y)
+                    } else if layout.rtl_horizontal {
+                        layout
+                            .rect
+                            .right()
+                            .saturating_sub(1)
+                            .saturating_sub(event.x)
                     } else {
                         event.x.saturating_sub(layout.rect.x)
                     };
@@ -418,6 +425,7 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
             ScrollbarOrientation::VerticalRight | ScrollbarOrientation::VerticalLeft => true,
             ScrollbarOrientation::HorizontalBottom | ScrollbarOrientation::HorizontalTop => false,
         };
+        let rtl_horizontal = !is_vertical && frame.text_direction.is_rtl();
 
         let length = if is_vertical { area.height } else { area.width } as usize;
         if length == 0 {
@@ -448,12 +456,20 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
             .track_symbol
             .unwrap_or(if is_vertical { "│" } else { "─" });
         let thumb_char = self.thumb_symbol.unwrap_or("█");
-        let begin_char = self
-            .begin_symbol
-            .unwrap_or(if is_vertical { "▲" } else { "◄" });
-        let end_char = self
-            .end_symbol
-            .unwrap_or(if is_vertical { "▼" } else { "►" });
+        let begin_char = self.begin_symbol.unwrap_or(if is_vertical {
+            "▲"
+        } else if rtl_horizontal {
+            "►"
+        } else {
+            "◄"
+        });
+        let end_char = self.end_symbol.unwrap_or(if is_vertical {
+            "▼"
+        } else if rtl_horizontal {
+            "◄"
+        } else {
+            "►"
+        });
 
         // Update track layout for mouse interaction fallback
         let max_w = display_width(track_char)
@@ -479,8 +495,13 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
                 ScrollbarOrientation::HorizontalTop => area.top(),
                 _ => unreachable!(),
             };
+            let left_button_offset = if rtl_horizontal {
+                end_offset
+            } else {
+                start_offset
+            };
             Rect::new(
-                area.left().saturating_add(start_offset as u16),
+                area.left().saturating_add(left_button_offset as u16),
                 y,
                 track_len as u16,
                 1,
@@ -489,6 +510,7 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
         state.track_layout = Some(TrackLayout {
             rect: track_rect,
             is_vertical,
+            rtl_horizontal,
         });
 
         // Draw
@@ -499,7 +521,23 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
             }
 
             // Determine part type and relative position
-            let (symbol, part, rel_pos) = if i < start_offset {
+            let (symbol, part, rel_pos) = if rtl_horizontal {
+                if i < end_offset {
+                    (end_char, SCROLLBAR_PART_END, 0)
+                } else if i >= length.saturating_sub(start_offset) {
+                    (begin_char, SCROLLBAR_PART_BEGIN, 0)
+                } else {
+                    let visual_idx = i - end_offset;
+                    let track_idx = track_len.saturating_sub(1).saturating_sub(visual_idx);
+                    let is_thumb =
+                        track_idx >= thumb_offset && track_idx < thumb_offset + thumb_size;
+                    if is_thumb {
+                        (thumb_char, SCROLLBAR_PART_THUMB, track_idx)
+                    } else {
+                        (track_char, SCROLLBAR_PART_TRACK, track_idx)
+                    }
+                }
+            } else if i < start_offset {
                 (begin_char, SCROLLBAR_PART_BEGIN, 0)
             } else if i >= length.saturating_sub(end_offset) {
                 (end_char, SCROLLBAR_PART_END, 0)
@@ -1148,5 +1186,28 @@ mod tests {
         assert_eq!(node.state.value_max, Some(80.0));
         assert_eq!(node.state.value_now, Some(40.0));
         assert_eq!(node.state.value_text.as_deref(), Some("50%"));
+    }
+
+    #[test]
+    fn rtl_horizontal_scrollbar_anchors_position_zero_on_right_and_mirrors_hits() {
+        let sb = Scrollbar::new(ScrollbarOrientation::HorizontalBottom).hit_id(HitId::new(19));
+        let mut state = ScrollbarState::new(100, 0, 20);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(10, 1, &mut pool);
+        frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        StatefulWidget::render(&sb, Rect::new(0, 0, 10, 1), &mut frame, &mut state);
+
+        // At position 0 in RTL, thumb sits on the right end (columns 8..10).
+        assert_eq!(frame.buffer.get(9, 0).unwrap().content.as_char(), Some('█'));
+        assert_eq!(frame.buffer.get(0, 0).unwrap().content.as_char(), Some('─'));
+
+        // Clicking the left end of the RTL track jumps toward max scroll position.
+        let hit = frame.hit_test(0, 0);
+        let click_left = MouseEvent::new(MouseEventKind::Down(MouseButton::Left), 0, 0);
+        assert_eq!(
+            state.handle_mouse(&click_left, hit, HitId::new(19)),
+            MouseResult::Scrolled
+        );
+        assert_eq!(state.position, 80);
     }
 }

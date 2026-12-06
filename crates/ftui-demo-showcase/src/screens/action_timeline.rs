@@ -1096,6 +1096,11 @@ impl Screen for ActionTimeline {
         entries
     }
 
+    #[cfg(feature = "experimental")]
+    fn consumes_key(&self, key: char) -> bool {
+        matches!(key, 'a' | 'A')
+    }
+
     fn title(&self) -> &'static str {
         "Action Timeline"
     }

@@ -2932,7 +2932,7 @@ fn default_app_keymap() -> (KeyMap<AppAction>, ContextId, ContextId) {
 
     // Intentional PassThrough shadowing when the current screen owns single-key bindings.
     for chord in [
-        "A", "m", "L", "H", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+        "A", "m", "L", "H", "?", "Shift+?", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
     ] {
         let parsed = Chord::parse(chord).expect("valid screen_owns_key shadow chord");
         map.bind_in(
@@ -4696,8 +4696,9 @@ impl AppModel {
                     // digit, m or Shift+letter shortcut below. Unclaimed,
                     // those bindings never fired.
                     let screen_owns_key = text_input_active
-                        || matches!(code, KeyCode::Char(ch)
-                            if self.screens.consumes_key(self.display_screen(), *ch));
+                        || (!self.help_visible
+                            && matches!(code, KeyCode::Char(ch)
+                                if self.screens.consumes_key(self.display_screen(), *ch)));
 
                     if self.a11y_panel_visible && !text_input_active {
                         match (*code, *modifiers) {
@@ -4780,7 +4781,7 @@ impl AppModel {
                     // Fallback for modifier-wildcard bindings (F12/F6/BackTab/?/Ctrl+Z)
                     if mapped_action.is_none() {
                         mapped_action = match (*code, *modifiers) {
-                            (KeyCode::Char('?'), _) if !text_input_active => {
+                            (KeyCode::Char('?'), _) if !text_input_active && !screen_owns_key => {
                                 Some(AppAction::ToggleHelp)
                             }
                             (KeyCode::F(12), _) => Some(AppAction::ToggleDebug),
@@ -12064,6 +12065,39 @@ mod tests {
             ftui_render::frame::TextDirection::Ltr,
             "I18nDemo RTL view must not leak into outer frame chrome"
         );
+    }
+
+    #[test]
+    fn screen_owned_a_and_question_mark_pass_through_to_screens() {
+        let mut app = AppModel::new();
+        // AsyncTasks owns 'A' to toggle aging without opening the global A11y panel.
+        app.current_screen = ScreenId::AsyncTasks;
+        assert!(!app.a11y_panel_visible);
+        app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('A')))));
+        assert!(
+            !app.a11y_panel_visible,
+            "'A' on AsyncTasks must pass through to toggle aging, not open A11y panel"
+        );
+
+        #[cfg(feature = "screen-mermaid")]
+        {
+            // MermaidShowcase owns '?' to toggle its own help overlay when app help is closed.
+            app.current_screen = ScreenId::MermaidShowcase;
+            assert!(!app.help_visible);
+            app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('?')))));
+            assert!(
+                !app.help_visible,
+                "'?' on MermaidShowcase must route to the screen's own help overlay"
+            );
+
+            // When the app help overlay is open, '?' still closes it cleanly.
+            app.help_visible = true;
+            app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('?')))));
+            assert!(
+                !app.help_visible,
+                "'?' must still dismiss the global help overlay when open"
+            );
+        }
     }
 }
 

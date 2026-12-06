@@ -1542,6 +1542,7 @@ impl Widget for Toast {
         }
 
         // Draw content
+        let is_rtl = frame.text_direction.is_rtl();
         let content_x = render_area.x.saturating_add(1); // After left border
         let content_right = render_area.right().saturating_sub(1); // Before right border
         let mut content_y = render_area.y.saturating_add(1);
@@ -1555,72 +1556,122 @@ impl Widget for Toast {
             } else {
                 Style::default()
             };
-            crate::draw_text_span(
-                frame,
-                content_x,
-                content_y,
-                title,
-                title_style,
-                content_right,
-            );
+            let title_x = if is_rtl {
+                let title_w = display_width(title)
+                    .min(usize::from(content_right.saturating_sub(content_x)))
+                    as u16;
+                content_right.saturating_sub(title_w)
+            } else {
+                content_x
+            };
+            crate::draw_text_span(frame, title_x, content_y, title, title_style, content_right);
             content_y = content_y.saturating_add(1);
         }
 
         // Draw icon and message only if an interior row remains above the bottom border
         if content_y < bottom_y {
-            let mut msg_x = content_x;
-
-            if let Some(icon) = self.content.icon {
-                let icon_char = if use_unicode {
-                    icon.as_char()
-                } else {
-                    icon.as_ascii()
-                };
-
-                let icon_style = if deg.apply_styling() {
-                    self.icon_style.merge(&self.style)
-                } else {
-                    Style::default()
-                };
-                let icon_str = icon_char.to_string();
-                msg_x = crate::draw_text_span(
-                    frame,
-                    msg_x,
-                    content_y,
-                    &icon_str,
-                    icon_style,
-                    content_right,
-                );
-                msg_x = crate::draw_text_span(
-                    frame,
-                    msg_x,
-                    content_y,
-                    " ",
-                    Style::default(),
-                    content_right,
-                );
-            }
-
-            // Draw message
             let msg_style = if deg.apply_styling() {
                 self.style
             } else {
                 Style::default()
             };
-            crate::draw_text_span(
-                frame,
-                msg_x,
-                content_y,
-                &self.content.message,
-                msg_style,
-                content_right,
-            );
+            if is_rtl {
+                let mut msg_right = content_right;
+                if let Some(icon) = self.content.icon {
+                    let icon_char = if use_unicode {
+                        icon.as_char()
+                    } else {
+                        icon.as_ascii()
+                    };
+                    let icon_style = if deg.apply_styling() {
+                        self.icon_style.merge(&self.style)
+                    } else {
+                        Style::default()
+                    };
+                    let icon_str = icon_char.to_string();
+                    let icon_w = display_width(&icon_str)
+                        .min(usize::from(msg_right.saturating_sub(content_x)))
+                        as u16;
+                    let icon_x = msg_right.saturating_sub(icon_w);
+                    crate::draw_text_span(
+                        frame, icon_x, content_y, &icon_str, icon_style, msg_right,
+                    );
+                    msg_right = icon_x;
+                    if msg_right > content_x {
+                        msg_right = msg_right.saturating_sub(1);
+                        crate::draw_text_span(
+                            frame,
+                            msg_right,
+                            content_y,
+                            " ",
+                            Style::default(),
+                            msg_right.saturating_add(1),
+                        );
+                    }
+                }
+                let msg_w = display_width(&self.content.message)
+                    .min(usize::from(msg_right.saturating_sub(content_x)))
+                    as u16;
+                let msg_x = msg_right.saturating_sub(msg_w);
+                crate::draw_text_span(
+                    frame,
+                    msg_x,
+                    content_y,
+                    &self.content.message,
+                    msg_style,
+                    msg_right,
+                );
+            } else {
+                let mut msg_x = content_x;
+
+                if let Some(icon) = self.content.icon {
+                    let icon_char = if use_unicode {
+                        icon.as_char()
+                    } else {
+                        icon.as_ascii()
+                    };
+
+                    let icon_style = if deg.apply_styling() {
+                        self.icon_style.merge(&self.style)
+                    } else {
+                        Style::default()
+                    };
+                    let icon_str = icon_char.to_string();
+                    msg_x = crate::draw_text_span(
+                        frame,
+                        msg_x,
+                        content_y,
+                        &icon_str,
+                        icon_style,
+                        content_right,
+                    );
+                    msg_x = crate::draw_text_span(
+                        frame,
+                        msg_x,
+                        content_y,
+                        " ",
+                        Style::default(),
+                        content_right,
+                    );
+                }
+
+                // Draw message
+                crate::draw_text_span(
+                    frame,
+                    msg_x,
+                    content_y,
+                    &self.content.message,
+                    msg_style,
+                    content_right,
+                );
+            }
         }
 
         // Draw action buttons if present and another interior row remains
         if !self.actions.is_empty() && content_y.saturating_add(1) < bottom_y {
             content_y = content_y.saturating_add(1);
             let mut btn_x = content_x;
+            let mut btn_right = content_right;
 
             for (idx, action) in self.actions.iter().enumerate() {
                 let is_focused = self.state.focused_action == Some(idx);
@@ -1632,13 +1683,24 @@ impl Widget for Toast {
                     Style::default()
                 };
 
-                let max_x = content_right;
                 let label = format!("[{}]", action.label);
-                let button_x = btn_x;
-                btn_x = crate::draw_text_span(frame, btn_x, content_y, &label, btn_style, max_x);
+                let (button_x, button_width) = if is_rtl {
+                    let w = display_width(&label)
+                        .min(usize::from(btn_right.saturating_sub(content_x)))
+                        as u16;
+                    let x = btn_right.saturating_sub(w);
+                    crate::draw_text_span(frame, x, content_y, &label, btn_style, btn_right);
+                    btn_right = x;
+                    (x, w)
+                } else {
+                    let max_x = content_right;
+                    let x = btn_x;
+                    btn_x =
+                        crate::draw_text_span(frame, btn_x, content_y, &label, btn_style, max_x);
+                    let w = display_width(&label).min(max_x.saturating_sub(x) as usize) as u16;
+                    (x, w)
+                };
 
-                let button_width =
-                    display_width(&label).min(max_x.saturating_sub(button_x) as usize) as u16;
                 let button_rect = Rect::new(button_x, content_y, button_width, 1);
                 self.action_rects.borrow_mut().push(button_rect);
                 if let Some(id) = self.hit_id
@@ -1664,14 +1726,28 @@ impl Widget for Toast {
 
                 // Space between buttons
                 if idx + 1 < self.actions.len() {
-                    btn_x = crate::draw_text_span(
-                        frame,
-                        btn_x,
-                        content_y,
-                        " ",
-                        Style::default(),
-                        max_x,
-                    );
+                    if is_rtl {
+                        if btn_right > content_x {
+                            btn_right = btn_right.saturating_sub(1);
+                            crate::draw_text_span(
+                                frame,
+                                btn_right,
+                                content_y,
+                                " ",
+                                Style::default(),
+                                btn_right.saturating_add(1),
+                            );
+                        }
+                    } else {
+                        btn_x = crate::draw_text_span(
+                            frame,
+                            btn_x,
+                            content_y,
+                            " ",
+                            Style::default(),
+                            content_right,
+                        );
+                    }
                 }
             }
         }
@@ -3511,5 +3587,57 @@ mod tests {
         );
         assert_eq!(body_toast.handle_mouse(&click_body), ToastEvent::Dismissed);
         assert!(body_toast.state.dismissed);
+    }
+
+    #[test]
+    fn rtl_toast_mirrors_icon_title_and_action_hit_regions() {
+        let mut toast = Toast::new("Saved")
+            .title("OK")
+            .icon(ToastIcon::Success)
+            .action(ToastAction::new("Undo", "undo"))
+            .hit_id(HitId::new(56))
+            .no_animation();
+        let area = Rect::new(0, 0, 20, 5);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(20, 5, &mut pool);
+        frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        toast.render(area, &mut frame);
+
+        let bounds = toast.last_area();
+        let content_right = bounds.right().saturating_sub(1);
+        // Title "OK" sits right-aligned inside the toast.
+        assert_eq!(
+            frame
+                .buffer
+                .get(content_right - 1, 1)
+                .unwrap()
+                .content
+                .as_char(),
+            Some('K')
+        );
+        // Icon sits at the right edge of the message row.
+        assert_eq!(
+            frame
+                .buffer
+                .get(content_right - 1, 2)
+                .unwrap()
+                .content
+                .as_char(),
+            Some('\u{2713}')
+        );
+        // Clicking the right-aligned [Undo] button triggers the action.
+        assert_eq!(
+            frame.hit_test(content_right - 2, 3),
+            Some((HitId::new(56), HitRegion::Button, 1))
+        );
+        let click = MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            content_right - 2,
+            3,
+        );
+        assert_eq!(
+            toast.handle_mouse(&click),
+            ToastEvent::Action("undo".to_string())
+        );
     }
 }

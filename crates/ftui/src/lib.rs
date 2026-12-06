@@ -46,6 +46,7 @@ pub mod error;
 
 // --- Core re-exports -------------------------------------------------------
 
+pub use ftui_core::animation;
 pub use ftui_core::cursor::{CursorManager, CursorSaveStrategy};
 pub use ftui_core::cx::{Cx, CxController, CxError, LabClock};
 pub use ftui_core::event::{
@@ -331,5 +332,22 @@ mod tests {
         let _role = a11y::node::A11yRole::Button;
         let catalog = i18n::StringCatalog::new();
         assert!(catalog.locales().is_empty());
+    }
+
+    #[test]
+    fn animation_module_is_reachable_via_facade() {
+        use crate::animation::{Animation, Fade, Spring, Timeline};
+        use std::time::Duration;
+
+        let mut fade = Fade::new(Duration::from_millis(100));
+        fade.tick(Duration::from_millis(50));
+        assert!((fade.value() - 0.5).abs() < 0.01);
+
+        let mut spring = Spring::new(0.0, 1.0);
+        spring.advance(Duration::from_millis(16));
+        assert!(spring.position() > 0.0);
+
+        let tl = Timeline::new();
+        assert_eq!(tl.event_count(), 0);
     }
 }

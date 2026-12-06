@@ -95,6 +95,40 @@ impl TreeGuides {
     pub fn width(&self) -> usize {
         4
     }
+
+    /// Mirrored vertical continuation for RTL layout.
+    #[must_use]
+    pub const fn rtl_vertical(&self) -> &str {
+        match self {
+            Self::Ascii => "   |",
+            Self::Unicode | Self::Rounded => "   \u{2502}",
+            Self::Bold => "   \u{2503}",
+            Self::Double => "   \u{2551}",
+        }
+    }
+
+    /// Mirrored branch guide for RTL layout (`──┤`).
+    #[must_use]
+    pub const fn rtl_branch(&self) -> &str {
+        match self {
+            Self::Ascii => " --+",
+            Self::Unicode | Self::Rounded => " \u{2500}\u{2500}\u{2524}",
+            Self::Bold => " \u{2501}\u{2501}\u{252B}",
+            Self::Double => " \u{2550}\u{2550}\u{2563}",
+        }
+    }
+
+    /// Mirrored last-item guide for RTL layout (`──┘`).
+    #[must_use]
+    pub const fn rtl_last(&self) -> &str {
+        match self {
+            Self::Ascii => " --'",
+            Self::Unicode => " \u{2500}\u{2500}\u{2518}",
+            Self::Bold => " \u{2501}\u{2501}\u{251B}",
+            Self::Double => " \u{2550}\u{2550}\u{255D}",
+            Self::Rounded => " \u{2500}\u{2500}\u{256F}",
+        }
+    }
 }
 
 /// A node in the tree hierarchy.
@@ -578,64 +612,130 @@ impl Tree {
 
         let row_idx = *current_row;
         let y = area.y.saturating_add(row_idx as u16);
-        let mut x = area.x;
         let max_x = area.right();
 
-        // Draw guide characters for each depth level
-        if depth > 0 && deg.apply_styling() {
-            for d in 0..depth {
-                let is_last_at_depth = is_last.get(d).copied().unwrap_or(false);
-                let guide = if d == depth - 1 {
-                    // This is the immediate parent level
-                    if is_last_at_depth {
-                        self.guides.last()
-                    } else {
-                        self.guides.branch()
-                    }
-                } else {
-                    // Ancestor level: show vertical line or blank
-                    if is_last_at_depth {
-                        self.guides.space()
-                    } else {
-                        self.guides.vertical()
-                    }
-                };
-
-                x = draw_text_span(frame, x, y, guide, self.guide_style, max_x);
-            }
-        } else if depth > 0 {
-            // Minimal rendering: indent with spaces
-            // Avoid allocation by drawing chunks iteratively
-            for _ in 0..depth {
-                x = draw_text_span(frame, x, y, "    ", Style::default(), max_x);
-                if x >= max_x {
-                    break;
-                }
-            }
-        }
-
-        // Draw label
         let style = if depth == 0 && self.show_root {
             self.root_style
         } else {
             self.label_style
         };
-        if let Some(icon) = node.icon() {
-            let icon_style = if deg.apply_styling() {
-                style
-            } else {
-                Style::default()
-            };
-            x = draw_text_span(frame, x, y, icon, icon_style, max_x);
-            if x < max_x {
-                x = draw_text_span(frame, x, y, " ", icon_style, max_x);
-            }
-        }
-
-        if deg.apply_styling() {
-            draw_text_span(frame, x, y, &node.label, style, max_x);
+        let effective_style = if deg.apply_styling() {
+            style
         } else {
-            draw_text_span(frame, x, y, &node.label, Style::default(), max_x);
+            Style::default()
+        };
+
+        if frame.text_direction.is_rtl() {
+            // RTL layout: anchor guides on the right edge and flow icon + label leftward.
+            let mut right_edge = max_x;
+            let seg_w = self.guides.width() as u16;
+            if depth > 0 {
+                for d in 0..depth {
+                    if right_edge <= area.x {
+                        break;
+                    }
+                    let is_last_at_depth = is_last.get(d).copied().unwrap_or(false);
+                    let (guide, g_style) = if deg.apply_styling() {
+                        let g = if d == depth - 1 {
+                            if is_last_at_depth {
+                                self.guides.rtl_last()
+                            } else {
+                                self.guides.rtl_branch()
+                            }
+                        } else if is_last_at_depth {
+                            self.guides.space()
+                        } else {
+                            self.guides.rtl_vertical()
+                        };
+                        (g, self.guide_style)
+                    } else {
+                        ("    ", Style::default())
+                    };
+                    let seg_start = right_edge.saturating_sub(seg_w);
+                    if seg_start >= area.x {
+                        draw_text_span(frame, seg_start, y, guide, g_style, right_edge);
+                    }
+                    right_edge = seg_start;
+                }
+            }
+
+            if let Some(icon) = node.icon() {
+                let icon_w = ftui_text::display_width(icon).min(usize::from(u16::MAX)) as u16;
+                if icon_w > 0 && right_edge > area.x {
+                    let icon_start = right_edge.saturating_sub(icon_w).max(area.x);
+                    draw_text_span(frame, icon_start, y, icon, effective_style, right_edge);
+                    right_edge = icon_start;
+                    if right_edge > area.x {
+                        right_edge = right_edge.saturating_sub(1);
+                        draw_text_span(
+                            frame,
+                            right_edge,
+                            y,
+                            " ",
+                            effective_style,
+                            right_edge.saturating_add(1),
+                        );
+                    }
+                }
+            }
+
+            if right_edge > area.x {
+                let avail = usize::from(right_edge.saturating_sub(area.x));
+                let label_w = ftui_text::display_width(&node.label).min(avail) as u16;
+                let label_start = right_edge.saturating_sub(label_w);
+                draw_text_span(
+                    frame,
+                    label_start,
+                    y,
+                    &node.label,
+                    effective_style,
+                    right_edge,
+                );
+            }
+        } else {
+            let mut x = area.x;
+
+            // Draw guide characters for each depth level
+            if depth > 0 && deg.apply_styling() {
+                for d in 0..depth {
+                    let is_last_at_depth = is_last.get(d).copied().unwrap_or(false);
+                    let guide = if d == depth - 1 {
+                        // This is the immediate parent level
+                        if is_last_at_depth {
+                            self.guides.last()
+                        } else {
+                            self.guides.branch()
+                        }
+                    } else {
+                        // Ancestor level: show vertical line or blank
+                        if is_last_at_depth {
+                            self.guides.space()
+                        } else {
+                            self.guides.vertical()
+                        }
+                    };
+
+                    x = draw_text_span(frame, x, y, guide, self.guide_style, max_x);
+                }
+            } else if depth > 0 {
+                // Minimal rendering: indent with spaces
+                // Avoid allocation by drawing chunks iteratively
+                for _ in 0..depth {
+                    x = draw_text_span(frame, x, y, "    ", Style::default(), max_x);
+                    if x >= max_x {
+                        break;
+                    }
+                }
+            }
+
+            if let Some(icon) = node.icon() {
+                x = draw_text_span(frame, x, y, icon, effective_style, max_x);
+                if x < max_x {
+                    x = draw_text_span(frame, x, y, " ", effective_style, max_x);
+                }
+            }
+
+            draw_text_span(frame, x, y, &node.label, effective_style, max_x);
         }
 
         let row_area = Rect::new(area.x, y, area.width, 1);
@@ -2889,6 +2989,41 @@ mod tests {
             row_str(4).starts_with("└── second_only"),
             "only child of second top-level node must use last guide, got {:?}",
             row_str(4)
+        );
+    }
+
+    #[test]
+    fn rtl_tree_mirrors_guides_and_right_aligns_labels() {
+        let root = TreeNode::new("root")
+            .child(TreeNode::new("first"))
+            .child(TreeNode::new("last"));
+        let tree = Tree::new(root).with_guides(TreeGuides::Unicode);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 4, &mut pool);
+        frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        tree.render(Rect::new(0, 0, 20, 4), &mut frame);
+
+        let row_str = |y: u16| -> String {
+            (0..20)
+                .map(|x| {
+                    frame
+                        .buffer
+                        .get(x, y)
+                        .and_then(|c| c.content.as_char())
+                        .unwrap_or(' ')
+                })
+                .collect()
+        };
+        assert!(row_str(0).ends_with("root"), "row 0: {:?}", row_str(0));
+        assert!(
+            row_str(1).ends_with("first ──┤"),
+            "row 1 must mirror branch guide: {:?}",
+            row_str(1)
+        );
+        assert!(
+            row_str(2).ends_with("last ──┘"),
+            "row 2 must mirror last guide: {:?}",
+            row_str(2)
         );
     }
 }

@@ -402,7 +402,9 @@ See `docs/telemetry.md` for integration patterns and trace‑parent attachment.
 |------|---------|------------------|
 | `ftui` | `bidi` | Bidirectional text reordering via `unicode-bidi` (default) |
 | `ftui` | `normalization` | Unicode NFC/NFD/NFKC/NFKD normalization and case-folded/policy-aware search via `unicode-normalization` |
+| `ftui` | `markup` | Styled inline markup parser (`[bold red]text[/]`) via `ftui-text/markup` |
 | `ftui` | `shaping` | OpenType/HarfBuzz complex script shaping via `ftui-text/shaping` |
+| `ftui` | `caps-probe` | Runtime terminal capability probing (DA/OSC queries) via `ftui-core/caps-probe` |
 | `ftui` | `serde` | Keymap (`KeyMap`) and theme (`Theme`) serde serialization via `ftui-core/serde` and `ftui-style/serde` |
 | `ftui` | `regex-search` | Regular-expression search mode in `LogViewer` via `ftui-widgets/regex-search` |
 | `ftui` | `debug-overlay` | Widget bounding-box and hit-region debug overlay via `ftui-widgets/debug-overlay` |

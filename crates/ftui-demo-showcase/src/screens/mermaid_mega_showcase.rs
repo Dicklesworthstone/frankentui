@@ -4025,10 +4025,10 @@ impl Screen for MermaidMegaShowcaseScreen {
         self.state.mode == ShowcaseMode::Search
     }
 
-    // 0 resets zoom, m toggles metrics, A auto-scale, H/L pan; the app would
-    // take them for screen 10, mouse capture, the a11y panel and prev/next.
+    // 0 resets zoom, m toggles metrics, A auto-scale, H/L pan, ? opens the
+    // Mermaid help overlay; the app would otherwise intercept them.
     fn consumes_key(&self, key: char) -> bool {
-        matches!(key, '0' | 'm' | 'A' | 'H' | 'L')
+        matches!(key, '0' | 'm' | 'A' | 'H' | 'L' | '?')
     }
 
     fn keybindings(&self) -> Vec<HelpEntry> {
