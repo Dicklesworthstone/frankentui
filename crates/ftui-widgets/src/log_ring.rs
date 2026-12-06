@@ -152,9 +152,12 @@ impl<T> LogRing<T> {
         self.total_count.saturating_sub(self.ring.len())
     }
 
-    /// Last absolute index (most recent item).
+    /// Last absolute index (most recent item ever pushed).
     ///
-    /// Returns `None` if the ring is empty.
+    /// Returns `None` if no items have been pushed since creation or
+    /// [`reset`](Self::reset). Note that [`clear`](Self::clear) and
+    /// [`drain`](Self::drain) preserve `total_count` for absolute indexing, so
+    /// this still returns `Some(total_count - 1)` when `total_count > 0`.
     #[must_use = "use the returned index (if any)"]
     pub fn last_index(&self) -> Option<usize> {
         if self.total_count > 0 {

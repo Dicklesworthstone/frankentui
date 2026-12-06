@@ -1332,8 +1332,9 @@ struct CachedEntry {
 pub struct IncrementalScorer {
     /// Underlying scorer.
     scorer: BayesianScorer,
-    /// Previous query string.
-    prev_query: String,
+    /// Previous lowercased query string (pruning compares lowercased forms so
+    /// context-sensitive Unicode case folding like Greek Final Sigma stays exact).
+    prev_query_lower: String,
     /// Cached matching entries from the previous pass.
     cache: Vec<CachedEntry>,
     /// Generation counter for corpus change detection.
@@ -1374,7 +1375,7 @@ impl IncrementalScorer {
     pub fn new() -> Self {
         Self {
             scorer: BayesianScorer::fast(),
-            prev_query: String::new(),
+            prev_query_lower: String::new(),
             cache: Vec::new(),
             corpus_generation: 0,
             corpus_len: 0,
@@ -1386,7 +1387,7 @@ impl IncrementalScorer {
     pub fn with_scorer(scorer: BayesianScorer) -> Self {
         Self {
             scorer,
-            prev_query: String::new(),
+            prev_query_lower: String::new(),
             cache: Vec::new(),
             corpus_generation: 0,
             corpus_len: 0,
@@ -1396,7 +1397,7 @@ impl IncrementalScorer {
 
     /// Invalidate the cache (e.g., when corpus changes).
     pub fn invalidate(&mut self) {
-        self.prev_query.clear();
+        self.prev_query_lower.clear();
         self.cache.clear();
         self.corpus_generation = self.corpus_generation.wrapping_add(1);
     }
@@ -1443,12 +1444,12 @@ impl IncrementalScorer {
             self.corpus_len = corpus.len();
         }
 
-        // Determine if we can use incremental scoring.
-        let can_prune = !self.prev_query.is_empty()
-            && query.starts_with(&self.prev_query)
+        // Determine if we can use incremental scoring using lowercased forms.
+        let query_lower = query.to_lowercase();
+        let can_prune = !self.prev_query_lower.is_empty()
+            && query_lower.starts_with(&self.prev_query_lower)
             && !self.cache.is_empty();
 
-        let query_lower = query.to_lowercase();
         let results = if can_prune {
             self.score_incremental(query, &query_lower, corpus)
         } else {
@@ -1456,8 +1457,7 @@ impl IncrementalScorer {
         };
 
         // Update cache state.
-        self.prev_query.clear();
-        self.prev_query.push_str(query);
+        self.prev_query_lower = query_lower;
         self.cache = results
             .iter()
             .map(|(idx, _result)| CachedEntry { corpus_index: *idx })
@@ -1490,12 +1490,12 @@ impl IncrementalScorer {
             self.corpus_len = corpus.len();
         }
 
-        // Determine if we can use incremental scoring.
-        let can_prune = !self.prev_query.is_empty()
-            && query.starts_with(&self.prev_query)
+        // Determine if we can use incremental scoring using lowercased forms.
+        let query_lower = query.to_lowercase();
+        let can_prune = !self.prev_query_lower.is_empty()
+            && query_lower.starts_with(&self.prev_query_lower)
             && !self.cache.is_empty();
 
-        let query_lower = query.to_lowercase();
         let results = if can_prune {
             self.score_incremental_lowered(query, &query_lower, corpus, corpus_lower)
         } else {
@@ -1503,8 +1503,7 @@ impl IncrementalScorer {
         };
 
         // Update cache state.
-        self.prev_query.clear();
-        self.prev_query.push_str(query);
+        self.prev_query_lower = query_lower;
         self.cache = results
             .iter()
             .map(|(idx, _result)| CachedEntry { corpus_index: *idx })
@@ -1543,12 +1542,12 @@ impl IncrementalScorer {
             self.corpus_len = corpus.len();
         }
 
-        // Determine if we can use incremental scoring.
-        let can_prune = !self.prev_query.is_empty()
-            && query.starts_with(&self.prev_query)
+        // Determine if we can use incremental scoring using lowercased forms.
+        let query_lower = query.to_lowercase();
+        let can_prune = !self.prev_query_lower.is_empty()
+            && query_lower.starts_with(&self.prev_query_lower)
             && !self.cache.is_empty();
 
-        let query_lower = query.to_lowercase();
         let results = if can_prune {
             self.score_incremental_lowered_with_words(
                 query,
@@ -1568,8 +1567,7 @@ impl IncrementalScorer {
         };
 
         // Update cache state.
-        self.prev_query.clear();
-        self.prev_query.push_str(query);
+        self.prev_query_lower = query_lower;
         self.cache = results
             .iter()
             .map(|(idx, _result)| CachedEntry { corpus_index: *idx })
@@ -1837,12 +1835,7 @@ impl IncrementalScorer {
             }
         }
 
-        results.sort_by(|a, b| {
-            b.1.score
-                .partial_cmp(&a.1.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.1.match_type.cmp(&a.1.match_type))
-        });
+        results.sort_unstable_by(compare_ranked_match_results);
 
         results
     }
@@ -4108,5 +4101,40 @@ mod perf_tests {
                 "score_with_lowered_title({query:?}, {title:?}) falsely rejected"
             );
         }
+    }
+
+    #[test]
+    fn incremental_scorer_handles_greek_final_sigma_and_tie_break_order() {
+        // 1. Greek Final Sigma: "ΑΣ".to_lowercase() == "ας", while "ΑΣΑ".to_lowercase() == "ασα".
+        let mut scorer = IncrementalScorer::new();
+        let corpus = ["ας", "ασα"];
+        let first = scorer.score_corpus("ΑΣ", &corpus, Some(1));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 0);
+        let second = scorer.score_corpus("ΑΣΑ", &corpus, Some(1));
+        assert!(
+            second
+                .iter()
+                .any(|(idx, r)| *idx == 1 && r.match_type == MatchType::Exact),
+            "incremental scorer must not miss exact match on Final Sigma extension: {second:?}"
+        );
+
+        // 2. Corpus-index tie-breaking must match full scan on incremental word-start scan.
+        let mut inc = IncrementalScorer::new();
+        let mut full = IncrementalScorer::new();
+        let titles: Vec<String> = vec!["x_ab_c".into(), "x_a_bc".into()];
+        let lowers: Vec<String> = titles.iter().map(|s| s.to_lowercase()).collect();
+        let words: Vec<Vec<usize>> = titles
+            .iter()
+            .map(|s| crate::command_palette::compute_word_starts(s))
+            .collect();
+        let _ = inc.score_corpus_with_lowered_and_words("ab", &titles, &lowers, &words, Some(1));
+        let inc_abc =
+            inc.score_corpus_with_lowered_and_words("abc", &titles, &lowers, &words, Some(1));
+        let full_abc =
+            full.score_corpus_with_lowered_and_words("abc", &titles, &lowers, &words, Some(1));
+        let inc_ids: Vec<usize> = inc_abc.iter().map(|(i, _)| *i).collect();
+        let full_ids: Vec<usize> = full_abc.iter().map(|(i, _)| *i).collect();
+        assert_eq!(inc_ids, full_ids);
     }
 }

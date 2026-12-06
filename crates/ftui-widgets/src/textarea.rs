@@ -1268,13 +1268,22 @@ impl TextArea {
             } else {
                 let mut g_idx = 0;
                 let mut v_w = 0;
+                let mut slice_graphemes = 0;
                 for g in slice.text.graphemes(true) {
+                    slice_graphemes += 1;
                     let w = display_width(g);
                     if v_w + w > target_in_slice {
-                        break;
+                        continue;
                     }
-                    v_w += w;
-                    g_idx += 1;
+                    if g_idx + 1 == slice_graphemes {
+                        v_w += w;
+                        g_idx += 1;
+                    }
+                }
+                // On a non-last wrapped slice, grapheme index `slice_graphemes`
+                // maps to the start of the NEXT visual row; cap inside this row.
+                if current_v_row + 1 < slices.len() && slice_graphemes > 0 {
+                    g_idx = g_idx.min(slice_graphemes - 1);
                 }
 
                 let line_start_byte = nav.to_byte_index(nav.from_line_grapheme(cursor.line, 0));
@@ -1372,13 +1381,22 @@ impl TextArea {
             } else {
                 let mut g_idx = 0;
                 let mut v_w = 0;
+                let mut slice_graphemes = 0;
                 for g in slice.text.graphemes(true) {
+                    slice_graphemes += 1;
                     let w = display_width(g);
                     if v_w + w > target_in_slice {
-                        break;
+                        continue;
                     }
-                    v_w += w;
-                    g_idx += 1;
+                    if g_idx + 1 == slice_graphemes {
+                        v_w += w;
+                        g_idx += 1;
+                    }
+                }
+                // On a non-last wrapped slice, grapheme index `slice_graphemes`
+                // maps to the start of the NEXT visual row; cap inside this row.
+                if current_v_row + 1 < slices.len() && slice_graphemes > 0 {
+                    g_idx = g_idx.min(slice_graphemes - 1);
                 }
 
                 let line_start_byte = nav.to_byte_index(nav.from_line_grapheme(cursor.line, 0));
@@ -4120,5 +4138,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn soft_wrap_vertical_movement_stays_on_target_wrapped_slice() {
+        let mut ta = TextArea::new()
+            .with_text("aaaa bbbb cccc dddd ")
+            .with_soft_wrap(true);
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::new(10, 4, &mut pool);
+        Widget::render(&ta, Rect::new(0, 0, 10, 4), &mut frame);
+
+        // Place cursor at end of slice 1 (grapheme 20, visual col 10) and press Up.
+        ta.move_to_document_end();
+        assert_eq!(ta.cursor().grapheme, 20);
+        ta.move_up();
+        assert!(
+            ta.cursor().grapheme < 10,
+            "pressing Up from end of wrapped slice 1 must land inside slice 0, got grapheme {}",
+            ta.cursor().grapheme
+        );
     }
 }

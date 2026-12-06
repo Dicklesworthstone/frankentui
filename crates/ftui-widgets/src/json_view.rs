@@ -351,15 +351,20 @@ impl JsonView {
                     // Check if next non-whitespace is closing bracket
                     skip_ws(&mut chars);
                     let next = chars.peek().copied();
-                    if next == Some('}') || next == Some(']') {
+                    if (ch == '{' && next == Some('}')) || (ch == '[' && next == Some(']')) {
                         // Empty object/array
                         let closing = chars.next().unwrap();
                         current_line.push(JsonToken::Punctuation(closing.to_string()));
-                        // Check for comma
+                        // Check for comma and start a new line for the next sibling.
                         skip_ws(&mut chars);
                         if chars.peek() == Some(&',') {
                             chars.next();
                             current_line.push(JsonToken::Punctuation(",".to_string()));
+                            lines.push(current_line);
+                            current_line = vec![JsonToken::Whitespace(make_indent(
+                                depth.min(MAX_DEPTH),
+                                self.indent,
+                            ))];
                         }
                     } else {
                         depth += 1;
@@ -680,7 +685,7 @@ fn line_closes(tokens: &[JsonToken]) -> bool {
 }
 
 fn line_key(tokens: &[JsonToken]) -> Option<String> {
-    tokens.iter().find_map(|t| {
+    tokens.iter().rev().find_map(|t| {
         if let JsonToken::Key(k) = t {
             let unquoted = k
                 .strip_prefix('"')
@@ -2007,5 +2012,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sibling_after_empty_object_or_array_gets_own_line_and_path() {
+        let view = JsonView::new(r#"{"a": {}, "b": {"x": 1}}"#);
+        let state = JsonViewState::default();
+        let lines = view.lines_with_state(&state);
+        let b_line = lines
+            .iter()
+            .find(|l| {
+                l.path
+                    .as_ref()
+                    .is_some_and(|p| p.as_slice() == [JsonPathSegment::Key("b".into())])
+            })
+            .expect("sibling 'b' after empty object must get its own JsonPath [Key(\"b\")]");
+        assert!(b_line.foldable);
     }
 }

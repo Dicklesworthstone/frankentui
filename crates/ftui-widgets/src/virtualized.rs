@@ -560,20 +560,23 @@ impl<T> Virtualized<T> {
                 count
             }
             ItemHeight::VariableFenwick(tracker) => {
-                // O(log n) using Fenwick tree
+                // O(log n) using Fenwick tree, bounded strictly to populated items `0..len`.
                 let len = self.len();
                 let start = self.scroll_offset.min(len.saturating_sub(1));
-                let total = tracker.total_height_exact();
+                let total = tracker.offset_of_item_exact(len);
                 let suffix = total.saturating_sub(tracker.offset_of_item_exact(start));
                 if suffix < u64::from(viewport_height) {
                     // Same bottom anchoring as the Variable arm, in O(log n):
                     // when the last screenful is shown, its first (possibly
                     // partially visible) item contains offset total-viewport.
                     let anchor = total.saturating_sub(u64::from(viewport_height));
-                    len.saturating_sub(tracker.find_item_at_offset_exact(anchor))
-                        .max(1)
+                    let first = tracker.find_item_at_offset_exact(anchor).min(len);
+                    len.saturating_sub(first).max(1)
                 } else {
-                    tracker.visible_count(start, viewport_height).max(1)
+                    tracker
+                        .visible_count(start, viewport_height)
+                        .min(len.saturating_sub(start))
+                        .max(1)
                 }
             }
         };
@@ -6236,5 +6239,21 @@ mod tests {
         assert_eq!(frame.pool.get(wide_id), Some("界"));
         assert!(frame.buffer.get(1, 0).unwrap().is_continuation());
         assert_eq!(frame.buffer.get(2, 0).unwrap().content.as_char(), Some('A'));
+    }
+
+    #[test]
+    fn fenwick_visible_range_ignores_unpopulated_capacity_slots() {
+        let mut v: Virtualized<usize> =
+            Virtualized::new(100).with_variable_heights_fenwick(10, 100);
+        for i in 0..5 {
+            v.push(i);
+            v.observe_height(i, 1);
+        }
+        v.scroll_to_bottom();
+        assert_eq!(
+            v.visible_range(10),
+            0..5,
+            "unpopulated Fenwick capacity slots must not hide populated items"
+        );
     }
 }

@@ -1392,6 +1392,9 @@ impl CommandPalette {
 
     /// Draw the filtered results list.
     fn draw_results(&self, area: Rect, frame: &mut Frame) {
+        if area.is_empty() {
+            return;
+        }
         if self.filtered.is_empty() {
             // Empty state.
             let msg = if self.query.is_empty() {
@@ -3685,6 +3688,23 @@ mod widget_tests {
             .map(|found| found.action.title.as_str())
             .collect();
         assert_eq!(ranked, ["Save File", "Close Tab"], "registration order");
+    }
+
+    #[test]
+    fn empty_results_in_height_5_area_do_not_overwrite_bottom_border() {
+        let mut palette = CommandPalette::new();
+        palette.open();
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(40, 5, &mut pool);
+        Widget::render(&palette, Rect::new(0, 0, 40, 5), &mut frame);
+        // Bottom border of the 3-row palette sits at y=3 and must not contain "No actions".
+        let row3: String = (0..40)
+            .filter_map(|x| frame.buffer.get(x, 3).and_then(|c| c.content.as_char()))
+            .collect();
+        assert!(
+            !row3.contains("No actions"),
+            "empty results must not overwrite bottom border: {row3:?}"
+        );
     }
 }
 mod property_tests;

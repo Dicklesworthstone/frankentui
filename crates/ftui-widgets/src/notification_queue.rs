@@ -287,8 +287,12 @@ impl NotificationQueue {
         self.stats.total_pushed += 1;
         let queued = QueuedNotification::new(self.apply_default_duration(toast), priority);
 
-        // Check deduplication
-        if !self.dedup_check(queued.content_hash) {
+        // Check deduplication without mutating recent_hashes yet so an overflow
+        // rejection cannot poison subsequent retries within the dedup window.
+        let now = Instant::now();
+        self.recent_hashes
+            .retain(|_, t| now.saturating_duration_since(*t) < self.dedup_window);
+        if self.recent_hashes.contains_key(&queued.content_hash) {
             self.stats.dedup_count += 1;
             return false;
         }
@@ -307,6 +311,8 @@ impl NotificationQueue {
                 return false;
             }
         }
+
+        self.recent_hashes.insert(queued.content_hash, now);
 
         // Insert based on priority
         if priority == NotificationPriority::Urgent {
@@ -400,9 +406,14 @@ impl NotificationQueue {
             }
         }
 
-        // Promote from queue to visible
+        // Promote from queue to visible, resetting display/entrance timestamps so
+        // time spent waiting in the queue does not expire the toast or skip entrance.
         while self.visible.len() < self.config.max_visible {
-            if let Some(queued) = self.queue.pop_front() {
+            if let Some(mut queued) = self.queue.pop_front() {
+                queued.toast.state.created_at = now;
+                queued.toast.state.animation.phase_started = now;
+                queued.toast.state.total_paused = Duration::ZERO;
+                queued.toast.state.pause_started = None;
                 let id = queued.toast.id;
                 self.visible.push(queued.toast);
                 actions.push(QueueAction::Show(id));
@@ -498,23 +509,6 @@ impl NotificationQueue {
     }
 
     // --- Internal methods ---
-
-    /// Check if a content hash is a duplicate within the dedup window.
-    fn dedup_check(&mut self, hash: u64) -> bool {
-        let now = Instant::now();
-
-        // Clean old hashes
-        self.recent_hashes
-            .retain(|_, t| now.saturating_duration_since(*t) < self.dedup_window);
-
-        // Check if duplicate
-        if self.recent_hashes.contains_key(&hash) {
-            return false;
-        }
-
-        self.recent_hashes.insert(hash, now);
-        true
-    }
 
     /// Find the index of the lowest priority item in the queue.
     fn find_lowest_priority_index(&self) -> Option<usize> {
@@ -1046,5 +1040,51 @@ mod tests {
         let (_, x, y) = queue.calculate_positions(40, 10, 0)[0];
         let cell = frame.buffer.get(x, y).expect("cell should exist");
         assert!(!cell.is_empty(), "stack should render toast content");
+    }
+
+    #[test]
+    fn promoted_toast_resets_timers_and_overflow_does_not_poison_dedup() {
+        // 1. Overflow rejection must not poison the dedup cache for retries.
+        let mut q = NotificationQueue::new(
+            QueueConfig::default()
+                .max_visible(1)
+                .max_queued(1)
+                .dedup_window_ms(60_000),
+        );
+        assert!(q.push(make_toast("first"), NotificationPriority::Normal));
+        assert!(!q.push(make_toast("rejected"), NotificationPriority::Normal));
+        // Free queue slot by promoting "first" into visible.
+        q.tick(Duration::from_millis(16));
+        assert!(
+            q.push(make_toast("rejected"), NotificationPriority::Normal),
+            "retrying an overflow-rejected toast must succeed once space opens"
+        );
+
+        // 2. A toast waiting in the queue past its duration must NOT expire immediately
+        // when promoted to visible.
+        let mut q2 = NotificationQueue::new(
+            QueueConfig::default()
+                .max_visible(1)
+                .default_duration(Duration::from_millis(500)),
+        );
+        let t1 = Toast::new("blocker").duration(Duration::from_millis(500));
+        let mut t2 = Toast::new("queued-old").duration(Duration::from_millis(500));
+        // Backdate created_at so it would already be expired if not reset on promotion.
+        t2.state.created_at = Instant::now() - Duration::from_secs(10);
+        t2.state.animation.phase_started = Instant::now() - Duration::from_secs(10);
+        q2.push(t1, NotificationPriority::Normal);
+        q2.push(t2, NotificationPriority::Normal);
+        q2.tick(Duration::from_millis(16));
+        assert_eq!(q2.visible().len(), 1);
+        // Dismiss blocker and drain it so t2 is promoted.
+        let id1 = q2.visible()[0].id;
+        q2.dismiss(id1);
+        q2.visible_mut()[0].state.animation.phase = crate::toast::ToastAnimationPhase::Hidden;
+        q2.tick(Duration::from_millis(16));
+        assert_eq!(q2.visible().len(), 1);
+        assert!(
+            !q2.visible()[0].is_expired(),
+            "promoted toast must get a fresh display timer upon becoming visible"
+        );
     }
 }
