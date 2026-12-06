@@ -847,16 +847,14 @@ impl TerminalState {
 
         // Need at least 2 columns remaining; if only 1, wrap first
         if x >= width.saturating_sub(1) && self.modes.contains(TerminalModes::WRAP) {
-            // Mark the unused rightmost column as wrap padding when width >= 2 so
-            // soft-wrapped text extraction does not emit a phantom space.
+            // Mark the unused rightmost column as default-styled wrap padding when
+            // width >= 2 so soft-wrapped text extraction does not emit a phantom space
+            // and the incoming glyph's SGR pen does not bleed onto the previous row.
             if width >= 2
                 && x == width.saturating_sub(1)
                 && let Some(pad) = self.grid.cell_mut(x, y)
             {
-                pad.ch = WIDE_CONTINUATION;
-                pad.fg = self.pen.fg;
-                pad.bg = self.pen.bg;
-                pad.attrs = self.pen.attrs;
+                *pad = Cell::new(WIDE_CONTINUATION);
                 self.dirty.mark(x, y);
             }
             // Not enough room — mark current row as soft-wrapped and wrap
@@ -2792,12 +2790,19 @@ mod tests {
         // Out-of-bounds y clamped onto the same final row must still order x ascending.
         assert_eq!(grid.extract_text(4, 1, 1, 99), "orld");
 
-        // Early wide-char wrap at column width - 1 must not emit a phantom space.
+        // Early wide-char wrap at column width - 1 must not emit a phantom space
+        // or bleed the incoming glyph's SGR pen onto the previous row.
         let mut wide_state = TerminalState::new(5, 2);
         for ch in ['A', 'B', 'C', 'D'] {
             wide_state.put_char(ch);
         }
+        wide_state.pen_mut().attrs = CellAttrs::REVERSE;
         wide_state.put_char_wide('漢');
         assert_eq!(wide_state.grid().extract_text(0, 0, 4, 1), "ABCD漢");
+        assert_eq!(
+            wide_state.cell(4, 0).unwrap().attrs,
+            CellAttrs::NONE,
+            "wrap-padding cell must keep default attributes instead of incoming pen"
+        );
     }
 }

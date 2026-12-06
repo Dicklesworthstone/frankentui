@@ -522,14 +522,14 @@ impl<M: Model> StepProgram<M> {
             }
         }
 
-        // 1b. Process all pending events.
+        // 1b. Process all pending events (only while still running; a pre-drain
+        // LongPress handler may have returned Cmd::Quit and already run on_shutdown).
         let mut events_processed: u32 = 0;
-        while let Some(event) = self.backend.events.read_event()? {
+        while self.running
+            && let Some(event) = self.backend.events.read_event()?
+        {
             events_processed += 1;
             self.handle_event(event);
-            if !self.running {
-                break;
-            }
         }
 
         // 1c. Re-poll long-press deadline (idempotent; handles zero-threshold presses
@@ -2815,5 +2815,67 @@ mod tests {
             "LongPress due before queued MouseUp must still be delivered: {:?}",
             &prog.model().gestures[before_count..]
         );
+
+        // If a pre-drain LongPress returns Cmd::Quit, queued events must NOT be
+        // dispatched after on_shutdown() and must remain in pending_events().
+        struct QuitOnLongPress {
+            updates_after_shutdown: usize,
+            shutdown: bool,
+        }
+        impl Model for QuitOnLongPress {
+            type Message = Event;
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                if self.shutdown {
+                    self.updates_after_shutdown += 1;
+                }
+                Cmd::none()
+            }
+            fn view(&self, _frame: &mut Frame) {}
+            fn on_gesture(&mut self, gesture: SemanticEvent) -> Cmd<Self::Message> {
+                if matches!(gesture, SemanticEvent::LongPress { .. }) {
+                    Cmd::quit()
+                } else {
+                    Cmd::none()
+                }
+            }
+            fn on_shutdown(&mut self) -> Cmd<Self::Message> {
+                self.shutdown = true;
+                Cmd::none()
+            }
+        }
+        let mut quit_prog = StepProgram::new(
+            QuitOnLongPress {
+                updates_after_shutdown: 0,
+                shutdown: false,
+            },
+            40,
+            12,
+        )
+        .with_gestures(GestureConfig {
+            long_press_threshold: Duration::from_millis(200),
+            ..GestureConfig::default()
+        });
+        quit_prog.init().unwrap();
+        quit_prog
+            .push_event(Event::Mouse(MouseEvent::new(
+                MouseEventKind::Down(MouseButton::Left),
+                2,
+                2,
+            )))
+            .unwrap();
+        quit_prog.step().unwrap();
+        quit_prog.advance_time(Duration::from_millis(250));
+        quit_prog
+            .push_event(Event::Mouse(MouseEvent::new(
+                MouseEventKind::Up(MouseButton::Left),
+                2,
+                2,
+            )))
+            .unwrap();
+        let step_res = quit_prog.step().unwrap();
+        assert!(!step_res.running);
+        assert_eq!(step_res.events_processed, 0);
+        assert_eq!(quit_prog.model().updates_after_shutdown, 0);
+        assert_eq!(quit_prog.take_pending_events().len(), 1);
     }
 }

@@ -216,6 +216,43 @@ impl<'a> StatusLine<'a> {
         let mut remainder = extra.checked_rem(spacers).unwrap_or(0);
         let mut prev_item = false;
 
+        // When an RTL slot overflows its available span, lay out items in logical
+        // order from the RTL start edge (visual right) leftward so logical-first
+        // items keep priority and only trailing items truncate — mirroring LTR.
+        if rtl && fixed_width > available {
+            let mut cursor_right = max_x;
+            for item in items {
+                if cursor_right <= x {
+                    break;
+                }
+                if matches!(item, StatusItem::Spacer) {
+                    prev_item = false;
+                    continue;
+                }
+                if prev_item && !self.separator.is_empty() {
+                    let sep_w = display_width(self.separator).min(usize::from(u16::MAX)) as u16;
+                    let avail = cursor_right.saturating_sub(x);
+                    let sep_x = cursor_right.saturating_sub(sep_w).max(x);
+                    draw_text_span(frame, sep_x, y, self.separator, style, cursor_right);
+                    cursor_right = sep_x;
+                    if sep_w >= avail || cursor_right <= x {
+                        break;
+                    }
+                }
+                let text = item.render_to_string();
+                let text_w = display_width(&text).min(usize::from(u16::MAX)) as u16;
+                let avail = cursor_right.saturating_sub(x);
+                let item_x = cursor_right.saturating_sub(text_w).max(x);
+                draw_text_span(frame, item_x, y, &text, style, cursor_right);
+                cursor_right = item_x;
+                prev_item = true;
+                if text_w >= avail {
+                    break;
+                }
+            }
+            return max_x;
+        }
+
         let len = items.len();
         for idx in 0..len {
             let item = if rtl {
@@ -296,7 +333,7 @@ impl Widget for StatusLine<'_> {
         let center_spacers = self.spacer_count(&self.center);
         let available_center = width.saturating_sub(left_width).saturating_sub(right_width);
         let center_target_width = if center_width > 0 && center_spacers > 0 {
-            available_center
+            available_center.max(center_width)
         } else {
             center_width
         };
@@ -878,5 +915,30 @@ mod tests {
         frame4.text_direction = ftui_render::frame::TextDirection::Rtl;
         narrow.render(Rect::new(0, 0, 10, 1), &mut frame4);
         assert_eq!(row_full(&frame4.buffer, 0, 10), "RVERYLONGT");
+
+        // Multi-item RTL overflow keeps logical-first items intact at the RTL start edge.
+        let multi_overflow = StatusLine::new()
+            .left(StatusItem::text("FIRST"))
+            .left(StatusItem::text("SECOND"))
+            .right(StatusItem::text("R"));
+        let mut frame5 = Frame::new(10, 1, &mut pool);
+        frame5.text_direction = ftui_render::frame::TextDirection::Rtl;
+        multi_overflow.render(Rect::new(0, 0, 10, 1), &mut frame5);
+        assert_eq!(row_full(&frame5.buffer, 0, 10), "RSEC FIRST");
+
+        // Center with a spacer that overflows available space must be skipped, not truncated.
+        let wide_center = StatusLine::new()
+            .left(StatusItem::text("LEFT"))
+            .center(StatusItem::text("CENTER_A"))
+            .center(StatusItem::spacer())
+            .center(StatusItem::text("CENTER_B"))
+            .right(StatusItem::text("RIGHT"));
+        let mut frame6 = Frame::new(14, 1, &mut pool);
+        wide_center.render(Rect::new(0, 0, 14, 1), &mut frame6);
+        let row6 = row_full(&frame6.buffer, 0, 14);
+        assert!(
+            !row6.contains("CENTER"),
+            "Overflowing center with spacer must be skipped: '{row6}'"
+        );
     }
 }

@@ -129,16 +129,17 @@ impl TerminalEmulator {
     }
 
     /// Convert a terminal cell while ensuring wide glyphs at the right edge of
-    /// `area` cannot overflow into adjacent panes/borders or leave stale cells.
+    /// the visible clip region cannot overflow into adjacent panes/borders or
+    /// leave stale cells.
     fn convert_cell_clamped(
         &self,
         term_cell: &super::state::Cell,
-        x: usize,
-        area_width: usize,
+        buf_x: u16,
+        clip_right: u16,
     ) -> BufferCell {
         let buf_cell = self.convert_cell(term_cell);
         let width = buf_cell.content.width();
-        if width > 1 && x.saturating_add(width) > area_width {
+        if width > 1 && usize::from(buf_x).saturating_add(width) > usize::from(clip_right) {
             self.convert_cell_with_char(term_cell, ' ')
         } else {
             buf_cell
@@ -248,118 +249,138 @@ impl StatefulWidget for TerminalEmulator {
             return;
         }
 
+        let clip = area.intersection(&frame.buffer.current_scissor());
         let terminal = &state.terminal;
 
-        // If scrolled into scrollback, render scrollback lines first
-        if state.scroll_offset > 0 {
-            let scrollback = terminal.scrollback();
-            let scroll_lines = state.scroll_offset.min(area.height as usize);
+        if !clip.is_empty() {
+            // If scrolled into scrollback, render scrollback lines first
+            if state.scroll_offset > 0 {
+                let scrollback = terminal.scrollback();
+                let scroll_lines = state.scroll_offset.min(area.height as usize);
 
-            // Render scrollback lines at the top
-            for y in 0..scroll_lines {
-                let scrollback_line_idx = state.scroll_offset - 1 - y;
-                if let Some(line) = scrollback.line(scrollback_line_idx) {
-                    let buf_y = area.y.saturating_add(y as u16);
-                    for (x, term_cell) in line.iter().enumerate() {
-                        if x >= area.width as usize {
-                            break;
+                // Render scrollback lines at the top
+                for y in 0..scroll_lines {
+                    let scrollback_line_idx = state.scroll_offset - 1 - y;
+                    if let Some(line) = scrollback.line(scrollback_line_idx) {
+                        let buf_y = area.y.saturating_add(y as u16);
+                        if buf_y < clip.y || buf_y >= clip.bottom() {
+                            continue;
                         }
-                        if term_cell.is_wide_continuation() {
-                            let preceded_by_wide = x
-                                .checked_sub(1)
-                                .and_then(|px| line.get(px))
-                                .is_some_and(|prev| {
-                                    !prev.is_wide_continuation()
-                                        && BufferCell::from_char(prev.ch).content.width() > 1
-                                });
-                            if preceded_by_wide {
-                                continue;
+                        for (x, term_cell) in line.iter().enumerate() {
+                            if x >= area.width as usize {
+                                break;
                             }
                             let buf_x = area.x.saturating_add(x as u16);
-                            let buf_cell = self.convert_cell_with_char(term_cell, ' ');
-                            frame.buffer.set_fast(buf_x, buf_y, buf_cell);
-                            continue;
-                        }
-                        let buf_x = area.x.saturating_add(x as u16);
-                        let buf_cell = self.convert_cell_clamped(term_cell, x, area.width as usize);
-                        frame.buffer.set_fast(buf_x, buf_y, buf_cell);
-                    }
-                }
-            }
-
-            // Render visible portion of current grid below scrollback
-            let grid_start_y = scroll_lines as u16;
-            let grid_lines = area.height.saturating_sub(grid_start_y);
-            for y in 0..grid_lines.min(terminal.height()) {
-                let buf_y = area.y.saturating_add(grid_start_y).saturating_add(y);
-                for x in 0..area.width.min(terminal.width()) {
-                    if let Some(term_cell) = terminal.cell(x, y) {
-                        if term_cell.is_wide_continuation() {
-                            let preceded_by_wide = x
-                                .checked_sub(1)
-                                .and_then(|px| terminal.cell(px, y))
-                                .is_some_and(|prev| {
-                                    !prev.is_wide_continuation()
-                                        && BufferCell::from_char(prev.ch).content.width() > 1
-                                });
-                            if preceded_by_wide {
+                            if buf_x < clip.x || buf_x >= clip.right() {
                                 continue;
                             }
-                            let buf_x = area.x.saturating_add(x);
-                            let buf_cell = self.convert_cell_with_char(term_cell, ' ');
-                            frame.buffer.set_fast(buf_x, buf_y, buf_cell);
-                            continue;
-                        }
-                        let buf_x = area.x.saturating_add(x);
-                        let buf_cell = self.convert_cell_clamped(
-                            term_cell,
-                            usize::from(x),
-                            usize::from(area.width),
-                        );
-                        frame.buffer.set_fast(buf_x, buf_y, buf_cell);
-                    }
-                }
-            }
-        } else {
-            // No scrollback offset - render current grid
-            for y in 0..area.height.min(terminal.height()) {
-                let buf_y = area.y.saturating_add(y);
-                for x in 0..area.width.min(terminal.width()) {
-                    if let Some(term_cell) = terminal.cell(x, y) {
-                        if term_cell.is_wide_continuation() {
-                            let preceded_by_wide = x
-                                .checked_sub(1)
-                                .and_then(|px| terminal.cell(px, y))
-                                .is_some_and(|prev| {
-                                    !prev.is_wide_continuation()
-                                        && BufferCell::from_char(prev.ch).content.width() > 1
-                                });
-                            if preceded_by_wide {
+                            if term_cell.is_wide_continuation() {
+                                let preceded_by_wide = buf_x > clip.x
+                                    && x.checked_sub(1).and_then(|px| line.get(px)).is_some_and(
+                                        |prev| {
+                                            !prev.is_wide_continuation()
+                                                && BufferCell::from_char(prev.ch).content.width()
+                                                    > 1
+                                        },
+                                    );
+                                if preceded_by_wide {
+                                    continue;
+                                }
+                                let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                                frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                                 continue;
                             }
-                            let buf_x = area.x.saturating_add(x);
-                            let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                            let buf_cell =
+                                self.convert_cell_clamped(term_cell, buf_x, clip.right());
                             frame.buffer.set_fast(buf_x, buf_y, buf_cell);
-                            continue;
                         }
-                        let buf_x = area.x.saturating_add(x);
-                        let buf_cell = self.convert_cell_clamped(
-                            term_cell,
-                            usize::from(x),
-                            usize::from(area.width),
-                        );
-                        frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                     }
                 }
-            }
 
-            // Render cursor (only when not scrolled)
-            let cursor = terminal.cursor();
-            if cursor.x < area.width && cursor.y < area.height {
-                let cursor_x = area.x.saturating_add(cursor.x);
-                let cursor_y = area.y.saturating_add(cursor.y);
-                if cursor_x < area.right() && cursor_y < area.bottom() {
-                    self.apply_cursor(cursor, cursor_x, cursor_y, frame);
+                // Render visible portion of current grid below scrollback
+                let grid_start_y = scroll_lines as u16;
+                let grid_lines = area.height.saturating_sub(grid_start_y);
+                for y in 0..grid_lines.min(terminal.height()) {
+                    let buf_y = area.y.saturating_add(grid_start_y).saturating_add(y);
+                    if buf_y < clip.y || buf_y >= clip.bottom() {
+                        continue;
+                    }
+                    for x in 0..area.width.min(terminal.width()) {
+                        let buf_x = area.x.saturating_add(x);
+                        if buf_x < clip.x || buf_x >= clip.right() {
+                            continue;
+                        }
+                        if let Some(term_cell) = terminal.cell(x, y) {
+                            if term_cell.is_wide_continuation() {
+                                let preceded_by_wide = buf_x > clip.x
+                                    && x.checked_sub(1)
+                                        .and_then(|px| terminal.cell(px, y))
+                                        .is_some_and(|prev| {
+                                            !prev.is_wide_continuation()
+                                                && BufferCell::from_char(prev.ch).content.width()
+                                                    > 1
+                                        });
+                                if preceded_by_wide {
+                                    continue;
+                                }
+                                let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                                frame.buffer.set_fast(buf_x, buf_y, buf_cell);
+                                continue;
+                            }
+                            let buf_cell =
+                                self.convert_cell_clamped(term_cell, buf_x, clip.right());
+                            frame.buffer.set_fast(buf_x, buf_y, buf_cell);
+                        }
+                    }
+                }
+            } else {
+                // No scrollback offset - render current grid
+                for y in 0..area.height.min(terminal.height()) {
+                    let buf_y = area.y.saturating_add(y);
+                    if buf_y < clip.y || buf_y >= clip.bottom() {
+                        continue;
+                    }
+                    for x in 0..area.width.min(terminal.width()) {
+                        let buf_x = area.x.saturating_add(x);
+                        if buf_x < clip.x || buf_x >= clip.right() {
+                            continue;
+                        }
+                        if let Some(term_cell) = terminal.cell(x, y) {
+                            if term_cell.is_wide_continuation() {
+                                let preceded_by_wide = buf_x > clip.x
+                                    && x.checked_sub(1)
+                                        .and_then(|px| terminal.cell(px, y))
+                                        .is_some_and(|prev| {
+                                            !prev.is_wide_continuation()
+                                                && BufferCell::from_char(prev.ch).content.width()
+                                                    > 1
+                                        });
+                                if preceded_by_wide {
+                                    continue;
+                                }
+                                let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                                frame.buffer.set_fast(buf_x, buf_y, buf_cell);
+                                continue;
+                            }
+                            let buf_cell =
+                                self.convert_cell_clamped(term_cell, buf_x, clip.right());
+                            frame.buffer.set_fast(buf_x, buf_y, buf_cell);
+                        }
+                    }
+                }
+
+                // Render cursor (only when not scrolled)
+                let cursor = terminal.cursor();
+                if cursor.x < area.width && cursor.y < area.height {
+                    let cursor_x = area.x.saturating_add(cursor.x);
+                    let cursor_y = area.y.saturating_add(cursor.y);
+                    if cursor_x >= clip.x
+                        && cursor_x < clip.right()
+                        && cursor_y >= clip.y
+                        && cursor_y < clip.bottom()
+                    {
+                        self.apply_cursor(cursor, cursor_x, cursor_y, frame);
+                    }
                 }
             }
         }
@@ -1353,6 +1374,25 @@ mod tests {
             narrow_frame.buffer.get(3, 0).unwrap().content.as_char(),
             Some('│'),
             "adjacent border cell outside area must remain intact"
+        );
+
+        // Scissor clipping straddling a wide char on left and right edges clears
+        // both boundary cells instead of leaving stale contents behind.
+        let mut sc_frame = Frame::new(8, 2, &mut pool);
+        sc_frame.buffer.set_fast(1, 0, BufferCell::from_char('S'));
+        sc_frame.buffer.set_fast(2, 0, BufferCell::from_char('T'));
+        sc_frame.buffer.push_scissor(Rect::new(1, 0, 2, 1));
+        StatefulWidget::render(&widget, area, &mut sc_frame, &mut state);
+        sc_frame.buffer.pop_scissor();
+        assert_eq!(
+            sc_frame.buffer.get(1, 0).unwrap().content.as_char(),
+            Some(' '),
+            "continuation cell at left scissor edge must clear stale cell"
+        );
+        assert_eq!(
+            sc_frame.buffer.get(2, 0).unwrap().content.as_char(),
+            Some(' '),
+            "wide head at right scissor edge must clear stale cell"
         );
     }
 }

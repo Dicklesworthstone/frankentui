@@ -1682,6 +1682,10 @@ impl<'t> RenderState<'t> {
 
     fn inline_code(&mut self, code: &str) {
         self.prepare_inline_content();
+        if self.in_kbd {
+            self.kbd_buffer.push_str(code);
+            return;
+        }
         let mut span = Span::styled(format!("`{code}`"), self.theme.code_inline);
         if let Some(url) = self.current_link() {
             span = span.link(url);
@@ -1725,6 +1729,10 @@ impl<'t> RenderState<'t> {
     fn footnote_reference(&mut self, label: &str) {
         self.prepare_inline_content();
         let reference = format!("[^{label}]");
+        if self.in_kbd {
+            self.kbd_buffer.push_str(&reference);
+            return;
+        }
         self.current_spans
             .push(Span::styled(reference, self.theme.footnote_ref));
     }
@@ -1732,6 +1740,10 @@ impl<'t> RenderState<'t> {
     fn inline_math(&mut self, latex: &str) {
         self.prepare_inline_content();
         let unicode = cached_latex_to_unicode(self.math_cache, latex);
+        if self.in_kbd {
+            self.kbd_buffer.push_str(&unicode);
+            return;
+        }
         self.current_spans
             .push(Span::styled(unicode, self.theme.math_inline));
     }
@@ -1784,8 +1796,12 @@ impl<'t> RenderState<'t> {
             }
             if html_trimmed == "<kbd>" {
                 self.prepare_inline_content();
+                if self.in_kbd && !self.kbd_buffer.is_empty() {
+                    let prior = std::mem::take(&mut self.kbd_buffer);
+                    self.current_spans
+                        .push(Span::styled(format!("[{prior}]"), self.theme.code_inline));
+                }
                 self.in_kbd = true;
-                self.kbd_buffer.clear();
                 return;
             }
         }
@@ -1883,7 +1899,11 @@ impl<'t> RenderState<'t> {
                 let end_pos = start_pos + end_rel;
                 let content = &html[start_pos + 5..end_pos];
                 let subscript = to_unicode_subscript(content);
-                self.current_spans.push(Span::raw(subscript));
+                if self.in_kbd {
+                    self.kbd_buffer.push_str(&subscript);
+                } else {
+                    self.current_spans.push(Span::raw(subscript));
+                }
                 return;
             }
             if html_trimmed == "<sub>" {
@@ -1904,7 +1924,11 @@ impl<'t> RenderState<'t> {
                 let end_pos = start_pos + end_rel;
                 let content = &html[start_pos + 5..end_pos];
                 let superscript = to_unicode_superscript(content);
-                self.current_spans.push(Span::raw(superscript));
+                if self.in_kbd {
+                    self.kbd_buffer.push_str(&superscript);
+                } else {
+                    self.current_spans.push(Span::raw(superscript));
+                }
                 return;
             }
             if html_trimmed == "<sup>" {
@@ -4160,6 +4184,18 @@ The time complexity is **O(2^n)** which can be improved with memoization."#;
         assert!(
             split_kbd.contains("[Ctrl +C]"),
             "soft break inside <kbd> should stay inside brackets: {split_kbd:?}"
+        );
+
+        // Inline code inside split <kbd> and unclosed prior <kbd> must preserve order/text.
+        let code_in_kbd = plain(&renderer.render("<kbd>Ctrl+`a`</kbd>"));
+        assert!(
+            code_in_kbd.contains("[Ctrl+a]"),
+            "inline code inside <kbd> must stay in order: {code_in_kbd:?}"
+        );
+        let unclosed_nested_kbd = plain(&renderer.render("<kbd>Ctrl <kbd>C</kbd>"));
+        assert!(
+            unclosed_nested_kbd.contains("[Ctrl ]") && unclosed_nested_kbd.contains("[C]"),
+            "unclosed <kbd> before nested <kbd> must not drop buffered text: {unclosed_nested_kbd:?}"
         );
     }
 }

@@ -986,26 +986,44 @@ impl Screen for FileBrowser {
                 {
                     match code {
                         // Vim: k or Up for move up
-                        KeyCode::Up | KeyCode::Char('k') => self.picker.move_up(),
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.picker.move_up();
+                            self.preview_scroll = 0;
+                        }
                         // Vim: j or Down for move down
-                        KeyCode::Down | KeyCode::Char('j') => self.picker.move_down(),
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            self.picker.move_down();
+                            self.preview_scroll = 0;
+                        }
                         // Vim: g or Home for first (gg would require state, so single g)
                         KeyCode::Home | KeyCode::Char('g')
                             if !modifiers.contains(Modifiers::SHIFT) =>
                         {
-                            self.picker.move_to_first()
+                            self.picker.move_to_first();
+                            self.preview_scroll = 0;
                         }
                         // Vim: G or End for last
-                        KeyCode::End | KeyCode::Char('G') => self.picker.move_to_last(),
+                        KeyCode::End | KeyCode::Char('G') => {
+                            self.picker.move_to_last();
+                            self.preview_scroll = 0;
+                        }
                         // Vim: Ctrl+U for half-page up, or PageUp
-                        KeyCode::PageUp => self.picker.page_up(),
+                        KeyCode::PageUp => {
+                            self.picker.page_up();
+                            self.preview_scroll = 0;
+                        }
                         KeyCode::Char('u') if modifiers.contains(Modifiers::CTRL) => {
-                            self.picker.page_up()
+                            self.picker.page_up();
+                            self.preview_scroll = 0;
                         }
                         // Vim: Ctrl+D for half-page down, or PageDown
-                        KeyCode::PageDown => self.picker.page_down(),
+                        KeyCode::PageDown => {
+                            self.picker.page_down();
+                            self.preview_scroll = 0;
+                        }
                         KeyCode::Char('d') if modifiers.contains(Modifiers::CTRL) => {
-                            self.picker.page_down()
+                            self.picker.page_down();
+                            self.preview_scroll = 0;
                         }
                         // Toggle hidden files: '.' (unix convention, frees 'h' for navigation)
                         KeyCode::Char('.') => {
@@ -1014,6 +1032,7 @@ impl Screen for FileBrowser {
                                 allowed_extensions: vec![],
                                 show_hidden: self.show_hidden,
                             });
+                            self.preview_scroll = 0;
                             self.invalidate_preview_cache();
                         }
                         KeyCode::Enter => self.enter_selected_directory(),
