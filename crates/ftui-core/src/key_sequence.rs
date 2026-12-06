@@ -217,6 +217,15 @@ impl KeySequenceInterpreter {
             return KeySequenceAction::Emit(*event);
         }
 
+        // Discard expired buffered keys so events separated by >= sequence_timeout
+        // never falsely complete a multi-key sequence (e.g. DoubleEscape).
+        if let Some(start) = self.buffer_start
+            && now.saturating_duration_since(start) >= self.config.sequence_timeout
+        {
+            self.buffer.clear();
+            self.buffer_start = None;
+        }
+
         // Check if this key could start or continue a sequence
         match self.try_sequence(event, now) {
             SequenceResult::Complete(kind) => {
@@ -704,5 +713,20 @@ mod tests {
             );
         }
         assert!(!interp.has_pending());
+    }
+
+    #[test]
+    fn expired_escape_buffer_does_not_fire_double_escape() {
+        let mut interp = KeySequenceInterpreter::with_defaults();
+        let t = now();
+
+        assert!(matches!(interp.feed(&esc(), t), KeySequenceAction::Pending));
+        // Second Esc long after sequence_timeout without calling check_timeout
+        // must start a fresh pending sequence instead of firing DoubleEscape.
+        let action = interp.feed(&esc(), t + Duration::from_secs(300));
+        assert!(
+            matches!(action, KeySequenceAction::Pending),
+            "expected Pending after expired buffer, got {action:?}"
+        );
     }
 }

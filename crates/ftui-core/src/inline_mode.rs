@@ -296,10 +296,11 @@ impl<W: Write> InlineRenderer<W> {
                 self.writer.write_all(&cursor_position(log_row, 1))?;
                 self.writer.write_all(ERASE_LINE)?;
 
-                // Keep overlay logging single-line so wraps/newlines never scribble
-                // into the UI region below.
+                // Strip ANSI/C1 escape sequences first, then keep overlay logging
+                // single-line so wraps/newlines never scribble into the UI region below.
+                let stripped = Self::sanitize_scroll_region_log_text(text);
                 let safe_line =
-                    sanitize_overlay_log_line(text, usize::from(self.config.term_width));
+                    sanitize_overlay_log_line(&stripped, usize::from(self.config.term_width));
                 if !safe_line.is_empty() {
                     self.writer.write_all(safe_line.as_bytes())?;
                 }
@@ -432,13 +433,26 @@ impl<W: Write> InlineRenderer<W> {
                     out.push(bytes[i] as char);
                     i += 1;
                 }
-                // UTF-8: decode and drop C1 controls (U+0080..U+009F).
+                // UTF-8: decode and drop C1 controls (U+0080..U+009F), skipping C1 CSI payload.
                 _ => {
                     if let Some((ch, len)) = Self::decode_utf8_char(&bytes[i..]) {
-                        if !('\u{0080}'..='\u{009F}').contains(&ch) {
+                        i += len;
+                        if ch == '\u{009B}' {
+                            // 8-bit C1 CSI: skip parameter/intermediate/final bytes.
+                            while i < bytes.len() {
+                                let b = bytes[i];
+                                if (0x40..=0x7E).contains(&b) {
+                                    i += 1;
+                                    break;
+                                }
+                                if !(0x20..=0x3F).contains(&b) {
+                                    break;
+                                }
+                                i += 1;
+                            }
+                        } else if !('\u{0080}'..='\u{009F}').contains(&ch) {
                             out.push(ch);
                         }
-                        i += len;
                     } else {
                         i += 1;
                     }
@@ -487,8 +501,8 @@ impl<W: Write> InlineRenderer<W> {
                     i += 1;
                 }
             }
-            // DCS/PM/APC: ESC P/^/_ ... ST
-            b'P' | b'^' | b'_' => {
+            // DCS/SOS/PM/APC: ESC P/X/^/_ ... ST
+            b'P' | b'X' | b'^' | b'_' => {
                 i += 1;
                 while i < bytes.len() {
                     let b = bytes[i];
@@ -1137,5 +1151,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn overlay_write_log_strips_ansi_osc_and_c1_escape_payloads() {
+        let mut buf = Vec::new();
+        let cfg = InlineConfig::new(4, 10, 40).with_strategy(InlineStrategy::OverlayRedraw);
+        let mut renderer = InlineRenderer::new(&mut buf, cfg);
+        renderer
+            .write_log("\x1b[31merror\x1b[0m \x1b]0;title\x07\u{009B}2Jmsg")
+            .unwrap();
+        drop(renderer);
+        let out = String::from_utf8_lossy(&buf);
+        assert!(out.contains("error msg"), "got: {out:?}");
+        assert!(!out.contains("[31m"), "CSI payload leaked: {out:?}");
+        assert!(!out.contains("]0;title"), "OSC payload leaked: {out:?}");
+        assert!(!out.contains("2J"), "C1 CSI payload leaked: {out:?}");
     }
 }

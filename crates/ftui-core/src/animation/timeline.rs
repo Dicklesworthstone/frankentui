@@ -103,6 +103,8 @@ pub struct Timeline {
     loops_remaining: u32,
     state: PlaybackState,
     current_time: Duration,
+    /// Time remaining beyond completion once the timeline finishes.
+    overshoot: Duration,
 }
 
 impl std::fmt::Debug for Timeline {
@@ -133,6 +135,7 @@ impl Timeline {
             loops_remaining: 0,
             state: PlaybackState::Idle,
             current_time: Duration::ZERO,
+            overshoot: Duration::ZERO,
         }
     }
 
@@ -234,6 +237,7 @@ impl Timeline {
     /// Start or restart playback from the beginning.
     pub fn play(&mut self) {
         self.current_time = Duration::ZERO;
+        self.overshoot = Duration::ZERO;
         self.loops_remaining = match self.loop_count {
             LoopCount::Once => 0,
             LoopCount::Times(n) => n,
@@ -263,6 +267,7 @@ impl Timeline {
     pub fn stop(&mut self) {
         self.state = PlaybackState::Idle;
         self.current_time = Duration::ZERO;
+        self.overshoot = Duration::ZERO;
         for event in &mut self.events {
             event.animation.reset();
         }
@@ -288,6 +293,7 @@ impl Timeline {
             }
         }
         self.current_time = clamped;
+        self.overshoot = Duration::ZERO;
 
         // If we were idle/finished, transition to paused at the seek point.
         if self.state == PlaybackState::Idle || self.state == PlaybackState::Finished {
@@ -378,56 +384,122 @@ impl Timeline {
 // Animation trait implementation
 // ---------------------------------------------------------------------------
 
+fn duration_from_nanos_u128(nanos: u128) -> Duration {
+    let secs = nanos / 1_000_000_000;
+    let subsec_nanos = (nanos % 1_000_000_000) as u32;
+    if secs > u128::from(u64::MAX) {
+        Duration::MAX
+    } else {
+        Duration::new(secs as u64, subsec_nanos)
+    }
+}
+
 impl Animation for Timeline {
     fn tick(&mut self, dt: Duration) {
         if self.state != PlaybackState::Playing {
             return;
         }
 
-        let new_time = self.current_time.saturating_add(dt);
+        let period_ns = self.total_duration.as_nanos().max(1);
+        let current_ns = self.current_time.as_nanos();
+        let dt_ns = dt.as_nanos();
+        let end_ns = current_ns.saturating_add(dt_ns);
 
-        // Tick each event that overlaps with [current_time, new_time].
-        for event in &mut self.events {
-            if new_time > event.offset && !event.animation.is_complete() {
-                // How much time has elapsed for this event.
-                let event_start = event.offset;
-                if self.current_time >= event_start {
-                    // Already past offset — just forward dt.
-                    event.animation.tick(dt);
-                } else {
-                    // Event starts within this tick — forward only the portion after offset.
-                    let partial = new_time.saturating_sub(event_start);
-                    event.animation.tick(partial);
+        if end_ns < period_ns {
+            let new_time = duration_from_nanos_u128(end_ns);
+            for event in &mut self.events {
+                if new_time > event.offset && !event.animation.is_complete() {
+                    let event_start = event.offset;
+                    if self.current_time >= event_start {
+                        event.animation.tick(dt);
+                    } else {
+                        let partial = new_time.saturating_sub(event_start);
+                        event.animation.tick(partial);
+                    }
                 }
             }
+            self.current_time = new_time;
+            return;
         }
 
-        self.current_time = new_time;
-
-        // Check if we've reached the end of the timeline.
-        if self.current_time >= self.total_duration {
-            match self.loop_count {
-                LoopCount::Once => {
-                    self.current_time = self.total_duration;
-                    self.state = PlaybackState::Finished;
-                }
-                LoopCount::Times(_) | LoopCount::Infinite => {
-                    if self.loops_remaining > 0 {
-                        if self.loop_count != LoopCount::Infinite {
-                            self.loops_remaining -= 1;
+        // We reached or passed total_duration: handle loop wraps in O(1) without recursion.
+        let excess_ns = end_ns.saturating_sub(period_ns);
+        match self.loop_count {
+            LoopCount::Once => {
+                let to_end = self.total_duration.saturating_sub(self.current_time);
+                for event in &mut self.events {
+                    if self.total_duration > event.offset && !event.animation.is_complete() {
+                        let step = if self.current_time >= event.offset {
+                            to_end
+                        } else {
+                            self.total_duration.saturating_sub(event.offset)
+                        };
+                        if !step.is_zero() {
+                            event.animation.tick(step);
                         }
-                        // Calculate overshoot to carry into next loop.
-                        let overshoot = self.current_time.saturating_sub(self.total_duration);
-                        self.current_time = Duration::ZERO;
+                    }
+                }
+                self.current_time = self.total_duration;
+                self.overshoot = duration_from_nanos_u128(excess_ns);
+                self.state = PlaybackState::Finished;
+            }
+            LoopCount::Infinite => {
+                let rem = duration_from_nanos_u128(excess_ns % period_ns);
+                for event in &mut self.events {
+                    event.animation.reset();
+                    if rem > event.offset {
+                        event.animation.tick(rem.saturating_sub(event.offset));
+                    }
+                }
+                self.current_time = rem;
+                self.overshoot = Duration::ZERO;
+            }
+            LoopCount::Times(_) => {
+                let max_wraps = u128::from(self.loops_remaining);
+                if max_wraps == 0 {
+                    let to_end = self.total_duration.saturating_sub(self.current_time);
+                    for event in &mut self.events {
+                        if self.total_duration > event.offset && !event.animation.is_complete() {
+                            let step = if self.current_time >= event.offset {
+                                to_end
+                            } else {
+                                self.total_duration.saturating_sub(event.offset)
+                            };
+                            if !step.is_zero() {
+                                event.animation.tick(step);
+                            }
+                        }
+                    }
+                    self.current_time = self.total_duration;
+                    self.overshoot = duration_from_nanos_u128(excess_ns);
+                    self.state = PlaybackState::Finished;
+                } else {
+                    let wraps_needed = 1u128.saturating_add(excess_ns / period_ns);
+                    if wraps_needed <= max_wraps {
+                        self.loops_remaining -= wraps_needed as u32;
+                        let rem = duration_from_nanos_u128(excess_ns % period_ns);
                         for event in &mut self.events {
                             event.animation.reset();
+                            if rem > event.offset {
+                                event.animation.tick(rem.saturating_sub(event.offset));
+                            }
                         }
-                        // Apply overshoot to next loop.
-                        if !overshoot.is_zero() {
-                            self.tick(overshoot);
-                        }
+                        self.current_time = rem;
+                        self.overshoot = Duration::ZERO;
                     } else {
+                        let leftover_ns =
+                            excess_ns.saturating_sub(max_wraps.saturating_mul(period_ns));
+                        self.loops_remaining = 0;
+                        for event in &mut self.events {
+                            event.animation.reset();
+                            if self.total_duration > event.offset {
+                                event
+                                    .animation
+                                    .tick(self.total_duration.saturating_sub(event.offset));
+                            }
+                        }
                         self.current_time = self.total_duration;
+                        self.overshoot = duration_from_nanos_u128(leftover_ns);
                         self.state = PlaybackState::Finished;
                     }
                 }
@@ -445,6 +517,7 @@ impl Animation for Timeline {
 
     fn reset(&mut self) {
         self.current_time = Duration::ZERO;
+        self.overshoot = Duration::ZERO;
         self.loops_remaining = match self.loop_count {
             LoopCount::Once => 0,
             LoopCount::Times(n) => n,
@@ -458,7 +531,7 @@ impl Animation for Timeline {
 
     fn overshoot(&self) -> Duration {
         if self.state == PlaybackState::Finished {
-            self.current_time.saturating_sub(self.total_duration)
+            self.overshoot
         } else {
             Duration::ZERO
         }
@@ -1208,5 +1281,36 @@ mod tests {
         assert!(!tl.is_complete());
         // Current time should be 50ms into the second play.
         assert!(tl.current_time() <= MS_100);
+    }
+
+    #[test]
+    fn looping_timeline_large_dt_and_zero_offset_do_not_overflow_stack() {
+        // Zero-offset infinite looping timeline (implicit 1ns duration) + 16ms tick.
+        let mut inf = Timeline::new()
+            .add(Duration::ZERO, Fade::new(MS_100))
+            .set_loop_count(LoopCount::Infinite);
+        inf.play();
+        inf.tick(Duration::from_millis(16));
+        assert_eq!(inf.state(), PlaybackState::Playing);
+        assert!(!inf.is_complete());
+
+        // Huge dt on finite looping timeline computes exact overshoot without recursion.
+        let mut fin = Timeline::new()
+            .add(Duration::ZERO, Fade::new(MS_100))
+            .set_duration(MS_100)
+            .set_loop_count(LoopCount::Times(2));
+        fin.play();
+        fin.tick(Duration::from_millis(325));
+        assert!(fin.is_complete());
+        assert_eq!(fin.overshoot(), Duration::from_millis(25));
+
+        // Single-play timeline preserves overshoot for Sequence composition.
+        let mut once = Timeline::new()
+            .add(Duration::ZERO, Fade::new(MS_100))
+            .set_duration(MS_100);
+        once.play();
+        once.tick(Duration::from_millis(140));
+        assert!(once.is_complete());
+        assert_eq!(once.overshoot(), Duration::from_millis(40));
     }
 }

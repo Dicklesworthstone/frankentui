@@ -109,8 +109,14 @@ impl ClusterEntry {
 ///   proportional/shaped rendering).
 #[derive(Debug, Clone)]
 pub struct ClusterMap {
-    /// Sorted by byte_start (and equivalently by cell_start due to monotonicity).
+    /// Sorted by visual `cell_start` (ascending). In LTR runs this is also
+    /// sorted by `byte_start`; in RTL runs `byte_order` holds an ascending
+    /// byte-offset index into `entries`.
     entries: Vec<ClusterEntry>,
+    /// Empty when `entries` is already monotonically non-decreasing by `byte_start`
+    /// (LTR fast path). Otherwise holds indices into `entries` sorted by
+    /// `(byte_start, cell_start)` so forward byte lookups work in O(log n) for RTL runs.
+    byte_order: Vec<u32>,
     /// Total visual width in cells.
     total_cells: u32,
     /// Total byte length of the source text.
@@ -126,6 +132,7 @@ impl ClusterMap {
         if text.is_empty() {
             return Self {
                 entries: Vec::new(),
+                byte_order: Vec::new(),
                 total_cells: 0,
                 total_bytes: 0,
             };
@@ -151,6 +158,7 @@ impl ClusterMap {
 
         Self {
             entries,
+            byte_order: Vec::new(),
             total_cells: cell_offset,
             total_bytes: text.len() as u32,
         }
@@ -161,46 +169,69 @@ impl ClusterMap {
     /// Uses glyph cluster byte offsets from the `ShapedRun` to determine
     /// cluster boundaries, with advances determining cell widths.
     ///
-    /// For terminal rendering (NoopShaper), each glyph maps to one grapheme
-    /// cluster. For proportional rendering, multiple glyphs may share a
-    /// cluster (ligatures) or one glyph may span multiple characters.
+    /// Supports both LTR (ascending cluster byte offsets) and RTL (descending
+    /// cluster byte offsets in visual order) runs without inverting byte ranges.
     pub fn from_shaped_run(text: &str, run: &ShapedRun) -> Self {
         if text.is_empty() || run.is_empty() {
             return Self {
                 entries: Vec::new(),
+                byte_order: Vec::new(),
                 total_cells: 0,
                 total_bytes: 0,
             };
         }
 
+        // Collect sorted, unique cluster byte offsets snapped onto UTF-8 char
+        // boundaries so every cluster's `byte_end` is strictly >= `byte_start`,
+        // regardless of whether glyphs are ordered LTR or RTL.
+        let snap_floor = |pos: usize| -> usize {
+            let mut p = pos.min(text.len());
+            while p > 0 && !text.is_char_boundary(p) {
+                p -= 1;
+            }
+            p
+        };
+        let mut sorted_clusters: Vec<usize> = run
+            .glyphs
+            .iter()
+            .map(|g| snap_floor(g.cluster as usize))
+            .collect();
+        sorted_clusters.sort_unstable();
+        sorted_clusters.dedup();
+
         // Group glyphs by cluster (byte offset).
         // Shaped glyphs share a `cluster` value when they form a ligature
         // or complex glyph group.
-        let mut entries = Vec::new();
+        let mut entries: Vec<ClusterEntry> = Vec::new();
         let mut cell_offset = 0u32;
         let mut grapheme_idx = 0u32;
+        let mut is_byte_ascending = true;
 
         let mut i = 0;
         while i < run.glyphs.len() {
-            let cluster_byte = run.glyphs[i].cluster as usize;
+            let raw_cluster = run.glyphs[i].cluster as usize;
+            let cluster_byte = snap_floor(raw_cluster);
             let mut cluster_advance = 0i32;
 
             // Accumulate all glyphs sharing this cluster.
             let mut j = i;
-            while j < run.glyphs.len() && run.glyphs[j].cluster as usize == cluster_byte {
+            while j < run.glyphs.len() && run.glyphs[j].cluster as usize == raw_cluster {
                 cluster_advance += run.glyphs[j].x_advance;
                 j += 1;
             }
 
-            // Find the next cluster's byte offset to determine this cluster's byte range.
-            let next_byte = if j < run.glyphs.len() {
-                run.glyphs[j].cluster as usize
-            } else {
-                text.len()
-            };
+            // Find the next strictly greater cluster byte offset in logical text order.
+            let next_pos = sorted_clusters.partition_point(|&b| b <= cluster_byte);
+            let next_byte = sorted_clusters.get(next_pos).copied().unwrap_or(text.len());
 
             // Use advance as cell width (for terminal, this is already in cells).
             let width = cluster_advance.unsigned_abs().min(255) as u8;
+
+            if let Some(prev) = entries.last()
+                && (cluster_byte as u32) < prev.byte_start
+            {
+                is_byte_ascending = false;
+            }
 
             entries.push(ClusterEntry {
                 byte_start: cluster_byte as u32,
@@ -215,8 +246,20 @@ impl ClusterMap {
             i = j;
         }
 
+        let byte_order = if is_byte_ascending {
+            Vec::new()
+        } else {
+            let mut order: Vec<u32> = (0..entries.len() as u32).collect();
+            order.sort_by_key(|&idx| {
+                let e = &entries[idx as usize];
+                (e.byte_start, e.cell_start)
+            });
+            order
+        };
+
         Self {
             entries,
+            byte_order,
             total_cells: cell_offset,
             total_bytes: text.len() as u32,
         }
@@ -235,18 +278,31 @@ impl ClusterMap {
             return self.total_cells as usize;
         }
 
-        match self
-            .entries
-            .binary_search_by_key(&(byte_offset as u32), |e| e.byte_start)
-        {
-            Ok(idx) => self.entries[idx].cell_start as usize,
-            Err(idx) => {
-                // byte_offset is mid-cluster — snap to containing cluster.
-                if idx > 0 {
-                    self.entries[idx - 1].cell_start as usize
-                } else {
-                    0
+        if self.byte_order.is_empty() {
+            match self
+                .entries
+                .binary_search_by_key(&(byte_offset as u32), |e| e.byte_start)
+            {
+                Ok(idx) => self.entries[idx].cell_start as usize,
+                Err(idx) => {
+                    // byte_offset is mid-cluster — snap to containing cluster.
+                    if idx > 0 {
+                        self.entries[idx - 1].cell_start as usize
+                    } else {
+                        0
+                    }
                 }
+            }
+        } else {
+            let key = byte_offset as u32;
+            let pos = self
+                .byte_order
+                .partition_point(|&idx| self.entries[idx as usize].byte_start <= key);
+            if pos > 0 {
+                let entry = &self.entries[self.byte_order[pos - 1] as usize];
+                entry.cell_start as usize
+            } else {
+                0
             }
         }
     }
@@ -259,17 +315,34 @@ impl ClusterMap {
             return None;
         }
 
-        match self
-            .entries
-            .binary_search_by_key(&(byte_offset as u32), |e| e.byte_start)
-        {
-            Ok(idx) => Some(&self.entries[idx]),
-            Err(idx) => {
-                if idx > 0 && (byte_offset as u32) < self.entries[idx - 1].byte_end {
-                    Some(&self.entries[idx - 1])
+        if self.byte_order.is_empty() {
+            match self
+                .entries
+                .binary_search_by_key(&(byte_offset as u32), |e| e.byte_start)
+            {
+                Ok(idx) => Some(&self.entries[idx]),
+                Err(idx) => {
+                    if idx > 0 && (byte_offset as u32) < self.entries[idx - 1].byte_end {
+                        Some(&self.entries[idx - 1])
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            let key = byte_offset as u32;
+            let pos = self
+                .byte_order
+                .partition_point(|&idx| self.entries[idx as usize].byte_start <= key);
+            if pos > 0 {
+                let entry = &self.entries[self.byte_order[pos - 1] as usize];
+                if key < entry.byte_end {
+                    Some(entry)
                 } else {
                     None
                 }
+            } else {
+                None
             }
         }
     }
@@ -281,6 +354,30 @@ impl ClusterMap {
     pub fn byte_range_to_cell_range(&self, byte_start: usize, byte_end: usize) -> (usize, usize) {
         if self.entries.is_empty() || byte_start >= byte_end {
             return (0, 0);
+        }
+
+        if !self.byte_order.is_empty() {
+            let b_start = byte_start.min(u32::MAX as usize) as u32;
+            let b_end = byte_end.min(u32::MAX as usize) as u32;
+            let first = self
+                .byte_order
+                .partition_point(|&idx| self.entries[idx as usize].byte_end <= b_start);
+            let mut min_cell = u32::MAX;
+            let mut max_cell = 0u32;
+            for &idx in &self.byte_order[first..] {
+                let e = &self.entries[idx as usize];
+                if e.byte_start >= b_end {
+                    break;
+                }
+                if e.byte_end > b_start {
+                    min_cell = min_cell.min(e.cell_start);
+                    max_cell = max_cell.max(e.cell_end());
+                }
+            }
+            if min_cell == u32::MAX {
+                return (0, 0);
+            }
+            return (min_cell as usize, max_cell as usize);
         }
 
         let start_cell = self.byte_to_cell(byte_start);
@@ -376,6 +473,28 @@ impl ClusterMap {
     pub fn cell_range_to_byte_range(&self, cell_start: usize, cell_end: usize) -> (usize, usize) {
         if self.entries.is_empty() || cell_start >= cell_end {
             return (0, 0);
+        }
+
+        if !self.byte_order.is_empty() {
+            let mut first = self
+                .entries
+                .partition_point(|e| (e.cell_start as usize) < cell_start);
+            if first > 0 && (self.entries[first - 1].cell_end() as usize) > cell_start {
+                first -= 1;
+            }
+            let end_idx = self
+                .entries
+                .partition_point(|e| (e.cell_start as usize) < cell_end);
+            if first >= end_idx {
+                return (0, 0);
+            }
+            let mut min_byte = u32::MAX;
+            let mut max_byte = 0u32;
+            for entry in &self.entries[first..end_idx] {
+                min_byte = min_byte.min(entry.byte_start);
+                max_byte = max_byte.max(entry.byte_end);
+            }
+            return (min_byte as usize, max_byte as usize);
         }
 
         let start_byte = self.cell_to_byte(cell_start);
@@ -1167,5 +1286,69 @@ mod tests {
 
         // Large offsets past u32::MAX must return None rather than truncating.
         assert!(map.byte_to_entry(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn from_shaped_run_handles_rtl_descending_clusters_without_inverting_ranges() {
+        use crate::shaping::{ShapedGlyph, ShapedRun};
+
+        // Hebrew "שלום" (4 x 2-byte chars = 8 bytes); visual LTR glyphs carry
+        // descending logical cluster byte offsets [6, 4, 2, 0].
+        let text = "שלום";
+        let run = ShapedRun {
+            glyphs: vec![
+                ShapedGlyph {
+                    glyph_id: 1,
+                    cluster: 6,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+                ShapedGlyph {
+                    glyph_id: 2,
+                    cluster: 4,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+                ShapedGlyph {
+                    glyph_id: 3,
+                    cluster: 2,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+                ShapedGlyph {
+                    glyph_id: 4,
+                    cluster: 0,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+            ],
+            total_advance: 4,
+        };
+
+        let map = ClusterMap::from_shaped_run(text, &run);
+        assert_eq!(map.cluster_count(), 4);
+        for entry in map.entries() {
+            assert!(
+                entry.byte_start < entry.byte_end,
+                "RTL entry must have ascending byte range: {entry:?}"
+            );
+            assert!(text.get(entry.byte_range()).is_some());
+        }
+        assert_eq!(map.byte_to_cell(0), 3);
+        assert_eq!(map.byte_to_cell(2), 2);
+        assert_eq!(map.byte_to_cell(4), 1);
+        assert_eq!(map.byte_to_cell(6), 0);
+        assert_eq!(map.byte_to_entry(1).unwrap().byte_start, 0);
+        assert_eq!(map.byte_range_to_cell_range(0, 4), (2, 4));
+        assert_eq!(map.cell_range_to_byte_range(0, 2), (4, 8));
+        assert_eq!(map.extract_text_for_cells(text, 0, 2), "ום");
     }
 }

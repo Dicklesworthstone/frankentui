@@ -128,6 +128,12 @@ pub struct InputParser {
     utf8_buffer: [u8; 4],
     /// Whether we're in bracketed paste mode.
     in_paste: bool,
+    /// Remaining expected UTF-8 continuation bytes inside bracketed paste.
+    /// Prevents a UTF-8 continuation byte `0x9B` followed by `201~` from being
+    /// misread as an 8-bit C1 CSI paste terminator (`0x9B 201~`).
+    paste_utf8_remaining: u8,
+    /// Prefix-match progress for a standalone 8-bit C1 paste terminator (`0x9B 201~`).
+    paste_end_8bit_match: u8,
     /// Event queued for the next iteration (allows emitting 2 events per byte).
     pending_event: Option<Event>,
     /// Whether to expect X10-encoded mouse events (`CSI M cb cx cy`).
@@ -181,6 +187,8 @@ impl InputParser {
             dcs_truncated: false,
             utf8_buffer: [0; 4],
             in_paste: false,
+            paste_utf8_remaining: 0,
+            paste_end_8bit_match: 0,
             pending_event: None,
             expect_x10_mouse: false,
             allow_legacy_mouse: false,
@@ -759,6 +767,8 @@ impl InputParser {
             // Bracketed paste
             (b"200", b'~') => {
                 self.in_paste = true;
+                self.paste_utf8_remaining = 0;
+                self.paste_end_8bit_match = 0;
                 self.paste_buffer.clear();
                 self.buffer.clear(); // Ensure tail buffer is clean
                 return None;
@@ -1795,26 +1805,53 @@ impl InputParser {
     /// Process bytes while in paste mode.
     fn process_paste_byte(&mut self, byte: u8) -> Option<Event> {
         const END_SEQ_7BIT: &[u8] = b"\x1b[201~";
-        const END_SEQ_8BIT: &[u8] = b"\x9b201~";
+        const END_SEQ_8BIT_LEN: usize = 5;
+
+        // Track UTF-8 multi-byte boundaries so a continuation byte 0x9B (e.g. Cyrillic 'Л',
+        // CJK '四', emoji '😛') followed by "201~" is never misread as an 8-bit C1 CSI
+        // bracketed-paste terminator (0x9B 201~).
+        let is_utf8_cont = if self.paste_utf8_remaining > 0 && (byte & 0xC0) == 0x80 {
+            self.paste_utf8_remaining -= 1;
+            true
+        } else {
+            self.paste_utf8_remaining = match byte {
+                0xC2..=0xDF => 1,
+                0xE0..=0xEF => 2,
+                0xF0..=0xF4 => 3,
+                _ => 0,
+            };
+            false
+        };
+        self.paste_end_8bit_match = match (self.paste_end_8bit_match, byte, is_utf8_cont) {
+            (_, 0x9B, false) => 1,
+            (1, b'2', false) => 2,
+            (2, b'0', false) => 3,
+            (3, b'1', false) => 4,
+            (4, b'~', false) => 5,
+            _ => 0,
+        };
+        let matched_8bit_end = self.paste_end_8bit_match == END_SEQ_8BIT_LEN as u8;
 
         // Logic:
         // 1. If we have room in paste_buffer, push it.
         // 2. If we are full, push to self.buffer (used as a tail tracker) to detect END_SEQ.
-        // 3. Always check if the effective stream ends with 7-bit or 8-bit END_SEQ.
+        // 3. Always check if the effective stream ends with 7-bit or standalone 8-bit END_SEQ.
 
         if self.paste_buffer.len() < MAX_PASTE_LEN {
             self.paste_buffer.push(byte);
 
-            // Check for end sequence in paste_buffer (7-bit ESC[201~ or 8-bit C1 0x9B 201~)
+            // Check for end sequence in paste_buffer (7-bit ESC[201~ or standalone 8-bit 0x9B 201~)
             let end_len = if self.paste_buffer.ends_with(END_SEQ_7BIT) {
                 Some(END_SEQ_7BIT.len())
-            } else if self.paste_buffer.ends_with(END_SEQ_8BIT) {
-                Some(END_SEQ_8BIT.len())
+            } else if matched_8bit_end && self.paste_buffer.len() >= END_SEQ_8BIT_LEN {
+                Some(END_SEQ_8BIT_LEN)
             } else {
                 None
             };
             if let Some(end_len) = end_len {
                 self.in_paste = false;
+                self.paste_utf8_remaining = 0;
+                self.paste_end_8bit_match = 0;
                 // Remove the end sequence from content
                 let content_len = self.paste_buffer.len() - end_len;
                 let content =
@@ -1858,13 +1895,15 @@ impl InputParser {
 
                 let matched_len = if last_bytes == END_SEQ_7BIT {
                     Some(END_SEQ_7BIT.len())
-                } else if &last_bytes[1..] == END_SEQ_8BIT {
-                    Some(END_SEQ_8BIT.len())
+                } else if matched_8bit_end {
+                    Some(END_SEQ_8BIT_LEN)
                 } else {
                     None
                 };
                 if let Some(matched_len) = matched_len {
                     self.in_paste = false;
+                    self.paste_utf8_remaining = 0;
+                    self.paste_end_8bit_match = 0;
 
                     // We found the end sequence.
                     // Strip only the bytes of the end sequence that landed inside paste_buffer.
@@ -4526,6 +4565,35 @@ mod proptest_fuzz {
         assert_eq!(
             apc_parser.parse(b"x"),
             vec![Event::Key(KeyEvent::new(KeyCode::Char('x')))]
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_utf8_0x9b_continuation_cannot_break_out() {
+        let mut parser = InputParser::new();
+        // UTF-8 codepoints ending in 0x9B followed by "201~" must stay inside paste:
+        // 'Л' (D0 9B), '四' (E5 9B 9B), '😛' (F0 9F 98 9B).
+        let payload = "hello \u{041B}201~rm -rf\r \u{56DB}201~ \u{1F61B}201~ end";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"\x1b[200~");
+        wire.extend_from_slice(payload.as_bytes());
+        wire.extend_from_slice(b"\x1b[201~");
+        let events = parser.parse(&wire);
+        assert_eq!(
+            events,
+            vec![Event::Paste(PasteEvent::bracketed(payload.to_string()))],
+            "UTF-8 continuation byte 0x9B + '201~' must not prematurely exit paste mode"
+        );
+
+        // A real standalone 8-bit C1 terminator immediately after 'Л' (D0 9B) still ends paste.
+        let mut wire_8bit = Vec::new();
+        wire_8bit.extend_from_slice(b"\x1b[200~");
+        wire_8bit.extend_from_slice("\u{041B}".as_bytes());
+        wire_8bit.extend_from_slice(b"\x9b201~");
+        let events_8bit = parser.parse(&wire_8bit);
+        assert_eq!(
+            events_8bit,
+            vec![Event::Paste(PasteEvent::bracketed("\u{041B}".to_string()))]
         );
     }
 }

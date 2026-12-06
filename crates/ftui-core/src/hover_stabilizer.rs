@@ -87,8 +87,8 @@ impl Default for HoverStabilizerConfig {
 /// Tracks a potential new hover target and its CUSUM evidence.
 #[derive(Debug, Clone)]
 struct CandidateTarget {
-    /// The potential new target ID.
-    target_id: u64,
+    /// The potential new target ID (`None` = leaving all targets).
+    target_id: Option<u64>,
     /// Cumulative sum evidence score.
     cusum_score: f32,
     /// Last position where this candidate was observed.
@@ -185,12 +185,10 @@ impl HoverStabilizer {
         }
 
         // Different target (or None): evaluate with CUSUM
-        let candidate_id = hit_target.unwrap_or(u64::MAX); // Use sentinel for None
-
         // Compute signed distance to current target position
         let distance = self.compute_distance_signal(pos);
 
-        self.update_candidate(candidate_id, distance, pos);
+        self.update_candidate(hit_target, distance, pos);
 
         // Check if candidate evidence exceeds threshold
         if let Some(ref cand) = self.candidate
@@ -198,11 +196,7 @@ impl HoverStabilizer {
             && self.past_hysteresis_band(pos)
         {
             // Switch target
-            self.current_target = if candidate_id == u64::MAX {
-                None
-            } else {
-                Some(candidate_id)
-            };
+            self.current_target = hit_target;
             self.current_target_pos = Some(pos);
             self.candidate = None;
             self.switches += 1;
@@ -272,7 +266,12 @@ impl HoverStabilizer {
     }
 
     /// Update CUSUM for candidate target.
-    fn update_candidate(&mut self, candidate_id: u64, distance_signal: f32, pos: (u16, u16)) {
+    fn update_candidate(
+        &mut self,
+        candidate_id: Option<u64>,
+        distance_signal: f32,
+        pos: (u16, u16),
+    ) {
         let k = self.config.drift_allowance;
 
         match &mut self.candidate {
@@ -1057,5 +1056,26 @@ mod tests {
         }
         // Should eventually switch
         assert_eq!(stab.current_target(), Some(99));
+    }
+
+    #[test]
+    fn hover_stabilizer_preserves_u64_max_target_id() {
+        let mut stab = HoverStabilizer::new(HoverStabilizerConfig {
+            hysteresis_cells: 1,
+            detection_threshold: 0.1,
+            drift_allowance: 0.0,
+            ..Default::default()
+        });
+        let t = now();
+
+        assert_eq!(stab.update(Some(1), (0, 0), t), Some(1));
+        for i in 1..=5 {
+            stab.update(Some(u64::MAX), (10 + i, 10), t);
+        }
+        assert_eq!(
+            stab.current_target(),
+            Some(u64::MAX),
+            "target Some(u64::MAX) must not be conflated with None"
+        );
     }
 }

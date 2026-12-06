@@ -146,8 +146,11 @@ pub fn stagger_offsets_with_jitter(
         return offsets;
     }
 
-    // Simple xorshift64 PRNG for deterministic jitter.
-    let mut state = seed.wrapping_add(1); // Avoid 0 state.
+    // Simple xorshift64 PRNG for deterministic jitter (guarding against the 0 fixed point at u64::MAX).
+    let mut state = seed.wrapping_add(1);
+    if state == 0 {
+        state = 0x9e37_79b9_7f4a_7c15;
+    }
     // Clamp to avoid overflow in span computation and signed arithmetic.
     let max_jitter = ((i128::MAX as u128) - 1) / 2;
     let jitter_nanos = jitter.as_nanos().min(max_jitter) as i128;
@@ -354,5 +357,27 @@ mod tests {
         for w in offsets.windows(2) {
             assert!(w[1] >= w[0]);
         }
+    }
+
+    #[test]
+    fn jitter_seed_u64_max_avoids_xorshift_zero_fixed_point() {
+        let base = stagger_offsets(8, MS_100, StaggerMode::Linear);
+        let jittered = stagger_offsets_with_jitter(
+            8,
+            MS_100,
+            StaggerMode::Linear,
+            Duration::from_millis(20),
+            u64::MAX,
+        );
+        // Must not collapse every item to the identical -jitter offset.
+        let deltas: Vec<i128> = base
+            .iter()
+            .zip(jittered.iter())
+            .map(|(b, j)| j.as_nanos() as i128 - b.as_nanos() as i128)
+            .collect();
+        assert!(
+            deltas.windows(2).any(|w| w[0] != w[1]),
+            "seed=u64::MAX must produce varied jitter offsets: {deltas:?}"
+        );
     }
 }

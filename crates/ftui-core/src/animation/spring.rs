@@ -231,30 +231,54 @@ impl Spring {
 
     /// Advance the spring by `dt`, subdividing if necessary for stability.
     pub fn advance(&mut self, dt: Duration) {
+        /// Cap sub-steps per single `advance` call (~16.4s at 4ms steps) so a huge
+        /// `dt` (e.g., OS sleep resume or `Duration::MAX`) cannot freeze or loop
+        /// forever due to IEEE-754 rounding (`remaining - MAX_STEP_SECS == remaining`).
+        const MAX_SUBSTEPS: usize = 4096;
+
         if self.at_rest {
             return;
         }
 
         let total_secs = dt.as_secs_f64();
-        if total_secs <= 0.0 {
+        if !total_secs.is_finite() || total_secs <= 0.0 {
             return;
         }
 
-        // Subdivide large dt for numerical stability.
+        // Subdivide large dt for numerical stability, breaking early once settled.
         let mut remaining = total_secs;
+        let mut steps = 0usize;
         while remaining > 0.0 {
             let step_dt = remaining.min(MAX_STEP_SECS);
             self.step(step_dt);
-            remaining -= step_dt;
-        }
+            steps += 1;
 
-        // Check if at rest.
-        let pos_delta = (self.position - self.target).abs();
-        let vel_abs = self.velocity.abs();
-        if pos_delta < self.rest_threshold && vel_abs < self.velocity_threshold {
-            self.position = self.target;
-            self.velocity = 0.0;
-            self.at_rest = true;
+            if !self.position.is_finite() || !self.velocity.is_finite() {
+                self.position = self.target;
+                self.velocity = 0.0;
+                self.at_rest = true;
+                return;
+            }
+
+            let pos_delta = (self.position - self.target).abs();
+            let vel_abs = self.velocity.abs();
+            if pos_delta < self.rest_threshold && vel_abs < self.velocity_threshold {
+                self.position = self.target;
+                self.velocity = 0.0;
+                self.at_rest = true;
+                return;
+            }
+
+            let next_remaining = remaining - step_dt;
+            if next_remaining >= remaining || steps >= MAX_SUBSTEPS {
+                if self.damping > 0.0 && self.stiffness > 0.0 {
+                    self.position = self.target;
+                    self.velocity = 0.0;
+                    self.at_rest = true;
+                }
+                break;
+            }
+            remaining = next_remaining;
         }
     }
 }
@@ -1120,6 +1144,15 @@ mod tests {
             "spring with initial == target should settle after one tick"
         );
         assert!((spring.position() - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn spring_advance_terminates_cleanly_on_extreme_dt() {
+        let mut spring = Spring::new(0.0, 1.0);
+        spring.advance(Duration::MAX);
+        assert!(spring.is_complete());
+        assert!((spring.position() - 1.0).abs() < f64::EPSILON);
+        assert!(spring.velocity().is_finite());
     }
 }
 

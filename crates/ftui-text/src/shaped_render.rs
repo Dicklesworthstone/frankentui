@@ -182,8 +182,9 @@ impl ShapedLineLayout {
 
         // Build placement for each cluster in the map.
         for (entry, metrics) in cluster_map.entries().iter().zip(cluster_metrics.iter()) {
-            debug_assert_eq!(entry.byte_start, metrics.byte_start);
-            let cluster_text = &text[entry.byte_start as usize..entry.byte_end as usize];
+            let cluster_text = text
+                .get(entry.byte_start as usize..entry.byte_end as usize)
+                .unwrap_or("");
             let nominal_width = entry.cell_width as i32;
 
             // Compute spacing delta from shaped glyph advances.
@@ -910,5 +911,53 @@ mod tests {
                 "Cell column {col} has no placement"
             );
         }
+    }
+
+    #[test]
+    fn from_run_handles_rtl_descending_clusters_without_panicking() {
+        let text = "שלום";
+        let run = ShapedRun {
+            glyphs: vec![
+                ShapedGlyph {
+                    glyph_id: 1,
+                    cluster: 6,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+                ShapedGlyph {
+                    glyph_id: 2,
+                    cluster: 4,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+                ShapedGlyph {
+                    glyph_id: 3,
+                    cluster: 2,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+                ShapedGlyph {
+                    glyph_id: 4,
+                    cluster: 0,
+                    x_advance: 1,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                },
+            ],
+            total_advance: 4,
+        };
+        let layout = ShapedLineLayout::from_run(text, &run);
+        assert_eq!(layout.total_cells(), 4);
+        let p0 = &layout.placements()[0];
+        let p3 = &layout.placements()[3];
+        assert_eq!(&text[p0.byte_start as usize..p0.byte_end as usize], "ם");
+        assert_eq!(&text[p3.byte_start as usize..p3.byte_end as usize], "ש");
     }
 }
