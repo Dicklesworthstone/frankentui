@@ -312,8 +312,12 @@ impl LayoutCache {
         self.misses += 1;
         let chunks = compute();
 
-        // Evict if at capacity
-        if self.entries.len() >= self.max_entries {
+        if self.max_entries == 0 {
+            return chunks;
+        }
+
+        // Evict if at capacity and inserting a new key
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
             self.evict_lru();
         }
 
@@ -405,12 +409,12 @@ impl LayoutCache {
         self.max_entries
     }
 
-    /// Evict the least recently used entry.
+    /// Evict the least recently used entry, preferring stale generations first.
     fn evict_lru(&mut self) {
         if let Some(key) = self
             .entries
             .iter()
-            .min_by_key(|(_, e)| e.access_count)
+            .min_by_key(|(_, e)| (e.generation == self.generation, e.access_count))
             .map(|(k, _)| *k)
         {
             self.entries.remove(&key);
@@ -656,6 +660,9 @@ impl CoherenceCache {
     ///
     /// If the cache is at capacity, evicts the oldest entry.
     pub fn store(&mut self, id: CoherenceId, allocation: crate::Sizes) {
+        if self.max_entries == 0 {
+            return;
+        }
         self.tick = self.tick.wrapping_add(1);
 
         if self.entries.len() >= self.max_entries && !self.entries.contains_key(&id) {
@@ -1462,5 +1469,44 @@ mod tests {
             let s3_r = s3.get_or_compute(key, || expected.clone());
             assert_eq!(lru_r, s3_r, "mismatch for width={w}");
         }
+    }
+
+    #[test]
+    fn invalidate_all_evicts_stale_entries_before_live_ones() {
+        let mut cache = LayoutCache::new(4);
+        let mk = |w: u16| {
+            LayoutCacheKey::new(
+                Rect::new(0, 0, w, 24),
+                &[Constraint::Fill],
+                Direction::Horizontal,
+                None,
+            )
+        };
+        for w in [10u16, 20, 30, 40] {
+            cache.get_or_compute(mk(w), || smallvec::smallvec![Rect::new(0, 0, w, 24)]);
+            cache.get_or_compute(mk(w), || unreachable!());
+        }
+        cache.invalidate_all();
+
+        // Insert 4 fresh keys in the new generation; all 4 must remain cached.
+        for w in [100u16, 200, 300, 400] {
+            cache.get_or_compute(mk(w), || smallvec::smallvec![Rect::new(0, 0, w, 24)]);
+        }
+        for w in [100u16, 200, 300, 400] {
+            cache.get_or_compute(mk(w), || {
+                panic!("fresh key {w} was evicted by stale zombie")
+            });
+        }
+
+        // Zero-capacity cache must never retain entries.
+        let mut zero = LayoutCache::new(0);
+        zero.get_or_compute(mk(10), || smallvec::smallvec![Rect::new(0, 0, 10, 24)]);
+        assert!(zero.is_empty());
+        let mut coh = CoherenceCache::new(0);
+        coh.store(
+            CoherenceId::new(&[Constraint::Fill], Direction::Horizontal),
+            smallvec::smallvec![10],
+        );
+        assert!(coh.is_empty());
     }
 }

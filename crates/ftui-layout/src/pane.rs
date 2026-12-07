@@ -6499,7 +6499,13 @@ impl PaneInteractionTimeline {
         if self.checkpoint_interval == 0 || self.cursor == 0 {
             return;
         }
-        if !self.cursor.is_multiple_of(self.checkpoint_interval) {
+        let last_cp = self
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|checkpoint| checkpoint.applied_len <= self.cursor)
+            .map_or(0, |checkpoint| checkpoint.applied_len);
+        if self.cursor.saturating_sub(last_cp) < self.checkpoint_interval {
             return;
         }
         if let Some(checkpoint) = self
@@ -11866,5 +11872,38 @@ mod tests {
             ),
             Err(PaneEdgeResizePlanError::NoAxisSplit { .. })
         ));
+    }
+
+    #[test]
+    fn interaction_timeline_bounded_pruning_keeps_checkpoints_spaced_not_exploded_or_empty() {
+        for (max_entries, interval) in [(16usize, 4usize), (15usize, 4usize)] {
+            let mut tree = PaneTree::from_snapshot(make_valid_snapshot()).expect("valid tree");
+            let mut timeline =
+                PaneInteractionTimeline::with_baseline(&tree).with_max_entries(max_entries);
+            timeline.checkpoint_interval = interval;
+            let split = id(1);
+            for i in 0..40usize {
+                let num = ((i % 7) + 2) as u32;
+                let ratio = PaneSplitRatio::new(num, 10 - num).expect("valid ratio");
+                timeline
+                    .apply_and_record(
+                        &mut tree,
+                        i as u64 + 1,
+                        500 + i as u64,
+                        PaneOperation::SetSplitRatio { split, ratio },
+                    )
+                    .expect("ratio update should apply");
+            }
+            assert_eq!(timeline.entries.len(), max_entries);
+            // Bounded window must retain periodic checkpoints (neither 1-per-entry blowup nor 0).
+            assert!(
+                timeline.checkpoints.len() >= (max_entries / interval).saturating_sub(1)
+                    && timeline.checkpoints.len() <= (max_entries / interval) + 1,
+                "max_entries={max_entries} interval={interval} checkpoints={}",
+                timeline.checkpoints.len()
+            );
+            let replayed = timeline.replay().expect("replay should succeed");
+            assert_eq!(replayed.to_snapshot(), tree.to_snapshot());
+        }
     }
 }

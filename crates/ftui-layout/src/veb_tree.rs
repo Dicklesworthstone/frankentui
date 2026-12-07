@@ -102,28 +102,40 @@ impl<T: Clone> VebTree<T> {
             .map(|n| n.id)
             .unwrap_or(input[0].id);
 
-        // Compute depths via BFS.
+        // Compute depths via BFS (skipping dangling or already-visited IDs so
+        // cycles and duplicate child edges terminate cleanly).
         let mut depths: HashMap<u32, u16> = HashMap::new();
         let mut queue = std::collections::VecDeque::new();
+        depths.insert(root_id, 0u16);
         queue.push_back((root_id, 0u16));
         while let Some((nid, d)) = queue.pop_front() {
-            depths.insert(nid, d);
             if let Some(node) = node_map.get(&nid) {
+                let next_d = d.saturating_add(1);
                 for &cid in &node.children {
-                    queue.push_back((cid, d + 1));
+                    if node_map.contains_key(&cid) && !depths.contains_key(&cid) {
+                        depths.insert(cid, next_d);
+                        queue.push_back((cid, next_d));
+                    }
                 }
             }
         }
 
-        // Collect DFS order (used as input to vEB layout).
+        // Collect DFS order (used as input to vEB layout), deduplicating visited IDs.
         let mut dfs_order: Vec<u32> = Vec::with_capacity(input.len());
+        let mut dfs_visited: std::collections::HashSet<u32> =
+            std::collections::HashSet::with_capacity(input.len());
         let mut stack = vec![root_id];
         while let Some(nid) = stack.pop() {
-            dfs_order.push(nid);
+            if !dfs_visited.insert(nid) {
+                continue;
+            }
             if let Some(node) = node_map.get(&nid) {
+                dfs_order.push(nid);
                 // Push children in reverse so leftmost is visited first.
                 for &cid in node.children.iter().rev() {
-                    stack.push(cid);
+                    if node_map.contains_key(&cid) && !dfs_visited.contains(&cid) {
+                        stack.push(cid);
+                    }
                 }
             }
         }
@@ -147,8 +159,8 @@ impl<T: Clone> VebTree<T> {
 
         let nodes: Vec<VebEntry<T>> = veb_order
             .iter()
-            .map(|&nid| {
-                let node = node_map[&nid];
+            .filter_map(|&nid| {
+                let node = node_map.get(&nid)?;
                 let child_indices: Vec<u32> = node
                     .children
                     .iter()
@@ -158,13 +170,13 @@ impl<T: Clone> VebTree<T> {
                     .get(&nid)
                     .and_then(|pid| id_to_pos.get(pid).copied())
                     .unwrap_or(u32::MAX);
-                VebEntry {
+                Some(VebEntry {
                     id: nid,
                     data: node.data.clone(),
                     child_indices,
                     parent_index,
                     depth: depths.get(&nid).copied().unwrap_or(0),
-                }
+                })
             })
             .collect();
 
@@ -243,18 +255,20 @@ fn veb_layout_order<T>(dfs_order: &[u32], node_map: &HashMap<u32, &TreeNode<T>>)
         return dfs_order.to_vec();
     }
 
-    // Compute depth for each node in this subtree.
+    // Compute depth for each node in this subtree (guarded against cycles).
     let root = dfs_order[0];
     let mut depths: HashMap<u32, u16> = HashMap::new();
     let mut queue = std::collections::VecDeque::new();
+    depths.insert(root, 0u16);
     queue.push_back((root, 0u16));
     let subtree_set: std::collections::HashSet<u32> = dfs_order.iter().copied().collect();
     while let Some((nid, d)) = queue.pop_front() {
-        depths.insert(nid, d);
         if let Some(node) = node_map.get(&nid) {
+            let next_d = d.saturating_add(1);
             for &cid in &node.children {
-                if subtree_set.contains(&cid) {
-                    queue.push_back((cid, d + 1));
+                if subtree_set.contains(&cid) && !depths.contains_key(&cid) {
+                    depths.insert(cid, next_d);
+                    queue.push_back((cid, next_d));
                 }
             }
         }
@@ -271,6 +285,7 @@ fn veb_layout_order<T>(dfs_order: &[u32], node_map: &HashMap<u32, &TreeNode<T>>)
     // Split into top (depth <= mid_depth) and bottom subtrees.
     let mut top: Vec<u32> = Vec::new();
     let mut bottom_roots: Vec<u32> = Vec::new();
+    let mut seen_bottom_roots: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut bottom_subtrees: HashMap<u32, Vec<u32>> = HashMap::new();
 
     for &nid in dfs_order {
@@ -282,7 +297,7 @@ fn veb_layout_order<T>(dfs_order: &[u32], node_map: &HashMap<u32, &TreeNode<T>>)
                 for &cid in &node.children {
                     if subtree_set.contains(&cid) {
                         let cd = depths.get(&cid).copied().unwrap_or(0);
-                        if cd > mid_depth {
+                        if cd > mid_depth && seen_bottom_roots.insert(cid) {
                             bottom_roots.push(cid);
                         }
                     }
@@ -291,16 +306,20 @@ fn veb_layout_order<T>(dfs_order: &[u32], node_map: &HashMap<u32, &TreeNode<T>>)
         }
     }
 
-    // Build each bottom subtree's DFS order.
+    // Build each bottom subtree's DFS order (cycle-safe and disjoint).
+    let mut claimed_bottom: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for &br in &bottom_roots {
         let mut subtree = Vec::new();
         let mut stack = vec![br];
         while let Some(nid) = stack.pop() {
-            if subtree_set.contains(&nid) {
+            if subtree_set.contains(&nid) && claimed_bottom.insert(nid) {
                 subtree.push(nid);
                 if let Some(node) = node_map.get(&nid) {
                     for &cid in node.children.iter().rev() {
-                        if subtree_set.contains(&cid) {
+                        if subtree_set.contains(&cid)
+                            && depths.get(&cid).copied().unwrap_or(0) > mid_depth
+                            && !claimed_bottom.contains(&cid)
+                        {
                             stack.push(cid);
                         }
                     }
@@ -542,5 +561,29 @@ mod tests {
         let ids1: Vec<u32> = tree1.iter().map(|e| e.id).collect();
         let ids2: Vec<u32> = tree2.iter().map(|e| e.id).collect();
         assert_eq!(ids1, ids2);
+    }
+
+    #[test]
+    fn build_handles_dangling_children_cycles_and_duplicates_without_panicking() {
+        // Dangling child ID 99 must be ignored rather than panicking.
+        let dangling = VebTree::build(vec![TreeNode::new(0, "root", vec![99])]);
+        assert_eq!(dangling.len(), 1);
+        assert!(dangling.get(0).unwrap().child_indices.is_empty());
+
+        // Cyclic graph must terminate cleanly with each node included once.
+        let cyclic = VebTree::build(vec![
+            TreeNode::new(0, "a", vec![1]),
+            TreeNode::new(1, "b", vec![2]),
+            TreeNode::new(2, "c", vec![3]),
+            TreeNode::new(3, "d", vec![0]),
+        ]);
+        assert_eq!(cyclic.len(), 4);
+
+        // Duplicate child edges must not duplicate nodes.
+        let dup = VebTree::build(vec![
+            TreeNode::new(0, "root", vec![1, 1]),
+            TreeNode::new(1, "leaf", vec![]),
+        ]);
+        assert_eq!(dup.len(), 2);
     }
 }

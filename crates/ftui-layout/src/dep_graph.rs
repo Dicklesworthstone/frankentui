@@ -331,6 +331,20 @@ impl DepGraph {
             return Err(CycleError { from, to });
         }
 
+        // Ignore invalid or removed endpoints so we never panic or attach
+        // edges to free-listed slots.
+        let from_live = self
+            .nodes
+            .get(from.0 as usize)
+            .is_some_and(|n| n.generation != 0);
+        let to_live = self
+            .nodes
+            .get(to.0 as usize)
+            .is_some_and(|n| n.generation != 0);
+        if !from_live || !to_live {
+            return Ok(());
+        }
+
         // Check: can `to` already reach `from` via existing forward edges?
         // If so, adding `from → to` would create a cycle.
         if self.can_reach(to, from) {
@@ -546,7 +560,9 @@ impl DepGraph {
 
     /// Clean a single node (mark as not dirty).
     pub fn clean(&mut self, id: NodeId) {
-        if let Some(node) = self.nodes.get_mut(id.0 as usize) {
+        if let Some(node) = self.nodes.get_mut(id.0 as usize)
+            && node.generation != 0
+        {
             node.generation = self.current_gen;
             node.dirty_gen = 0;
         }
@@ -1063,5 +1079,25 @@ mod tests {
         assert_eq!(g.dependencies(b), &[a]);
         assert_eq!(g.dependencies(c), &[a]);
         assert_eq!(g.dependents(a).len(), 2);
+    }
+
+    #[test]
+    fn clean_and_add_edge_ignore_removed_or_invalid_nodes() {
+        let mut g = DepGraph::new();
+        let a = g.add_node();
+        let b = g.add_node();
+        g.remove_node(a);
+        assert_eq!(g.node_count(), 1);
+
+        // Cleaning a removed node must not resurrect it.
+        g.clean(a);
+        g.mark_dirty(a);
+        assert!(!g.is_dirty(a));
+        assert_eq!(g.node_count(), 1);
+
+        // add_edge on invalid or removed endpoints must not panic or attach edges.
+        assert!(g.add_edge(NodeId::from_raw(999), b).is_ok());
+        assert!(g.add_edge(a, b).is_ok());
+        assert!(g.dependents(b).is_empty());
     }
 }

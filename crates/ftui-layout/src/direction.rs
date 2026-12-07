@@ -199,12 +199,12 @@ impl LogicalSides {
 
     /// The sum of inline (start + end) sides.
     pub const fn inline_sum(self) -> u16 {
-        self.start + self.end
+        self.start.saturating_add(self.end)
     }
 
     /// The sum of block (top + bottom) sides.
     pub const fn block_sum(self) -> u16 {
-        self.top + self.bottom
+        self.top.saturating_add(self.bottom)
     }
 }
 
@@ -648,5 +648,12 @@ mod tests {
         // With End alignment, single 20-wide item goes to x=80.
         assert_eq!(rects[0].x, 80);
         assert_eq!(rects[0].width, 20);
+    }
+
+    #[test]
+    fn logical_sides_sums_saturate_at_u16_max() {
+        let max = LogicalSides::all(u16::MAX);
+        assert_eq!(max.inline_sum(), u16::MAX);
+        assert_eq!(max.block_sum(), u16::MAX);
     }
 }

@@ -71,6 +71,8 @@ struct CachedNodeLayout {
     rects: crate::Rects,
     /// FxHash of the output rects for change detection.
     result_hash: u64,
+    /// Whether the most recent `get_or_compute` produced a different result hash.
+    changed: bool,
 }
 
 /// Compute a fast hash of a `Vec<Rect>` for change detection.
@@ -273,9 +275,10 @@ impl IncrementalLayout {
 
         if !self.force_full
             && !self.graph.is_dirty(id)
-            && let Some(cached) = self.cache.get(&id)
+            && let Some(cached) = self.cache.get_mut(&id)
             && cached.area == area
         {
+            cached.changed = false;
             self.stats.cached += 1;
             return cached.rects.clone();
         }
@@ -283,12 +286,17 @@ impl IncrementalLayout {
         // Cache miss or dirty: recompute.
         let rects = compute(area);
         let result_hash = hash_rects(&rects);
+        let changed = self
+            .cache
+            .get(&id)
+            .is_none_or(|prev| prev.result_hash != result_hash);
         self.cache.insert(
             id,
             CachedNodeLayout {
                 area,
                 rects: rects.clone(),
                 result_hash,
+                changed,
             },
         );
         self.graph.clean(id);
@@ -310,7 +318,7 @@ impl IncrementalLayout {
     #[must_use]
     pub fn result_changed(&self, id: NodeId) -> bool {
         // If there's no cached entry, it's "changed" (new).
-        !self.cache.contains_key(&id)
+        self.cache.get(&id).is_none_or(|c| c.changed)
     }
 
     /// Get the hash of a node's last computed result.
@@ -1150,5 +1158,32 @@ mod tests {
         assert_eq!(s.recomputed, 2);
         assert_eq!(s.cached, 109);
         assert!(s.hit_rate() > 0.95);
+    }
+
+    #[test]
+    fn result_changed_tracks_recomputed_hash_delta_and_cache_hits() {
+        let mut inc = IncrementalLayout::new();
+        let n = inc.add_node(None);
+        assert!(inc.result_changed(n));
+
+        inc.propagate();
+        inc.get_or_compute(n, area(80, 24), |a| smallvec::smallvec![a]);
+        assert!(inc.result_changed(n));
+
+        // Cache hit clears result_changed.
+        inc.get_or_compute(n, area(80, 24), |_| unreachable!());
+        assert!(!inc.result_changed(n));
+
+        // Dirty recompute producing identical rects reports unchanged.
+        inc.mark_dirty(n);
+        inc.propagate();
+        inc.get_or_compute(n, area(80, 24), |a| smallvec::smallvec![a]);
+        assert!(!inc.result_changed(n));
+
+        // Dirty recompute producing different rects reports changed.
+        inc.mark_dirty(n);
+        inc.propagate();
+        inc.get_or_compute(n, area(120, 40), |a| smallvec::smallvec![a]);
+        assert!(inc.result_changed(n));
     }
 }
