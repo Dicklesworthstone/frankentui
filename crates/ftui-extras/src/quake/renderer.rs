@@ -34,8 +34,10 @@ pub struct QuakeRenderer {
     half_width: f32,
     /// Half-height for projection.
     half_height: f32,
-    /// Projection scale (distance to projection plane).
+    /// Horizontal projection scale (distance to projection plane).
     projection: f32,
+    /// Vertical pixel aspect ratio multiplier (1.0 = square pixels).
+    pixel_aspect: f32,
     /// Rendering stats.
     pub stats: RenderStats,
     /// Cached face centroids (computed once from static geometry).
@@ -44,6 +46,12 @@ pub struct QuakeRenderer {
     face_order_buf: Vec<(usize, f32)>,
     /// Reusable view-vertex buffer (avoids per-face allocation).
     view_verts_buf: Vec<[f32; 3]>,
+    /// Reusable world-vertex buffer matching `view_verts_buf`.
+    world_verts_buf: Vec<[f32; 3]>,
+    /// Reusable near-plane clipped view-vertex buffer.
+    clipped_view_buf: Vec<[f32; 3]>,
+    /// Reusable near-plane clipped world-vertex buffer.
+    clipped_world_buf: Vec<[f32; 3]>,
     /// Cached background gradient row colors.
     bg_cache: Vec<PackedRgba>,
     /// Dimensions for which bg_cache was computed.
@@ -64,10 +72,14 @@ impl QuakeRenderer {
             half_width,
             half_height,
             projection,
+            pixel_aspect: 1.0,
             stats: RenderStats::default(),
             face_centroids: Vec::new(),
             face_order_buf: Vec::new(),
             view_verts_buf: Vec::new(),
+            world_verts_buf: Vec::new(),
+            clipped_view_buf: Vec::new(),
+            clipped_world_buf: Vec::new(),
             bg_cache: Vec::new(),
             bg_cache_dims: (0, 0),
         }
@@ -83,8 +95,25 @@ impl QuakeRenderer {
         self.projection = self.half_width / (fov_radians / 2.0).tan();
     }
 
+    /// Set vertical pixel aspect multiplier (1.0 for square pixels).
+    pub fn set_pixel_aspect(&mut self, aspect: f32) {
+        self.pixel_aspect = aspect.clamp(0.4, 2.5);
+    }
+
     /// Render a frame into the framebuffer.
     pub fn render(&mut self, fb: &mut QuakeFramebuffer, map: &QuakeMap, player: &Player) {
+        self.render_scene(fb, map, player, 0.0, 0.0);
+    }
+
+    /// Render a textured, dynamically lit scene into the framebuffer.
+    pub fn render_scene(
+        &mut self,
+        fb: &mut QuakeFramebuffer,
+        map: &QuakeMap,
+        player: &Player,
+        time: f32,
+        extra_light: f32,
+    ) {
         if self.width != fb.width || self.height != fb.height {
             self.resize(fb.width, fb.height);
         }
@@ -92,8 +121,8 @@ impl QuakeRenderer {
         self.stats = RenderStats::default();
         fb.clear_depth();
 
-        // Draw sky/floor background using cached gradient (overwrites every pixel, no pixel clear needed).
-        self.draw_background(fb);
+        // Draw pitch-aware sky/floor background (overwrites every pixel, no pixel clear needed).
+        self.draw_background_pitched(fb, player.pitch);
 
         // Build view matrix from player
         let eye = player.eye_pos();
@@ -157,6 +186,8 @@ impl QuakeRenderer {
         // Keep fog math in division form to preserve historical quantization
         // behavior and stable visual output.
         let fog_range = FOG_END - FOG_START;
+        let proj_y = self.projection * self.pixel_aspect;
+        let extra_light = extra_light.clamp(0.0, 1.0);
 
         // Use index-based iteration to avoid borrow conflict with self.
         let face_count = self.face_order_buf.len();
@@ -165,9 +196,11 @@ impl QuakeRenderer {
             let face = &map.faces[face_idx];
             self.stats.faces_tested += 1;
 
-            // Transform face vertices to view space (reuse buffer).
+            // Transform face vertices to view space (reuse buffers).
             self.view_verts_buf.clear();
+            self.world_verts_buf.clear();
             let mut all_behind = true;
+            let mut any_behind = false;
 
             for &vi in &face.vertex_indices {
                 if vi >= map.vertices.len() {
@@ -182,10 +215,13 @@ impl QuakeRenderer {
                 let vy = dx * up[0] + dy * up[1] + dz * up[2];
                 let vz = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
 
-                if vz > NEAR_CLIP {
+                if vz >= NEAR_CLIP {
                     all_behind = false;
+                } else {
+                    any_behind = true;
                 }
                 self.view_verts_buf.push([vx, vy, vz]);
+                self.world_verts_buf.push(v);
             }
 
             if all_behind || self.view_verts_buf.len() < 3 {
@@ -208,7 +244,62 @@ impl QuakeRenderer {
             let dot = face_normal_view[0] * v0[0]
                 + face_normal_view[1] * v0[1]
                 + face_normal_view[2] * v0[2];
-            if dot > 0.0 && !matches!(face.tex_type, TexType::Floor | TexType::Ceiling) {
+            if dot > 0.0
+                && !matches!(
+                    face.tex_type,
+                    TexType::Floor | TexType::Ceiling | TexType::Lava | TexType::Sky
+                )
+            {
+                self.stats.faces_culled += 1;
+                continue;
+            }
+
+            // Proper Sutherland-Hodgman polygon near-plane clipping (vz >= NEAR_CLIP)
+            // eliminates vertex-collapse tears and holes when walking through portals.
+            self.clipped_view_buf.clear();
+            self.clipped_world_buf.clear();
+            if any_behind {
+                let n = self.view_verts_buf.len();
+                let mut prev_v = self.view_verts_buf[n - 1];
+                let mut prev_w = self.world_verts_buf[n - 1];
+                let mut prev_in = prev_v[2] >= NEAR_CLIP;
+                for i in 0..n {
+                    let curr_v = self.view_verts_buf[i];
+                    let curr_w = self.world_verts_buf[i];
+                    let curr_in = curr_v[2] >= NEAR_CLIP;
+                    if prev_in != curr_in {
+                        let denom = curr_v[2] - prev_v[2];
+                        if denom.abs() > 1e-6 {
+                            let t = ((NEAR_CLIP - prev_v[2]) / denom).clamp(0.0, 1.0);
+                            self.clipped_view_buf.push([
+                                prev_v[0] + t * (curr_v[0] - prev_v[0]),
+                                prev_v[1] + t * (curr_v[1] - prev_v[1]),
+                                NEAR_CLIP,
+                            ]);
+                            self.clipped_world_buf.push([
+                                prev_w[0] + t * (curr_w[0] - prev_w[0]),
+                                prev_w[1] + t * (curr_w[1] - prev_w[1]),
+                                prev_w[2] + t * (curr_w[2] - prev_w[2]),
+                            ]);
+                        }
+                    }
+                    if curr_in {
+                        self.clipped_view_buf.push(curr_v);
+                        self.clipped_world_buf.push(curr_w);
+                    }
+                    prev_v = curr_v;
+                    prev_w = curr_w;
+                    prev_in = curr_in;
+                }
+            } else {
+                self.clipped_view_buf
+                    .extend_from_slice(&self.view_verts_buf);
+                self.clipped_world_buf
+                    .extend_from_slice(&self.world_verts_buf);
+            }
+
+            let clipped_len = self.clipped_view_buf.len();
+            if clipped_len < 3 {
                 self.stats.faces_culled += 1;
                 continue;
             }
@@ -217,90 +308,71 @@ impl QuakeRenderer {
 
             let base_color = face_base_color(face);
             let light = face.light_level;
+            let tex_type = face.tex_type;
+            let face_normal = face.normal;
+            let color_idx = face.color_index;
 
-            // Triangulate the face (fan from vertex 0)
-            for tri_i in 1..self.view_verts_buf.len() - 1 {
-                let tri = [
-                    self.view_verts_buf[0],
-                    self.view_verts_buf[tri_i],
-                    self.view_verts_buf[tri_i + 1],
+            // Triangulate the clipped polygon (fan from vertex 0)
+            for tri_i in 1..clipped_len - 1 {
+                let tri_view = [
+                    self.clipped_view_buf[0],
+                    self.clipped_view_buf[tri_i],
+                    self.clipped_view_buf[tri_i + 1],
                 ];
-                self.rasterize_triangle(fb, &tri, base_color, light, fog_range);
+                let tri_world = [
+                    self.clipped_world_buf[0],
+                    self.clipped_world_buf[tri_i],
+                    self.clipped_world_buf[tri_i + 1],
+                ];
+                self.rasterize_triangle(
+                    fb,
+                    &tri_view,
+                    &tri_world,
+                    base_color,
+                    light,
+                    extra_light,
+                    fog_range,
+                    proj_y,
+                    tex_type,
+                    face_normal,
+                    color_idx,
+                    time,
+                );
             }
         }
     }
 
-    /// Rasterize a single triangle with z-buffer and lighting.
+    /// Rasterize a single near-plane-clipped triangle with z-buffer, procedural
+    /// world-space Quake texturing, dynamic lighting, and atmospheric fog.
+    #[allow(clippy::too_many_arguments)]
     fn rasterize_triangle(
         &mut self,
         fb: &mut QuakeFramebuffer,
         verts: &[[f32; 3]; 3],
+        world_verts: &[[f32; 3]; 3],
         base_color: [u8; 3],
         light: f32,
+        extra_light: f32,
         fog_range: f32,
+        proj_y: f32,
+        tex_type: TexType,
+        face_normal: [f32; 3],
+        color_idx: u8,
+        time: f32,
     ) {
-        // Clip and project vertices
-        let mut screen: [[f32; 3]; 3] = [[0.0; 3]; 3]; // [sx, sy, 1/z]
-        let mut any_visible = false;
+        // Project already near-plane-clipped vertices to screen space + 1/z
+        let mut screen: [[f32; 3]; 3] = [[0.0; 3]; 3];
+        let mut w_over_z: [[f32; 3]; 3] = [[0.0; 3]; 3];
 
-        for (i, v) in verts.iter().enumerate() {
-            let z = v[2];
-            if z < NEAR_CLIP {
-                // Behind near plane - we'll handle partial clipping simply
-                screen[i] = [0.0, 0.0, 0.0];
-                continue;
-            }
-            any_visible = true;
+        for i in 0..3 {
+            let v = verts[i];
+            let z = v[2].max(NEAR_CLIP);
             let inv_z = 1.0 / z;
             let sx = self.half_width + v[0] * self.projection * inv_z;
-            let sy = self.half_height - v[1] * self.projection * inv_z;
+            let sy = self.half_height - v[1] * proj_y * inv_z;
             screen[i] = [sx, sy, inv_z];
-        }
-
-        if !any_visible {
-            return;
-        }
-
-        // Handle partial clipping: clip vertices behind near plane to nearest visible
-        for i in 0..3 {
-            if verts[i][2] < NEAR_CLIP {
-                // Find a visible vertex to interpolate toward
-                let next = (i + 1) % 3;
-                let prev = (i + 2) % 3;
-                if verts[next][2] >= NEAR_CLIP {
-                    let denom = verts[next][2] - verts[i][2];
-                    if denom.abs() < 1e-6 {
-                        return; // Both at near-clip boundary — degenerate
-                    }
-                    let t = (NEAR_CLIP - verts[i][2]) / denom;
-                    let z = NEAR_CLIP;
-                    let x = verts[i][0] + t * (verts[next][0] - verts[i][0]);
-                    let y = verts[i][1] + t * (verts[next][1] - verts[i][1]);
-                    let inv_z = 1.0 / z;
-                    screen[i] = [
-                        self.half_width + x * self.projection * inv_z,
-                        self.half_height - y * self.projection * inv_z,
-                        inv_z,
-                    ];
-                } else if verts[prev][2] >= NEAR_CLIP {
-                    let denom = verts[prev][2] - verts[i][2];
-                    if denom.abs() < 1e-6 {
-                        return; // Both at near-clip boundary — degenerate
-                    }
-                    let t = (NEAR_CLIP - verts[i][2]) / denom;
-                    let z = NEAR_CLIP;
-                    let x = verts[i][0] + t * (verts[prev][0] - verts[i][0]);
-                    let y = verts[i][1] + t * (verts[prev][1] - verts[i][1]);
-                    let inv_z = 1.0 / z;
-                    screen[i] = [
-                        self.half_width + x * self.projection * inv_z,
-                        self.half_height - y * self.projection * inv_z,
-                        inv_z,
-                    ];
-                } else {
-                    return; // All behind
-                }
-            }
+            let wv = world_verts[i];
+            w_over_z[i] = [wv[0] * inv_z, wv[1] * inv_z, wv[2] * inv_z];
         }
 
         self.stats.triangles_rasterized += 1;
@@ -329,11 +401,17 @@ impl QuakeRenderer {
         }
         let inv_area = 1.0 / area;
 
-        // Hoist per-triangle edge deltas (constant for all pixels in this triangle)
+        // Hoist per-triangle edge deltas and horizontal barycentric step rates
         let e12_dy = s2[1] - s1[1];
         let e12_dx = s2[0] - s1[0];
         let e20_dy = s0[1] - s2[1];
         let e20_dx = s0[0] - s2[0];
+        let dw0_dx = e12_dy * inv_area;
+        let dw1_dx = e20_dy * inv_area;
+
+        let is_wall_x = face_normal[0].abs() > face_normal[1].abs();
+        let is_horiz = face_normal[2].abs() > 0.5;
+        let time_phase = (time * 24.0) as i32;
 
         // Scanline rasterization with barycentric interpolation
         let fb_width = fb.width;
@@ -341,38 +419,31 @@ impl QuakeRenderer {
         let fb_depth = &mut fb.depth;
         let fb_len = fb_pixels.len();
         debug_assert_eq!(fb_len, fb_depth.len());
-
-        // SAFETY: max_y < self.height, max_x < self.width, and
-        // self.height * self.width == fb_len (enforced by resize check at entry).
-        // Therefore (max_y * fb_width + max_x) < fb_len for all inner-loop indices.
         debug_assert!((max_y as usize) * (fb_width as usize) + (max_x as usize) < fb_len);
 
+        let fx_start = min_x as f32 + 0.5;
         let mut local_pixels_written = 0u32;
+
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
             let row_offset = (py * fb_width) as usize;
 
-            // Hoist per-row fy-dependent terms (constant for all px in this row)
             let row_w0_fy = (fy - s1[1]) * e12_dx;
             let row_w1_fy = (fy - s2[1]) * e20_dx;
+            let mut w0 = ((fx_start - s1[0]) * e12_dy - row_w0_fy) * inv_area;
+            let mut w1 = ((fx_start - s2[0]) * e20_dy - row_w1_fy) * inv_area;
 
             // Convex triangle: inside pixels form a contiguous interval per
             // scanline, so once we leave we can skip the remaining columns.
             let mut entered = false;
             for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-
-                let w0 = ((fx - s1[0]) * e12_dy - row_w0_fy) * inv_area;
-                let w1 = ((fx - s2[0]) * e20_dy - row_w1_fy) * inv_area;
                 let w2 = 1.0 - w0 - w1;
-
-                // Inside triangle test: because w0 and w1 are already divided by
-                // signed `area`, all interior points satisfy w0, w1, w2 >= 0 for
-                // both CW and CCW screen-space windings.
                 if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
                     if entered {
                         break;
                     }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
                     continue;
                 }
                 entered = true;
@@ -380,44 +451,74 @@ impl QuakeRenderer {
                 // Interpolate depth (1/z)
                 let inv_z = w0 * s0[2] + w1 * s1[2] + w2 * s2[2];
                 if inv_z <= 0.0 {
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
                     continue;
                 }
 
                 let z = 1.0 / inv_z;
 
-                // Early-z: reject occluded pixels before any color math.
-                // With front-to-back sort this rejects most overdraw cheaply.
+                // Early-z: reject occluded pixels before texture & color math.
                 let idx = row_offset + px as usize;
                 if z >= fb_depth[idx] {
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
                     continue;
                 }
 
-                // These divisions + color math only execute for surviving pixels.
-                let dist_light = (1.0 / (1.0 + z * 0.003)).clamp(0.0, 1.0);
-                let fog_t = ((z - FOG_START) / fog_range).clamp(0.0, 1.0);
-                let total_light = light * dist_light;
-                let fr = shade_channel(base_color[0], FOG_COLOR[0], total_light, fog_t);
-                let fg = shade_channel(base_color[1], FOG_COLOR[1], total_light, fog_t);
-                let fbl = shade_channel(base_color[2], FOG_COLOR[2], total_light, fog_t);
+                // Recover perspective-correct world coordinates for procedural texturing
+                let wx = (w0 * w_over_z[0][0] + w1 * w_over_z[1][0] + w2 * w_over_z[2][0]) * z;
+                let wy = (w0 * w_over_z[0][1] + w1 * w_over_z[1][1] + w2 * w_over_z[2][1]) * z;
+                let wz = (w0 * w_over_z[0][2] + w1 * w_over_z[1][2] + w2 * w_over_z[2][2]) * z;
 
-                fb_pixels[idx] = PackedRgba::rgb(fr, fg, fbl);
+                let (tex_rgb, emissive) = sample_quake_surface(
+                    tex_type, base_color, color_idx, is_wall_x, is_horiz, wx, wy, wz, time_phase,
+                );
+
+                let pixel = if emissive {
+                    // Self-lit lava and scrolling sky retain vivid contrast
+                    let fog_t = if tex_type == TexType::Sky {
+                        0.0
+                    } else {
+                        ((z - FOG_START) / (fog_range * 1.4)).clamp(0.0, 0.55)
+                    };
+                    PackedRgba::rgb(
+                        lerp_u8(tex_rgb[0], FOG_COLOR[0], fog_t),
+                        lerp_u8(tex_rgb[1], FOG_COLOR[1], fog_t),
+                        lerp_u8(tex_rgb[2], FOG_COLOR[2], fog_t),
+                    )
+                } else {
+                    let dist_light = (1.0 / (1.0 + z * 0.0024)).clamp(0.0, 1.0);
+                    let flash_boost = extra_light * (1.0 / (1.0 + z * 0.008));
+                    let fog_t = ((z - FOG_START) / fog_range).clamp(0.0, 1.0);
+                    let total_light = ((light + flash_boost * 0.65) * dist_light).min(1.35);
+                    let fr = shade_channel(tex_rgb[0], FOG_COLOR[0], total_light, fog_t);
+                    let fg = shade_channel(tex_rgb[1], FOG_COLOR[1], total_light, fog_t);
+                    let fbl = shade_channel(tex_rgb[2], FOG_COLOR[2], total_light, fog_t);
+                    PackedRgba::rgb(fr, fg, fbl)
+                };
+
+                fb_pixels[idx] = pixel;
                 fb_depth[idx] = z;
                 local_pixels_written += 1;
+
+                w0 += dw0_dx;
+                w1 += dw1_dx;
             }
         }
         self.stats.pixels_written += local_pixels_written;
     }
 
-    /// Draw the sky and floor background using cached per-row colors.
-    fn draw_background(&mut self, fb: &mut QuakeFramebuffer) {
-        // Cache per-row gradient colors (dimensions-dependent, static otherwise).
+    /// Draw the sky and floor background using cached per-row colors, shifted by camera pitch.
+    fn draw_background_pitched(&mut self, fb: &mut QuakeFramebuffer, pitch: f32) {
+        // Cache base per-row gradient colors (dimensions-dependent, static otherwise).
         if self.bg_cache_dims != (self.width, self.height) {
             let horizon = self.height / 2;
             self.bg_cache.clear();
             self.bg_cache.reserve(self.height as usize);
             for y in 0..self.height {
                 let color = if y < horizon {
-                    let t = y as f32 / horizon as f32;
+                    let t = y as f32 / horizon.max(1) as f32;
                     let r = lerp_u8(SKY_TOP[0], SKY_BOTTOM[0], t);
                     let g = lerp_u8(SKY_TOP[1], SKY_BOTTOM[1], t);
                     let b = lerp_u8(SKY_TOP[2], SKY_BOTTOM[2], t);
@@ -434,12 +535,209 @@ impl QuakeRenderer {
             self.bg_cache_dims = (self.width, self.height);
         }
 
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+
         let row_width = self.width as usize;
+        // In quake/player.rs, positive pitch looks DOWN (forward.z = -sin(pitch)),
+        // so positive pitch pushes the horizon UP on screen (smaller y).
+        let pitch_shift = (pitch.tan() * self.projection * self.pixel_aspect)
+            .clamp(-(self.height as f32), self.height as f32) as i32;
+
+        if pitch_shift == 0 {
+            for y in 0..self.height {
+                let color = self.bg_cache[y as usize];
+                let row_start = y as usize * row_width;
+                let row_end = row_start + row_width;
+                fb.pixels[row_start..row_end].fill(color);
+            }
+            return;
+        }
+
+        let max_idx = (self.height - 1) as i32;
         for y in 0..self.height {
-            let color = self.bg_cache[y as usize];
+            let src_y = (y as i32 + pitch_shift).clamp(0, max_idx) as usize;
+            let color = self.bg_cache[src_y];
             let row_start = y as usize * row_width;
             let row_end = row_start + row_width;
             fb.pixels[row_start..row_end].fill(color);
+        }
+    }
+}
+
+/// Fast deterministic integer hash for procedural stone/metal weathering.
+#[inline]
+fn tex_hash(a: i32, b: i32) -> i32 {
+    let mut h = (a.wrapping_mul(374_761_393)) ^ (b.wrapping_mul(668_265_263));
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    (h ^ (h >> 16)) & 0xFF
+}
+
+/// Scale an RGB triple by a factor (128 = 1.0x) with clamping.
+#[inline]
+fn scale_rgb(base: [u8; 3], factor_128: i32) -> [u8; 3] {
+    [
+        ((base[0] as i32 * factor_128) >> 7).clamp(0, 255) as u8,
+        ((base[1] as i32 * factor_128) >> 7).clamp(0, 255) as u8,
+        ((base[2] as i32 * factor_128) >> 7).clamp(0, 255) as u8,
+    ]
+}
+
+/// Sample a procedural Quake 1 world-space surface texel.
+///
+/// Returns `(rgb, is_emissive)`. Pure integer math for high throughput.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sample_quake_surface(
+    tex_type: TexType,
+    base: [u8; 3],
+    color_idx: u8,
+    is_wall_x: bool,
+    is_horiz: bool,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    time_phase: i32,
+) -> ([u8; 3], bool) {
+    match tex_type {
+        TexType::Wall => {
+            let u = if is_wall_x { wy } else { wx }.floor() as i32;
+            let v = wz.floor() as i32;
+
+            // Industrial riveted bulkhead trim on odd rooms, gothic ashlar stone on even rooms
+            if color_idx & 1 == 1 {
+                let pu = u.rem_euclid(32);
+                let pv = v.rem_euclid(32);
+                let seam = pu == 0 || pv == 0 || pu == 31;
+                let rivet = (pu == 4 || pu == 27) && (pv == 4 || pv == 27);
+                let rib = pv == 15 || pv == 16;
+                let factor = if seam {
+                    76
+                } else if rivet {
+                    168
+                } else if rib {
+                    104
+                } else {
+                    let grain = (tex_hash(u >> 2, v >> 2) & 15) - 7;
+                    128 + grain
+                };
+                (scale_rgb(base, factor), false)
+            } else {
+                // Classic Quake brown/grey coursed stone blocks (32x16 bricks + iron dado band)
+                let row = v.div_euclid(16);
+                let stagger = (row & 1) * 16;
+                let bu = (u + stagger).rem_euclid(32);
+                let bv = v.rem_euclid(16);
+                let brick_id = (u + stagger).div_euclid(32);
+                let brick_var = (tex_hash(brick_id, row) & 31) - 15;
+                let mortar = bu == 0 || bv == 0;
+                let bevel = bv == 1 || bu == 1;
+                let dado = v.rem_euclid(64) < 3;
+                let factor = if dado {
+                    82
+                } else if mortar {
+                    68
+                } else if bevel {
+                    148 + (brick_var >> 1)
+                } else {
+                    let fine = (tex_hash(u >> 2, v >> 2) & 15) - 7;
+                    128 + brick_var + fine
+                };
+                (scale_rgb(base, factor), false)
+            }
+        }
+        TexType::Floor => {
+            let ix = wx.floor() as i32;
+            let iy = wy.floor() as i32;
+            let tx = ix.rem_euclid(32);
+            let ty = iy.rem_euclid(32);
+            let tile_hash = (tex_hash(ix.div_euclid(32), iy.div_euclid(32)) & 23) - 11;
+            let grout = tx == 0 || ty == 0;
+            let edge = tx == 1 || ty == 1;
+            let factor = if grout {
+                68
+            } else if edge {
+                142 + (tile_hash >> 1)
+            } else {
+                let grit = (tex_hash(ix >> 2, iy >> 2) & 15) - 7;
+                126 + tile_hash + grit
+            };
+            (scale_rgb(base, factor), false)
+        }
+        TexType::Ceiling => {
+            let ix = wx.floor() as i32;
+            let iy = wy.floor() as i32;
+            let cx = ix.rem_euclid(48);
+            let cy = iy.rem_euclid(48);
+            let beam = cx < 4 || cy < 4;
+            let inset = cx == 4 || cy == 4;
+            let factor = if beam {
+                86
+            } else if inset {
+                145
+            } else {
+                let h = (tex_hash(ix >> 3, iy >> 3) & 15) - 7;
+                122 + h
+            };
+            (scale_rgb(base, factor), false)
+        }
+        TexType::Metal => {
+            let (u, v) = if is_horiz {
+                (wx.floor() as i32, wy.floor() as i32)
+            } else if is_wall_x {
+                (wy.floor() as i32, wz.floor() as i32)
+            } else {
+                (wx.floor() as i32, wz.floor() as i32)
+            };
+            let pu = u.rem_euclid(32);
+            let pv = v.rem_euclid(32);
+            let border = pu == 0 || pv == 0 || pu == 31 || pv == 31;
+            let rivet = (pu == 3 || pu == 28) && (pv == 3 || pv == 28);
+            let hazard = ((u + v) >> 3) & 1 == 0 && (pu < 3 || pv < 3);
+            let factor = if border {
+                74
+            } else if rivet {
+                178
+            } else if hazard {
+                152
+            } else {
+                let sheen = if (pu + pv) & 15 < 3 { 138 } else { 122 };
+                sheen + ((tex_hash(u >> 3, v >> 3) & 15) - 7)
+            };
+            // Warm bronze-iron Quake metal tint
+            let metal_base = [
+                base[0].saturating_add(14),
+                base[1].saturating_add(6),
+                base[2].saturating_sub(14),
+            ];
+            (scale_rgb(metal_base, factor), false)
+        }
+        TexType::Lava => {
+            // Animated molten magma waves (self-illuminated)
+            let ix = wx.floor() as i32;
+            let iy = wy.floor() as i32;
+            let w1 = ((ix + time_phase) ^ (iy - (time_phase >> 1))).rem_euclid(64);
+            let w2 = ((ix * 2 - time_phase) + (iy + time_phase)).rem_euclid(48);
+            let wave1 = if w1 < 32 { w1 } else { 63 - w1 };
+            let wave2 = if w2 < 24 { w2 } else { 47 - w2 };
+            let heat = (wave1 * 4 + wave2 * 5 + (tex_hash(ix >> 3, iy >> 3) >> 2)).clamp(0, 255);
+            let r = (175 + (heat >> 2)).min(255) as u8;
+            let g = (40 + (heat * 3) / 4).min(230) as u8;
+            let b = (10 + (heat >> 3)).min(90) as u8;
+            ([r, g, b], true)
+        }
+        TexType::Sky => {
+            // Classic Quake two-layer scrolling stormy purple-brown sky
+            let ix = (wx * 0.5).floor() as i32;
+            let iy = (wy * 0.5).floor() as i32;
+            let layer1 = tex_hash((ix + time_phase) >> 4, (iy + (time_phase >> 1)) >> 4);
+            let layer2 = tex_hash((ix - (time_phase >> 1)) >> 3, (iy + time_phase) >> 3);
+            let cloud = (layer1 + layer2) >> 1;
+            let r = (46 + (cloud * 70) / 255).min(140) as u8;
+            let g = (34 + (cloud * 48) / 255).min(105) as u8;
+            let b = (42 + (cloud * 62) / 255).min(125) as u8;
+            ([r, g, b], true)
         }
     }
 }

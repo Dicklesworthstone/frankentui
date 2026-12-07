@@ -218,40 +218,152 @@ fn circle_intersects_segment(cx: f32, cy: f32, r: f32, x1: f32, y1: f32, x2: f32
 
 /// Generate a procedural Quake E1M1-style level.
 ///
-/// Creates interconnected rooms, corridors, height variations, ramps,
-/// and platforms—styled after the Slipgate Complex (E1M1).
+/// Creates interconnected rooms, corridors, height variations, stairs,
+/// and platforms—styled after the Slipgate Complex (E1M1). Touching room
+/// edges are automatically carved into open portals with proper upper
+/// lintels, lower steps, and inward-facing wall geometry.
 pub fn generate_e1m1() -> QuakeMap {
     let mut map = QuakeMap::new();
 
-    // Room definitions: x, y, width, height, floor_z, ceil_z, light
-    let rooms_def: Vec<(f32, f32, f32, f32, f32, f32, f32)> = vec![
-        // Spawn room (large, well-lit)
-        (0.0, 0.0, 256.0, 256.0, 0.0, 192.0, 0.9),
-        // First corridor
-        (256.0, 64.0, 192.0, 128.0, 0.0, 128.0, 0.6),
-        // Central hub (big room with pillar)
-        (448.0, -128.0, 384.0, 384.0, -32.0, 256.0, 0.8),
-        // East corridor (elevated)
-        (832.0, -32.0, 192.0, 128.0, 32.0, 160.0, 0.5),
-        // East room (lava pit area)
-        (1024.0, -192.0, 320.0, 320.0, -64.0, 224.0, 0.7),
-        // North corridor from hub
-        (544.0, 256.0, 128.0, 192.0, 0.0, 128.0, 0.4),
-        // North room (dark, atmospheric)
-        (480.0, 448.0, 256.0, 256.0, -16.0, 192.0, 0.3),
-        // South corridor from hub
-        (544.0, -320.0, 128.0, 192.0, -32.0, 128.0, 0.5),
-        // South room (elevated platform)
-        (480.0, -576.0, 256.0, 256.0, 48.0, 256.0, 0.7),
-        // Secret passage (narrow, very dark)
-        (0.0, 256.0, 64.0, 256.0, 0.0, 96.0, 0.2),
-        // Secret room
-        (0.0, 512.0, 128.0, 128.0, 16.0, 128.0, 0.5),
+    // Room definitions: x, y, width, height, floor_z, ceil_z, light, floor_tex, ceil_tex
+    let rooms_def: Vec<(f32, f32, f32, f32, f32, f32, f32, TexType, TexType)> = vec![
+        // 0: Spawn room (Slipgate entry hall, well-lit)
+        (
+            0.0,
+            0.0,
+            256.0,
+            256.0,
+            0.0,
+            192.0,
+            0.95,
+            TexType::Floor,
+            TexType::Ceiling,
+        ),
+        // 1: First corridor leading east to central hub
+        (
+            256.0,
+            64.0,
+            192.0,
+            128.0,
+            0.0,
+            128.0,
+            0.72,
+            TexType::Floor,
+            TexType::Ceiling,
+        ),
+        // 2: Central hub (grand open-sky gothic courtyard with pillars & platform)
+        (
+            448.0,
+            -128.0,
+            384.0,
+            384.0,
+            -32.0,
+            256.0,
+            0.85,
+            TexType::Floor,
+            TexType::Sky,
+        ),
+        // 3: East corridor (elevated industrial overpass)
+        (
+            832.0,
+            -32.0,
+            192.0,
+            128.0,
+            32.0,
+            160.0,
+            0.68,
+            TexType::Metal,
+            TexType::Ceiling,
+        ),
+        // 4: East room (glowing lava chamber)
+        (
+            1024.0,
+            -192.0,
+            320.0,
+            320.0,
+            -64.0,
+            224.0,
+            0.85,
+            TexType::Lava,
+            TexType::Ceiling,
+        ),
+        // 5: North corridor from hub
+        (
+            544.0,
+            256.0,
+            128.0,
+            192.0,
+            0.0,
+            128.0,
+            0.55,
+            TexType::Floor,
+            TexType::Ceiling,
+        ),
+        // 6: North room (dark gothic chamber)
+        (
+            480.0,
+            448.0,
+            256.0,
+            256.0,
+            -16.0,
+            192.0,
+            0.48,
+            TexType::Floor,
+            TexType::Ceiling,
+        ),
+        // 7: South corridor from hub
+        (
+            544.0,
+            -320.0,
+            128.0,
+            192.0,
+            -32.0,
+            128.0,
+            0.62,
+            TexType::Floor,
+            TexType::Ceiling,
+        ),
+        // 8: South room (elevated shrine)
+        (
+            480.0,
+            -576.0,
+            256.0,
+            256.0,
+            48.0,
+            256.0,
+            0.82,
+            TexType::Metal,
+            TexType::Sky,
+        ),
+        // 9: Secret passage (narrow, atmospheric)
+        (
+            0.0,
+            256.0,
+            64.0,
+            256.0,
+            0.0,
+            96.0,
+            0.42,
+            TexType::Floor,
+            TexType::Ceiling,
+        ),
+        // 10: Secret room
+        (
+            0.0,
+            512.0,
+            128.0,
+            128.0,
+            16.0,
+            128.0,
+            0.70,
+            TexType::Metal,
+            TexType::Ceiling,
+        ),
     ];
 
-    // Create rooms
-    for (i, &(rx, ry, rw, rh, fz, cz, light)) in rooms_def.iter().enumerate() {
-        let room = Room {
+    // Push base rooms first so portal carving knows all touching boundaries.
+    for &(rx, ry, rw, rh, fz, cz, light, _, _) in &rooms_def {
+        map.rooms.push(Room {
             x: rx,
             y: ry,
             width: rw,
@@ -259,29 +371,501 @@ pub fn generate_e1m1() -> QuakeMap {
             floor_z: fz,
             ceil_z: cz,
             light,
-        };
-        map.rooms.push(room);
-
-        let color_idx = (i % WALL_COLORS.len()) as u8;
-        add_room_geometry(&mut map, rx, ry, rw, rh, fz, cz, light, color_idx);
+        });
     }
 
-    // Player start in the spawn room center
+    let base_rooms = map.rooms.clone();
+    for (i, &(_, _, _, _, _, _, _, floor_tex, ceil_tex)) in rooms_def.iter().enumerate() {
+        let color_idx = (i % WALL_COLORS.len()) as u8;
+        add_connected_room_geometry(&mut map, &base_rooms, i, color_idx, floor_tex, ceil_tex);
+    }
+
+    // Player start in the spawn room center, facing east (+X) straight down the entry corridor!
     map.player_start = [128.0, 128.0, 0.0, 0.0];
 
-    // Add some pillars in the central hub
-    add_pillar(&mut map, 576.0, 0.0, 32.0, -32.0, 192.0, 0.7, 2);
-    add_pillar(&mut map, 704.0, 0.0, 32.0, -32.0, 192.0, 0.7, 2);
-    add_pillar(&mut map, 576.0, 128.0, 32.0, -32.0, 192.0, 0.7, 2);
-    add_pillar(&mut map, 704.0, 128.0, 32.0, -32.0, 192.0, 0.7, 2);
+    // Add 4 riveted metal pillars framing the central courtyard
+    add_pillar(&mut map, 576.0, 0.0, 32.0, -32.0, 256.0, 0.80, 2);
+    add_pillar(&mut map, 704.0, 0.0, 32.0, -32.0, 256.0, 0.80, 2);
+    add_pillar(&mut map, 576.0, 128.0, 32.0, -32.0, 256.0, 0.80, 2);
+    add_pillar(&mut map, 704.0, 128.0, 32.0, -32.0, 256.0, 0.80, 2);
 
-    // Add a raised platform in the central hub
+    // Add a raised metal platform in the central hub + solid plinth down to hub floor (-32)
     add_platform(&mut map, 608.0, 16.0, 96.0, 96.0, 32.0, 0.9, 4);
+    add_solid_block_sides(
+        &mut map,
+        608.0,
+        16.0,
+        96.0,
+        96.0,
+        -32.0,
+        0.0,
+        0.65,
+        4,
+        TexType::Metal,
+    );
+    for (x1, y1, x2, y2) in [
+        (608.0, 16.0, 704.0, 16.0),
+        (704.0, 16.0, 704.0, 112.0),
+        (704.0, 112.0, 608.0, 112.0),
+        (608.0, 112.0, 608.0, 16.0),
+    ] {
+        map.walls.push(WallSeg {
+            x1,
+            y1,
+            x2,
+            y2,
+            floor_z: -32.0,
+            ceil_z: 32.0,
+        });
+    }
+
+    // Walkable stairs connecting the hub (-32) smoothly to:
+    // - West entry corridor (0): single step at z = -16
+    add_step_pad(
+        &mut map, 448.0, 64.0, 36.0, 128.0, -32.0, -16.0, 256.0, 0.82, 1,
+    );
+    // - North corridor (0): single step at z = -16
+    add_step_pad(
+        &mut map, 544.0, 220.0, 128.0, 36.0, -32.0, -16.0, 256.0, 0.72, 1,
+    );
+    // - East elevated corridor (+32): 3 steps (-16, 0, +16)
+    add_step_pad(
+        &mut map, 748.0, -32.0, 28.0, 128.0, -32.0, -16.0, 256.0, 0.78, 3,
+    );
+    add_step_pad(
+        &mut map, 776.0, -32.0, 28.0, 128.0, -32.0, 0.0, 256.0, 0.80, 3,
+    );
+    add_step_pad(
+        &mut map, 804.0, -32.0, 28.0, 128.0, -32.0, 16.0, 256.0, 0.82, 3,
+    );
+    // - South elevated room (+48) from south corridor (-32): 4 steps (-16, 0, +16, +32)
+    add_step_pad(
+        &mut map, 544.0, -236.0, 128.0, 21.0, -32.0, -16.0, 128.0, 0.66, 3,
+    );
+    add_step_pad(
+        &mut map, 544.0, -257.0, 128.0, 21.0, -32.0, 0.0, 128.0, 0.70, 3,
+    );
+    add_step_pad(
+        &mut map, 544.0, -278.0, 128.0, 21.0, -32.0, 16.0, 128.0, 0.74, 3,
+    );
+    add_step_pad(
+        &mut map, 544.0, -299.0, 128.0, 21.0, -32.0, 32.0, 128.0, 0.78, 3,
+    );
+    // - Metal bridge spanning the East lava chamber so players can cross above the magma!
+    add_step_pad(
+        &mut map, 1024.0, -16.0, 240.0, 96.0, -64.0, 32.0, 224.0, 0.90, 4,
+    );
 
     map
 }
 
-/// Add a box room with floor, ceiling, and 4 walls.
+/// Emit a vertical quad wall face whose geometric normal points OUTWARD from
+/// the room (so the renderer's left-handed view-space backface check renders
+/// the face when viewed from inside the room and culls it from outside).
+#[allow(clippy::too_many_arguments)]
+fn push_wall_quad(
+    map: &mut QuakeMap,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    z_bot: f32,
+    z_top: f32,
+    normal: [f32; 3],
+    dist: f32,
+    color_idx: u8,
+    light: f32,
+    tex_type: TexType,
+) {
+    if z_top - z_bot <= 0.01 {
+        return;
+    }
+    let base = map.vertices.len();
+    map.vertices.push([p0[0], p0[1], z_bot]);
+    map.vertices.push([p1[0], p1[1], z_bot]);
+    map.vertices.push([p1[0], p1[1], z_top]);
+    map.vertices.push([p0[0], p0[1], z_top]);
+    map.faces.push(Face {
+        vertex_indices: vec![base, base + 1, base + 2, base + 3],
+        normal,
+        dist,
+        color_index: color_idx,
+        is_sky: tex_type == TexType::Sky,
+        light_level: light,
+        tex_type,
+    });
+}
+
+/// Emit 4 outward-facing side quads for a solid block (visible from outside).
+#[allow(clippy::too_many_arguments)]
+fn add_solid_block_sides(
+    map: &mut QuakeMap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    z_bot: f32,
+    z_top: f32,
+    light: f32,
+    color_idx: u8,
+    tex_type: TexType,
+) {
+    // Outward-facing solid block sides have reversed horizontal direction
+    // relative to interior room walls so N_geom points INTO the solid block.
+    push_wall_quad(
+        map,
+        [x + w, y, 0.0],
+        [x, y, 0.0],
+        z_bot,
+        z_top,
+        [0.0, -1.0, 0.0],
+        -y,
+        color_idx,
+        light * 0.8,
+        tex_type,
+    );
+    push_wall_quad(
+        map,
+        [x, y + h, 0.0],
+        [x + w, y + h, 0.0],
+        z_bot,
+        z_top,
+        [0.0, 1.0, 0.0],
+        y + h,
+        color_idx,
+        light * 0.8,
+        tex_type,
+    );
+    push_wall_quad(
+        map,
+        [x, y, 0.0],
+        [x, y + h, 0.0],
+        z_bot,
+        z_top,
+        [-1.0, 0.0, 0.0],
+        -x,
+        color_idx,
+        light * 0.65,
+        tex_type,
+    );
+    push_wall_quad(
+        map,
+        [x + w, y + h, 0.0],
+        [x + w, y, 0.0],
+        z_bot,
+        z_top,
+        [1.0, 0.0, 0.0],
+        x + w,
+        color_idx,
+        light * 0.65,
+        tex_type,
+    );
+}
+
+/// Add a walkable raised step/bridge pad inside an existing room.
+#[allow(clippy::too_many_arguments)]
+fn add_step_pad(
+    map: &mut QuakeMap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    z_bot: f32,
+    z_top: f32,
+    ceil_z: f32,
+    light: f32,
+    color_idx: u8,
+) {
+    let base = map.vertices.len();
+    map.vertices.push([x, y, z_top]);
+    map.vertices.push([x + w, y, z_top]);
+    map.vertices.push([x + w, y + h, z_top]);
+    map.vertices.push([x, y + h, z_top]);
+    map.faces.push(Face {
+        vertex_indices: vec![base, base + 1, base + 2, base + 3],
+        normal: [0.0, 0.0, 1.0],
+        dist: z_top,
+        color_index: color_idx,
+        is_sky: false,
+        light_level: light,
+        tex_type: TexType::Metal,
+    });
+    add_solid_block_sides(
+        map,
+        x,
+        y,
+        w,
+        h,
+        z_bot,
+        z_top,
+        light * 0.85,
+        color_idx,
+        TexType::Metal,
+    );
+    map.rooms.push(Room {
+        x,
+        y,
+        width: w,
+        height: h,
+        floor_z: z_top,
+        ceil_z,
+        light,
+    });
+}
+
+/// Build geometry and portal-carved collision walls for room `room_idx` against
+/// all other base rooms in `rooms`.
+fn add_connected_room_geometry(
+    map: &mut QuakeMap,
+    rooms: &[Room],
+    room_idx: usize,
+    color_idx: u8,
+    floor_tex: TexType,
+    ceil_tex: TexType,
+) {
+    let r = &rooms[room_idx];
+    let (x, y, w, h, fz, cz, light) = (r.x, r.y, r.width, r.height, r.floor_z, r.ceil_z, r.light);
+
+    // Floor & ceiling quads
+    let base = map.vertices.len();
+    map.vertices.push([x, y, fz]);
+    map.vertices.push([x + w, y, fz]);
+    map.vertices.push([x + w, y + h, fz]);
+    map.vertices.push([x, y + h, fz]);
+    map.vertices.push([x, y, cz]);
+    map.vertices.push([x + w, y, cz]);
+    map.vertices.push([x + w, y + h, cz]);
+    map.vertices.push([x, y + h, cz]);
+
+    map.faces.push(Face {
+        vertex_indices: vec![base, base + 1, base + 2, base + 3],
+        normal: [0.0, 0.0, 1.0],
+        dist: fz,
+        color_index: color_idx,
+        is_sky: false,
+        light_level: if floor_tex == TexType::Lava {
+            1.0
+        } else {
+            light
+        },
+        tex_type: floor_tex,
+    });
+
+    map.faces.push(Face {
+        vertex_indices: vec![base + 7, base + 6, base + 5, base + 4],
+        normal: [0.0, 0.0, -1.0],
+        dist: -cz,
+        color_index: color_idx,
+        is_sky: ceil_tex == TexType::Sky,
+        light_level: if ceil_tex == TexType::Sky {
+            1.0
+        } else {
+            light * 0.7
+        },
+        tex_type: ceil_tex,
+    });
+
+    const EPS: f32 = 0.01;
+
+    // Helper: carve one edge into solid wall intervals and portal intervals.
+    // `is_horizontal`: true => fixed Y (`fixed`), spans X `[a0, a1]`;
+    //                  false => fixed X (`fixed`), spans Y `[a0, a1]`.
+    // `side_sign`: -1.0 for South/West edge, +1.0 for North/East edge.
+    let mut emit_edge = |is_horizontal: bool, fixed: f32, a0: f32, a1: f32, side_sign: f32| {
+        // Collect touching neighbor intervals (start, end, neighbor_fz, neighbor_cz)
+        let mut portals: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for (j, other) in rooms.iter().enumerate() {
+            if j == room_idx {
+                continue;
+            }
+            if is_horizontal {
+                let touching = if side_sign < 0.0 {
+                    ((other.y + other.height) - fixed).abs() < EPS
+                } else {
+                    (other.y - fixed).abs() < EPS
+                };
+                if !touching {
+                    continue;
+                }
+                let s = a0.max(other.x);
+                let e = a1.min(other.x + other.width);
+                if e - s > EPS {
+                    portals.push((s, e, other.floor_z, other.ceil_z));
+                }
+            } else {
+                let touching = if side_sign < 0.0 {
+                    ((other.x + other.width) - fixed).abs() < EPS
+                } else {
+                    (other.x - fixed).abs() < EPS
+                };
+                if !touching {
+                    continue;
+                }
+                let s = a0.max(other.y);
+                let e = a1.min(other.y + other.height);
+                if e - s > EPS {
+                    portals.push((s, e, other.floor_z, other.ceil_z));
+                }
+            }
+        }
+        portals.sort_by(|u, v| u.0.total_cmp(&v.0));
+
+        // Build exact endpoint helper preserving inward-visible winding:
+        // South (horiz, -1): (s, y) -> (e, y)
+        // North (horiz, +1): (e, y) -> (s, y)
+        // West  (vert,  -1): (x, e) -> (x, s)
+        // East  (vert,  +1): (x, s) -> (x, e)
+        let make_endpoints = |s: f32, e: f32| -> ([f32; 3], [f32; 3], [f32; 3], f32, f32) {
+            if is_horizontal {
+                if side_sign < 0.0 {
+                    (
+                        [s, fixed, 0.0],
+                        [e, fixed, 0.0],
+                        [0.0, -1.0, 0.0],
+                        -fixed,
+                        light * 0.82,
+                    )
+                } else {
+                    (
+                        [e, fixed, 0.0],
+                        [s, fixed, 0.0],
+                        [0.0, 1.0, 0.0],
+                        fixed,
+                        light * 0.82,
+                    )
+                }
+            } else if side_sign < 0.0 {
+                (
+                    [fixed, e, 0.0],
+                    [fixed, s, 0.0],
+                    [-1.0, 0.0, 0.0],
+                    -fixed,
+                    light * 0.65,
+                )
+            } else {
+                (
+                    [fixed, s, 0.0],
+                    [fixed, e, 0.0],
+                    [1.0, 0.0, 0.0],
+                    fixed,
+                    light * 0.65,
+                )
+            }
+        };
+
+        let mut cursor = a0;
+        for (ps, pe, nfz, ncz) in portals {
+            if ps > cursor + EPS {
+                let (p0, p1, normal, dist, wlight) = make_endpoints(cursor, ps);
+                push_wall_quad(
+                    map,
+                    p0,
+                    p1,
+                    fz,
+                    cz,
+                    normal,
+                    dist,
+                    color_idx,
+                    wlight,
+                    TexType::Wall,
+                );
+                map.walls.push(WallSeg {
+                    x1: p0[0],
+                    y1: p0[1],
+                    x2: p1[0],
+                    y2: p1[1],
+                    floor_z: fz,
+                    ceil_z: cz,
+                });
+            }
+
+            // Portal opening: emit upper lintel & lower riser faces where heights differ
+            let (p0, p1, normal, dist, wlight) = make_endpoints(ps, pe);
+            if cz > ncz + EPS {
+                push_wall_quad(
+                    map,
+                    p0,
+                    p1,
+                    ncz,
+                    cz,
+                    normal,
+                    dist,
+                    color_idx,
+                    wlight,
+                    TexType::Wall,
+                );
+                // Upper lintel blocks jumps that hit the soffit
+                map.walls.push(WallSeg {
+                    x1: p0[0],
+                    y1: p0[1],
+                    x2: p1[0],
+                    y2: p1[1],
+                    floor_z: ncz,
+                    ceil_z: cz,
+                });
+            }
+            if nfz > fz + EPS {
+                push_wall_quad(
+                    map,
+                    p0,
+                    p1,
+                    fz,
+                    nfz,
+                    normal,
+                    dist,
+                    color_idx,
+                    wlight * 0.9,
+                    TexType::Metal,
+                );
+            }
+            // If headroom across the portal is too low to pass, seal it for collision
+            let open_top = cz.min(ncz);
+            let open_bot = fz.max(nfz);
+            if open_top - open_bot < PLAYER_HEIGHT {
+                map.walls.push(WallSeg {
+                    x1: p0[0],
+                    y1: p0[1],
+                    x2: p1[0],
+                    y2: p1[1],
+                    floor_z: fz,
+                    ceil_z: cz,
+                });
+            }
+
+            cursor = cursor.max(pe);
+        }
+
+        if a1 > cursor + EPS {
+            let (p0, p1, normal, dist, wlight) = make_endpoints(cursor, a1);
+            push_wall_quad(
+                map,
+                p0,
+                p1,
+                fz,
+                cz,
+                normal,
+                dist,
+                color_idx,
+                wlight,
+                TexType::Wall,
+            );
+            map.walls.push(WallSeg {
+                x1: p0[0],
+                y1: p0[1],
+                x2: p1[0],
+                y2: p1[1],
+                floor_z: fz,
+                ceil_z: cz,
+            });
+        }
+    };
+
+    emit_edge(true, y, x, x + w, -1.0); // South
+    emit_edge(true, y + h, x, x + w, 1.0); // North
+    emit_edge(false, x, y, y + h, -1.0); // West
+    emit_edge(false, x + w, y, y + h, 1.0); // East
+}
+
+/// Add a box room with floor, ceiling, and 4 inward-visible walls.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn add_room_geometry(
     map: &mut QuakeMap,
@@ -328,9 +912,9 @@ fn add_room_geometry(
         tex_type: TexType::Ceiling,
     });
 
-    // South wall (y = ry)
+    // South wall (y = ry) — wound so interior faces pass renderer backface culling
     map.faces.push(Face {
-        vertex_indices: vec![base, base + 4, base + 5, base + 1],
+        vertex_indices: vec![base, base + 1, base + 5, base + 4],
         normal: [0.0, -1.0, 0.0],
         dist: -y,
         color_index: color_idx,
@@ -349,7 +933,7 @@ fn add_room_geometry(
 
     // North wall (y = ry + rh)
     map.faces.push(Face {
-        vertex_indices: vec![base + 2, base + 6, base + 7, base + 3],
+        vertex_indices: vec![base + 2, base + 3, base + 7, base + 6],
         normal: [0.0, 1.0, 0.0],
         dist: y + h,
         color_index: color_idx,
@@ -368,7 +952,7 @@ fn add_room_geometry(
 
     // West wall (x = rx)
     map.faces.push(Face {
-        vertex_indices: vec![base + 3, base + 7, base + 4, base],
+        vertex_indices: vec![base + 3, base, base + 4, base + 7],
         normal: [-1.0, 0.0, 0.0],
         dist: -x,
         color_index: color_idx,
@@ -387,7 +971,7 @@ fn add_room_geometry(
 
     // East wall (x = rx + rw)
     map.faces.push(Face {
-        vertex_indices: vec![base + 1, base + 5, base + 6, base + 2],
+        vertex_indices: vec![base + 1, base + 2, base + 6, base + 5],
         normal: [1.0, 0.0, 0.0],
         dist: x + w,
         color_index: color_idx,
@@ -537,6 +1121,36 @@ fn add_platform(
         color_index: color_idx,
         is_sky: false,
         light_level: light * 0.6,
+        tex_type: TexType::Metal,
+    });
+    // East step
+    map.faces.push(Face {
+        vertex_indices: vec![side_base + 1, base + 1, base + 2, side_base + 2],
+        normal: [1.0, 0.0, 0.0],
+        dist: x + w,
+        color_index: color_idx,
+        is_sky: false,
+        light_level: light * 0.55,
+        tex_type: TexType::Metal,
+    });
+    // North step
+    map.faces.push(Face {
+        vertex_indices: vec![side_base + 2, base + 2, base + 3, side_base + 3],
+        normal: [0.0, 1.0, 0.0],
+        dist: y + h,
+        color_index: color_idx,
+        is_sky: false,
+        light_level: light * 0.6,
+        tex_type: TexType::Metal,
+    });
+    // West step
+    map.faces.push(Face {
+        vertex_indices: vec![side_base + 3, base + 3, base, side_base],
+        normal: [-1.0, 0.0, 0.0],
+        dist: -x,
+        color_index: color_idx,
+        is_sky: false,
+        light_level: light * 0.55,
         tex_type: TexType::Metal,
     });
 
@@ -1146,5 +1760,33 @@ mod tests {
         // No rooms → fold produces f32::MAX
         let h = map.floor_height_at(0.0, 0.0);
         assert_eq!(h, f32::MAX);
+    }
+
+    #[test]
+    fn e1m1_doorways_are_walkable_into_corridor_and_hub() {
+        let map = generate_e1m1();
+        // Spawn (128,128) -> doorway at x=256, y=128 -> Corridor 1 -> doorway at x=448, y=128 -> Hub
+        assert!(
+            !map.point_in_solid(256.0, 128.0, 0.0, PLAYER_RADIUS),
+            "spawn-to-corridor doorway at x=256 must be open"
+        );
+        assert!(
+            !map.point_in_solid(352.0, 128.0, 0.0, PLAYER_RADIUS),
+            "middle of entry corridor must be open"
+        );
+        assert!(
+            !map.point_in_solid(448.0, 128.0, 0.0, PLAYER_RADIUS),
+            "corridor-to-hub doorway at x=448 must be open"
+        );
+        // Solid wall section beside the doorway must still block!
+        assert!(
+            map.point_in_solid(256.0, 20.0, 0.0, PLAYER_RADIUS),
+            "solid wall south of corridor doorway must block"
+        );
+        // Secret passage doorway north of spawn must also be open!
+        assert!(
+            !map.point_in_solid(32.0, 256.0, 0.0, PLAYER_RADIUS),
+            "secret passage doorway at y=256 must be open"
+        );
     }
 }

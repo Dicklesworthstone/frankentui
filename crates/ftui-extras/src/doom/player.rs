@@ -110,6 +110,14 @@ impl Player {
         self.pitch = (self.pitch + pitch_delta).clamp(-1.2, 1.2);
     }
 
+    /// Jump when standing on the ground.
+    pub fn jump(&mut self) {
+        if self.on_ground {
+            self.mom_z = 8.5;
+            self.on_ground = false;
+        }
+    }
+
     /// Run a physics tick: apply friction, gravity, collision, sector height.
     pub fn tick(&mut self, map: &DoomMap) {
         // Apply friction
@@ -141,14 +149,13 @@ impl Player {
         // Update sector
         self.sector = map.point_in_subsector(self.x, self.y);
 
-        // Get floor height at new position
+        // Get floor and ceiling heights at new position
+        let mut ceil_z = f32::MAX;
         if let Some(sector) = map.point_sector(self.x, self.y) {
             let target_floor = sector.floor_height;
-            if self.on_ground || self.floor_z > target_floor + PLAYER_STEP_HEIGHT {
-                // Step up stairs or drop
-                if target_floor <= self.floor_z + PLAYER_STEP_HEIGHT {
-                    self.floor_z = target_floor;
-                }
+            ceil_z = sector.ceiling_height;
+            if target_floor <= self.floor_z + PLAYER_STEP_HEIGHT {
+                self.floor_z = target_floor;
             }
         }
 
@@ -157,8 +164,16 @@ impl Player {
             self.mom_z -= GRAVITY;
         }
 
-        // Apply vertical movement
+        // Apply vertical movement with ceiling clearance
         self.view_z += self.mom_z;
+        let max_view_z = ceil_z - (PLAYER_HEIGHT - PLAYER_VIEW_HEIGHT);
+        if self.view_z > max_view_z {
+            self.view_z = max_view_z;
+            if self.mom_z > 0.0 {
+                self.mom_z = 0.0;
+            }
+        }
+
         let target_z = self.floor_z + PLAYER_VIEW_HEIGHT;
         if self.view_z <= target_z {
             self.view_z = target_z;
@@ -177,15 +192,15 @@ impl Player {
         }
     }
 
-    /// Try to move to a new position with collision detection.
-    fn try_move(&mut self, map: &DoomMap, new_x: f32, new_y: f32) {
-        // Check collision against blocking linedefs
-        let mut blocked_x = false;
-        let mut blocked_y = false;
-
+    /// Check whether a candidate (x, y) position collides with any blocking linedef.
+    fn collides_at(&self, map: &DoomMap, cx: f32, cy: f32) -> bool {
         for linedef in &map.linedefs {
-            if !linedef.is_blocking() && linedef.is_two_sided() {
-                // Two-sided non-blocking: check step height
+            if linedef.v1 >= map.vertices.len() || linedef.v2 >= map.vertices.len() {
+                continue;
+            }
+            let blocking = if linedef.is_blocking() {
+                true
+            } else if linedef.is_two_sided() {
                 if let (Some(front), Some(back)) = (
                     linedef.front_sector(&map.sidedefs),
                     linedef.back_sector(&map.sidedefs),
@@ -195,77 +210,69 @@ impl Player {
                     let front_ceil = map.sectors[front].ceiling_height;
                     let back_ceil = map.sectors[back].ceiling_height;
 
-                    let step = (front_floor - back_floor).abs();
-                    let min_ceil = front_ceil.min(back_ceil);
-
-                    // Check if gap is passable
-                    if step > PLAYER_STEP_HEIGHT || min_ceil - self.floor_z < PLAYER_HEIGHT {
-                        // Impassable two-sided line: check per-axis like solid walls
-                        let x1 = map.vertices[linedef.v1].x;
-                        let y1 = map.vertices[linedef.v1].y;
-                        let x2 = map.vertices[linedef.v2].x;
-                        let y2 = map.vertices[linedef.v2].y;
-
-                        if !blocked_x
-                            && geometry::circle_intersects_segment(
-                                new_x,
-                                self.y,
-                                PLAYER_RADIUS,
-                                x1,
-                                y1,
-                                x2,
-                                y2,
-                            )
-                        {
-                            blocked_x = true;
-                        }
-                        if !blocked_y
-                            && geometry::circle_intersects_segment(
-                                self.x,
-                                new_y,
-                                PLAYER_RADIUS,
-                                x1,
-                                y1,
-                                x2,
-                                y2,
-                            )
-                        {
-                            blocked_y = true;
-                        }
-                    }
+                    // Allow dropping off tall ledges, but block stepping up > PLAYER_STEP_HEIGHT
+                    // and block portals whose vertical opening is shorter than PLAYER_HEIGHT.
+                    let highest_floor = front_floor.max(back_floor);
+                    let lowest_ceil = front_ceil.min(back_ceil);
+                    let step_up_too_high = highest_floor > self.floor_z + PLAYER_STEP_HEIGHT;
+                    let opening_too_low = (lowest_ceil - highest_floor) < PLAYER_HEIGHT;
+                    step_up_too_high || opening_too_low
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+
+            if !blocking {
                 continue;
             }
 
-            if !linedef.is_blocking() {
-                continue;
-            }
-
-            let x1 = map.vertices[linedef.v1].x;
-            let y1 = map.vertices[linedef.v1].y;
-            let x2 = map.vertices[linedef.v2].x;
-            let y2 = map.vertices[linedef.v2].y;
-
-            // Check X-only movement
-            if !blocked_x
-                && geometry::circle_intersects_segment(new_x, self.y, PLAYER_RADIUS, x1, y1, x2, y2)
-            {
-                blocked_x = true;
-            }
-
-            // Check Y-only movement
-            if !blocked_y
-                && geometry::circle_intersects_segment(self.x, new_y, PLAYER_RADIUS, x1, y1, x2, y2)
-            {
-                blocked_y = true;
+            let v1 = map.vertices[linedef.v1];
+            let v2 = map.vertices[linedef.v2];
+            if geometry::circle_intersects_segment(cx, cy, PLAYER_RADIUS, v1.x, v1.y, v2.x, v2.y) {
+                return true;
             }
         }
+        false
+    }
 
-        if !blocked_x {
-            self.x = new_x;
+    /// Try to move to a new position with substepped collision and wall-sliding.
+    fn try_move(&mut self, map: &DoomMap, new_x: f32, new_y: f32) {
+        let total_dx = new_x - self.x;
+        let total_dy = new_y - self.y;
+        let dist = (total_dx * total_dx + total_dy * total_dy).sqrt();
+        if dist < 1e-6 {
+            return;
         }
-        if !blocked_y {
-            self.y = new_y;
+
+        // Substep so high velocity can never tunnel through a thin wall.
+        let max_step = (PLAYER_RADIUS * 0.5).max(1.0);
+        let steps = ((dist / max_step).ceil() as usize).clamp(1, 16);
+        let step_dx = total_dx / steps as f32;
+        let step_dy = total_dy / steps as f32;
+
+        for _ in 0..steps {
+            let cand_x = self.x + step_dx;
+            let cand_y = self.y + step_dy;
+
+            if !self.collides_at(map, cand_x, cand_y) {
+                self.x = cand_x;
+                self.y = cand_y;
+            } else {
+                let mut moved = false;
+                if step_dx.abs() > 1e-6 && !self.collides_at(map, cand_x, self.y) {
+                    self.x = cand_x;
+                    moved = true;
+                }
+                if step_dy.abs() > 1e-6 && !self.collides_at(map, self.x, cand_y) {
+                    self.y = cand_y;
+                    moved = true;
+                }
+                if !moved {
+                    break;
+                }
+            }
         }
     }
 

@@ -53,6 +53,10 @@ pub struct QuakeEngine {
     pub time: f64,
     /// Muzzle flash intensity (0.0-1.0).
     pub fire_flash: f32,
+    /// Weapon recoil kick (0.0-1.0).
+    pub weapon_recoil: f32,
+    /// Shell/nail ammunition count.
+    pub ammo: i32,
     /// Show minimap overlay.
     pub show_minimap: bool,
     /// Show crosshair.
@@ -80,6 +84,8 @@ impl QuakeEngine {
             frame: 0,
             time: 0.0,
             fire_flash: 0.0,
+            weapon_recoil: 0.0,
+            ammo: 50,
             show_minimap: false,
             show_crosshair: true,
             last_stats: RenderStats::default(),
@@ -93,7 +99,39 @@ impl QuakeEngine {
         let map = map::generate_e1m1();
         let (px, py, pz, pyaw) = map.player_start();
         self.player.spawn(px, py, pz, pyaw);
+        self.player.health = 100;
+        self.player.armor = 50;
+        self.ammo = 50;
+        self.fire_flash = 0.0;
+        self.weapon_recoil = 0.0;
         self.map = Some(map);
+    }
+
+    /// Respawn the player at the map start.
+    pub fn reset(&mut self) {
+        if let Some(ref map) = self.map {
+            let (px, py, pz, pyaw) = map.player_start();
+            self.player.spawn(px, py, pz, pyaw);
+        } else {
+            self.load_test_map();
+            return;
+        }
+        self.player.health = 100;
+        self.player.armor = 50;
+        self.ammo = 50;
+        self.fire_flash = 0.0;
+        self.weapon_recoil = 0.0;
+    }
+
+    /// Set internal framebuffer resolution (clamped to sane bounds).
+    pub fn set_resolution(&mut self, width: u32, height: u32) {
+        self.fb_width = width.clamp(16, 640);
+        self.fb_height = height.clamp(12, 400);
+    }
+
+    /// Set vertical pixel aspect multiplier for terminal character cells.
+    pub fn set_pixel_aspect(&mut self, aspect: f32) {
+        self.renderer.set_pixel_aspect(aspect);
     }
 
     /// Update the engine with the given delta time in seconds.
@@ -114,9 +152,12 @@ impl QuakeEngine {
             self.tick_accumulator = 0.0;
         }
 
-        // Decay muzzle flash
+        // Decay muzzle flash & weapon recoil
         if self.fire_flash > 0.0 {
             self.fire_flash = (self.fire_flash - dt as f32 * 8.0).max(0.0);
+        }
+        if self.weapon_recoil > 0.0 {
+            self.weapon_recoil = (self.weapon_recoil - dt as f32 * 5.0).max(0.0);
         }
     }
 
@@ -142,9 +183,16 @@ impl QuakeEngine {
         }
 
         // Render the scene
+        let time = self.time as f32;
+        let extra_light = self.fire_flash;
         if let Some(map) = self.map.take() {
-            self.renderer
-                .render(&mut self.framebuffer, &map, &self.player);
+            self.renderer.render_scene(
+                &mut self.framebuffer,
+                &map,
+                &self.player,
+                time,
+                extra_light,
+            );
             self.last_stats = self.renderer.stats.clone();
             self.map = Some(map);
         } else {
@@ -152,7 +200,10 @@ impl QuakeEngine {
             self.framebuffer.clear();
         }
 
-        // Draw overlays on framebuffer
+        // Draw first-person Quake weapon viewmodel and overlays on framebuffer
+        if self.map.is_some() {
+            self.draw_weapon();
+        }
         if self.show_crosshair {
             self.draw_crosshair();
         }
@@ -206,9 +257,13 @@ impl QuakeEngine {
         self.player.look(yaw, pitch);
     }
 
-    /// Fire weapon (muzzle flash).
+    /// Fire weapon (muzzle flash, recoil kick, ammo tick).
     pub fn fire(&mut self) {
         self.fire_flash = 1.0;
+        self.weapon_recoil = 1.0;
+        if self.ammo > 0 {
+            self.ammo -= 1;
+        }
     }
 
     /// Jump.
@@ -230,17 +285,121 @@ impl QuakeEngine {
     // Overlay rendering
     // -------------------------------------------------------------------------
 
+    /// Draw first-person Quake double-barrel shotgun viewmodel with walk bob and recoil.
+    fn draw_weapon(&mut self) {
+        let w = self.framebuffer.width as i32;
+        let h = self.framebuffer.height as i32;
+        if w < 24 || h < 18 {
+            return;
+        }
+
+        let bob_x = (self.player.bob_phase.cos() * self.player.bob_amount * (w as f32 * 0.014))
+            .round() as i32;
+        let bob_y = ((self.player.bob_phase * 2.0).sin().abs()
+            * self.player.bob_amount
+            * (h as f32 * 0.022))
+            .round() as i32;
+        let recoil_y = (self.weapon_recoil * (h as f32 * 0.095)).round() as i32;
+
+        let cx = w / 2 + bob_x;
+        let base_y = h + bob_y + recoil_y;
+        let gun_h = (h as f32 * 0.28).max(8.0) as i32;
+        let gun_w = (w as f32 * 0.14).max(8.0) as i32;
+        let top_y = (base_y - gun_h).max(h / 2);
+
+        let dark_steel = PackedRgba::rgb(46, 44, 42);
+        let mid_steel = PackedRgba::rgb(88, 84, 78);
+        let highlight_steel = PackedRgba::rgb(138, 130, 118);
+        let bronze_trim = PackedRgba::rgb(134, 96, 54);
+        let wood_stock = PackedRgba::rgb(92, 58, 34);
+        let wood_light = PackedRgba::rgb(122, 78, 46);
+        let bore = PackedRgba::rgb(18, 16, 16);
+
+        let barrel_w = (gun_w / 3).max(2);
+        let barrel_gap = (gun_w / 10).max(1);
+
+        // Twin Quake Super Shotgun barrels tapering slightly toward the crosshair
+        for y in top_y..base_y.min(h) {
+            let t = (y - top_y) as f32 / gun_h.max(1) as f32;
+            let spread = (barrel_gap as f32 + t * 2.2) as i32;
+            let bw = (barrel_w as f32 * (0.78 + 0.35 * t)).max(2.0) as i32;
+
+            for side in [-1i32, 1i32] {
+                let b_cx = cx + side * (spread + bw / 2);
+                let x0 = b_cx - bw / 2;
+                let x1 = b_cx + bw / 2;
+                for x in x0..=x1 {
+                    if x < 0 || x >= w {
+                        continue;
+                    }
+                    let color = if y == top_y {
+                        bore
+                    } else if x == x0 || x == x1 {
+                        dark_steel
+                    } else if (x - x0) == (bw / 3).max(1) {
+                        highlight_steel
+                    } else {
+                        mid_steel
+                    };
+                    self.framebuffer.set_pixel(x as u32, y as u32, color);
+                }
+            }
+
+            // Center rib + bronze band + mahogany receiver near bottom
+            if t > 0.25 {
+                let rib_half = spread.max(1);
+                for x in (cx - rib_half)..=(cx + rib_half) {
+                    if x >= 0 && x < w {
+                        let color = if (t - 0.45).abs() < 0.08 {
+                            bronze_trim
+                        } else {
+                            dark_steel
+                        };
+                        self.framebuffer.set_pixel(x as u32, y as u32, color);
+                    }
+                }
+            }
+            if t > 0.62 {
+                let rec_half = (gun_w as f32 * (0.45 + 0.55 * (t - 0.62) / 0.38)) as i32;
+                for x in (cx - rec_half)..=(cx + rec_half) {
+                    if x < 0 || x >= w {
+                        continue;
+                    }
+                    let color = if x == cx - rec_half || x == cx + rec_half {
+                        dark_steel
+                    } else if t > 0.78 {
+                        if (x - cx).abs() < rec_half / 3 {
+                            wood_light
+                        } else {
+                            wood_stock
+                        }
+                    } else if (x - cx).abs() < 2 {
+                        bronze_trim
+                    } else {
+                        mid_steel
+                    };
+                    self.framebuffer.set_pixel(x as u32, y as u32, color);
+                }
+            }
+        }
+    }
+
     /// Draw crosshair at screen center.
     fn draw_crosshair(&mut self) {
-        let cx = self.framebuffer.width / 2;
-        let cy = self.framebuffer.height / 2;
+        let w = self.framebuffer.width;
+        let h = self.framebuffer.height;
+        if w < 10 || h < 10 {
+            return;
+        }
+        let cx = w / 2;
+        let cy = h / 2;
         let color = PackedRgba::rgb(255, 255, 255);
         let size = 3;
 
         for i in 1..=size {
-            self.framebuffer.set_pixel(cx + i, cy, color);
+            self.framebuffer.set_pixel(cx.saturating_add(i), cy, color);
             self.framebuffer.set_pixel(cx.saturating_sub(i), cy, color);
-            self.framebuffer.set_pixel(cx, cy + i, color);
+            self.framebuffer.set_pixel(cx, cy.saturating_add(i), color);
             self.framebuffer.set_pixel(cx, cy.saturating_sub(i), color);
         }
     }
@@ -281,8 +440,13 @@ impl QuakeEngine {
             None => return,
         };
 
-        let map_size = 80u32;
         let margin = 4u32;
+        let map_size = 80u32
+            .min(self.framebuffer.width.saturating_sub(margin * 2))
+            .min(self.framebuffer.height.saturating_sub(margin * 2));
+        if map_size < 16 {
+            return;
+        }
         let ox = self.framebuffer.width.saturating_sub(map_size + margin);
         let oy = margin;
 

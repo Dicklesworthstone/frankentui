@@ -204,39 +204,119 @@ impl Player {
         }
     }
 
-    /// Try to move with collision detection against the map.
+    /// Check if the player cylinder can occupy `(x, y, z)` without hitting a wall,
+    /// climbing a ledge taller than `STEPSIZE`, or clipping into a low ceiling.
+    fn can_occupy(&self, map: &QuakeMap, x: f32, y: f32, z: f32) -> bool {
+        if map.point_in_solid(x, y, z, PLAYER_RADIUS) {
+            return false;
+        }
+        if map.rooms.is_empty() {
+            return true;
+        }
+        let floor_z = map.supportive_floor_at(x, y, z);
+        if z < floor_z && (floor_z - self.pos[2]) > STEPSIZE {
+            return false;
+        }
+        let ceil_z = map.ceiling_height_at(x, y);
+        !(z + PLAYER_HEIGHT > ceil_z + 0.5 && self.pos[2] + PLAYER_HEIGHT <= ceil_z + 0.5)
+    }
+
+    /// Try to move with substepped collision detection, wall sliding, and stair stepping.
     fn try_move(&mut self, map: &QuakeMap, new_pos: [f32; 3], _dt: f32) {
-        // Try full move
-        if !map.point_in_solid(new_pos[0], new_pos[1], new_pos[2], PLAYER_RADIUS) {
-            // Check step-up
-            let floor_z = map.floor_height_at(new_pos[0], new_pos[1]);
-            if new_pos[2] >= floor_z || (floor_z - self.pos[2]) <= STEPSIZE {
-                self.pos = new_pos;
-                return;
+        let total_dx = new_pos[0] - self.pos[0];
+        let total_dy = new_pos[1] - self.pos[1];
+        let total_dz = new_pos[2] - self.pos[2];
+        let horiz_dist = (total_dx * total_dx + total_dy * total_dy).sqrt();
+        let max_step = (PLAYER_RADIUS * 0.5).max(1.0);
+        let substeps = ((horiz_dist / max_step).ceil() as u32).clamp(1, 16);
+        let step_dx = total_dx / substeps as f32;
+        let step_dy = total_dy / substeps as f32;
+        let step_dz = total_dz / substeps as f32;
+
+        for _ in 0..substeps {
+            let cand_x = self.pos[0] + step_dx;
+            let cand_y = self.pos[1] + step_dy;
+            let cand_z = self.pos[2] + step_dz;
+
+            if self.can_occupy(map, cand_x, cand_y, cand_z) {
+                self.pos = [cand_x, cand_y, cand_z];
+                continue;
             }
-        }
 
-        // Slide along X axis
-        let slide_x = [new_pos[0], self.pos[1], self.pos[2]];
-        if !map.point_in_solid(slide_x[0], slide_x[1], slide_x[2], PLAYER_RADIUS) {
-            self.pos[0] = slide_x[0];
-        } else {
-            self.vel[0] = 0.0;
-        }
+            // Try stepping up onto a low step (<= STEPSIZE) if clear at the raised height
+            if !map.rooms.is_empty() {
+                let target_floor = map.supportive_floor_at(cand_x, cand_y, self.pos[2]);
+                if target_floor > self.pos[2]
+                    && (target_floor - self.pos[2]) <= STEPSIZE
+                    && self.can_occupy(map, cand_x, cand_y, target_floor)
+                {
+                    self.pos = [cand_x, cand_y, target_floor];
+                    continue;
+                }
+            }
 
-        // Slide along Y axis
-        let slide_y = [self.pos[0], new_pos[1], self.pos[2]];
-        if !map.point_in_solid(slide_y[0], slide_y[1], slide_y[2], PLAYER_RADIUS) {
-            self.pos[1] = slide_y[1];
-        } else {
-            self.vel[1] = 0.0;
-        }
+            // Slide along X axis
+            let mut moved_x = false;
+            if step_dx.abs() > 1e-6 {
+                if self.can_occupy(map, cand_x, self.pos[1], self.pos[2]) {
+                    self.pos[0] = cand_x;
+                    moved_x = true;
+                } else {
+                    let fx = if map.rooms.is_empty() {
+                        self.pos[2]
+                    } else {
+                        map.supportive_floor_at(cand_x, self.pos[1], self.pos[2])
+                    };
+                    if fx > self.pos[2]
+                        && (fx - self.pos[2]) <= STEPSIZE
+                        && self.can_occupy(map, cand_x, self.pos[1], fx)
+                    {
+                        self.pos[0] = cand_x;
+                        self.pos[2] = fx;
+                        moved_x = true;
+                    } else {
+                        self.vel[0] = 0.0;
+                    }
+                }
+            }
 
-        // Vertical
-        if !map.point_in_solid(self.pos[0], self.pos[1], new_pos[2], PLAYER_RADIUS) {
-            self.pos[2] = new_pos[2];
-        } else {
-            self.vel[2] = 0.0;
+            // Slide along Y axis
+            let mut moved_y = false;
+            if step_dy.abs() > 1e-6 {
+                if self.can_occupy(map, self.pos[0], cand_y, self.pos[2]) {
+                    self.pos[1] = cand_y;
+                    moved_y = true;
+                } else {
+                    let fy = if map.rooms.is_empty() {
+                        self.pos[2]
+                    } else {
+                        map.supportive_floor_at(self.pos[0], cand_y, self.pos[2])
+                    };
+                    if fy > self.pos[2]
+                        && (fy - self.pos[2]) <= STEPSIZE
+                        && self.can_occupy(map, self.pos[0], cand_y, fy)
+                    {
+                        self.pos[1] = cand_y;
+                        self.pos[2] = fy;
+                        moved_y = true;
+                    } else {
+                        self.vel[1] = 0.0;
+                    }
+                }
+            }
+
+            // Vertical movement
+            if step_dz.abs() > 1e-6 {
+                if !map.point_in_solid(self.pos[0], self.pos[1], cand_z, PLAYER_RADIUS) {
+                    self.pos[2] = cand_z;
+                } else {
+                    self.vel[2] = 0.0;
+                }
+            }
+
+            if !moved_x && !moved_y && step_dz.abs() <= 1e-6 {
+                break;
+            }
         }
     }
 
