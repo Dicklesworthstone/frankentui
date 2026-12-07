@@ -1903,8 +1903,8 @@ impl StatefulWidget for ConfirmDialog {
         let no_str = format!("[ {} ]", self.no_label);
         let yes_w = display_width(yes_str.as_str());
         let no_w = display_width(no_str.as_str());
-        let total_btn_width = yes_w + 2 + no_w;
-        let (yes_rect, no_rect) = if total_btn_width as u16 <= area.width {
+        let total_btn_width = yes_w.saturating_add(2).saturating_add(no_w);
+        let (yes_rect, no_rect) = if total_btn_width <= usize::from(area.width) {
             let start_x = area
                 .x
                 .saturating_add(area.width.saturating_sub(total_btn_width as u16) / 2);
@@ -1935,9 +1935,13 @@ impl StatefulWidget for ConfirmDialog {
             // Under severe width pressure, keep the selected action visible
             // instead of letting it fall completely outside the dialog area.
             let (selected_label, selected_style, selected_width) = if state.selected_yes {
-                (&yes_str, yes_style, yes_w as u16)
+                (
+                    &yes_str,
+                    yes_style,
+                    u16::try_from(yes_w).unwrap_or(u16::MAX),
+                )
             } else {
-                (&no_str, no_style, no_w as u16)
+                (&no_str, no_style, u16::try_from(no_w).unwrap_or(u16::MAX))
             };
             let selected_width = area.width.min(selected_width);
             let selected_x = area
@@ -1959,8 +1963,9 @@ impl StatefulWidget for ConfirmDialog {
             }
         };
 
-        state.yes_rect = yes_rect;
-        state.no_rect = no_rect;
+        let scissor = frame.buffer.current_scissor();
+        state.yes_rect = yes_rect.intersection(&scissor);
+        state.no_rect = no_rect.intersection(&scissor);
         if let Some(id) = self.hit_id {
             if !yes_rect.is_empty() {
                 frame.register_hit(yes_rect, id, HitRegion::Button, 1);
@@ -1971,7 +1976,6 @@ impl StatefulWidget for ConfirmDialog {
         }
 
         if frame.a11y_enabled() {
-            let scissor = frame.buffer.current_scissor();
             let dialog_bounds = area.intersection(&scissor);
             if !dialog_bounds.is_empty() {
                 let root_id = A11yNodeInfo::stable_id_for(A11yRole::Dialog, area);
@@ -4211,6 +4215,16 @@ mod tests {
         ));
         assert!(state.handle_event(&click_yes));
         assert_eq!(state.confirmed, Some(true));
+
+        // Scissor-clipped button areas must not remain clickable.
+        let mut clipped_frame = Frame::new(24, 3, &mut pool);
+        clipped_frame.buffer.push_scissor(Rect::new(0, 0, 24, 1));
+        let mut clipped_state = ConfirmDialogState::default();
+        StatefulWidget::render(&dlg, area, &mut clipped_frame, &mut clipped_state);
+        assert!(clipped_state.yes_rect.is_empty());
+        assert!(clipped_state.no_rect.is_empty());
+        assert!(!clipped_state.handle_event(&click_yes));
+        assert_eq!(clipped_state.confirmed, None);
 
         // NoStyling strips custom colors on both ConfirmDialog and Form; Skeleton skips render.
         let mut deg_frame = Frame::new(24, 3, &mut pool);

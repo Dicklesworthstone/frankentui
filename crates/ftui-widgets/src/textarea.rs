@@ -2729,17 +2729,24 @@ impl Widget for TextArea {
         }
 
         // Set cursor position if focused and visible in the viewport.
-        if self.focused && cursor.line >= scroll_top_line && text_area_x < text_area_right {
+        if self.focused
+            && cursor.line >= scroll_top_line
+            && cursor.visual_col >= scroll_left
+            && text_area_x < text_area_right
+        {
             let cursor_row = cursor.line - scroll_top_line;
             if cursor_row < vp_height {
+                let rel_col = cursor.visual_col - scroll_left;
                 let cursor_screen_x = if rtl {
                     let cur_line = rope
                         .line(cursor.line)
                         .unwrap_or(std::borrow::Cow::Borrowed(""));
                     let cur_w = display_width(cur_line.trim_end_matches(['\n', '\r']));
-                    if scroll_left == 0 && cur_w == 0 {
-                        text_area_right.saturating_sub(1)
-                    } else {
+                    if scroll_left == 0
+                        && (cur_w == 0 || (cur_w < text_area_w && cursor.visual_col == cur_w))
+                    {
+                        Some(text_area_right.saturating_sub(1))
+                    } else if rel_col < text_area_w {
                         let cur_origin_x = Self::line_origin_x(
                             true,
                             text_area_x,
@@ -2748,22 +2755,21 @@ impl Widget for TextArea {
                             cur_w,
                             scroll_left,
                         );
-                        cur_origin_x
-                            .saturating_add(
-                                cursor
-                                    .visual_col
-                                    .saturating_sub(scroll_left)
-                                    .min(text_area_w) as u16,
-                            )
-                            .min(text_area_right.saturating_sub(1))
+                        Some(cur_origin_x.saturating_add(rel_col as u16))
+                    } else {
+                        None
                     }
+                } else if rel_col < text_area_w {
+                    Some((rel_col as u16).saturating_add(text_area_x))
                 } else {
-                    (cursor.visual_col.saturating_sub(scroll_left) as u16)
-                        .saturating_add(text_area_x)
+                    None
                 };
                 let cursor_screen_y = area.y.saturating_add(cursor_row as u16);
-                if cursor_screen_x < text_area_right && cursor_screen_y < area.bottom() {
-                    frame.set_cursor(Some((cursor_screen_x, cursor_screen_y)));
+                if let Some(cx) = cursor_screen_x
+                    && cx < text_area_right
+                    && cursor_screen_y < area.bottom()
+                {
+                    frame.set_cursor(Some((cx, cursor_screen_y)));
                 }
             }
         }
@@ -4663,5 +4669,27 @@ mod tests {
             Some('T')
         );
         assert_eq!(empty_frame.cursor_position, Some((9, 0)));
+
+        // Unwrapped RTL under manual_scroll must hide a cursor that is off-screen
+        // past the right edge instead of clamping it to text_area_right - 1.
+        let mut long_ta = TextArea::new()
+            .with_text("0123456789abcdefghij\nline2")
+            .with_focus(true);
+        long_ta.move_to_line_end();
+        let mut wide_frame = Frame::new(25, 2, &mut pool);
+        wide_frame.text_direction = TextDirection::Rtl;
+        Widget::render(&long_ta, Rect::new(0, 0, 25, 2), &mut wide_frame);
+        let wheel_down = Event::Mouse(MouseEvent::new(MouseEventKind::ScrollDown, 0, 0));
+        let _ = long_ta.handle_event(&wheel_down);
+        long_ta.manual_scroll.set(true);
+        long_ta.scroll_anchor.set((0, 0));
+        long_ta.scroll_left.set(0);
+        let mut narrow_frame = Frame::new(10, 2, &mut pool);
+        narrow_frame.text_direction = TextDirection::Rtl;
+        Widget::render(&long_ta, Rect::new(0, 0, 10, 2), &mut narrow_frame);
+        assert_eq!(
+            narrow_frame.cursor_position, None,
+            "horizontally off-screen RTL cursor must not clamp onto right edge"
+        );
     }
 }

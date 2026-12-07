@@ -636,10 +636,17 @@ test("host_drains_a11y_updates_and_wires_locale_gestures_and_screen_navigation",
   assert.equal(receivedUpdates.length, 1);
   assert.equal(host.accessibilityUpdate()?.seq, 1);
 
-  // languagechange updates runner locale dynamically.
+  // Even when <html lang="en"> is present on a real page, languagechange updates from navigator.language.
+  dom.doc.documentElement = { lang: "en" };
   dom.win.navigator.language = "he-IL";
   dom.win.dispatchEvent({ type: "languagechange" });
   assert.equal(host.locale(), "he-IL");
+
+  // Null/blank setLocale calls are ignored and do not detach languagechange.
+  host.setLocale(null);
+  host.setLocale("   ");
+  assert.equal(host.locale(), "he-IL");
+  assert.equal(langListeners.size, 1);
 
   // Explicit setters and navigation helpers work, and explicit setLocale detaches browser languagechange.
   host.setLocale("fr");
@@ -652,6 +659,9 @@ test("host_drains_a11y_updates_and_wires_locale_gestures_and_screen_navigation",
   assert.equal(host.gesturesEnabled(), false);
   assert.deepEqual(host.screenSlugs(), ["dashboard", "shakespeare", "notifications"]);
   assert.equal(host.gotoScreenSelector("notifications"), true);
+  assert.equal(host.gotoScreen(Number.NaN), false);
+  assert.equal(host.gotoScreen("foo"), false);
+  assert.equal(host.gotoScreen(-1), false);
   assert.equal(host.gotoScreen(1), true);
 
   // Rendered step drains subsequent accessibility updates.
@@ -659,8 +669,25 @@ test("host_drains_a11y_updates_and_wires_locale_gestures_and_screen_navigation",
   assert.equal(receivedUpdates.length, 2);
   assert.equal(host.accessibilityUpdate()?.seq, 2);
 
-  // destroy() unsubscribes languagechange listener.
+  // destroy() unsubscribes languagechange listener and clears retained a11y update.
   host.destroy();
   assert.equal(langListeners.size, 0);
+  assert.equal(host.accessibilityUpdate(), null);
+
+  // Caller callback errors from onAccessibilityUpdate must propagate rather than be swallowed.
+  let throwOnUpdate = false;
+  const errHost = await mountShowcase({
+    container: dom.container,
+    onAccessibilityUpdate: () => {
+      if (throwOnUpdate) {
+        throw new Error("callback-boom");
+      }
+    },
+    RunnerClass: ExtendedContractRunner,
+  });
+  throwOnUpdate = true;
+  errHost.gotoScreen(1);
+  assert.throws(() => errHost.stepOnce(16.0), /callback-boom/);
+  errHost.destroy();
 });
 

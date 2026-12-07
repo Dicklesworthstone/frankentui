@@ -102,9 +102,11 @@ impl<T: Clone> VebTree<T> {
             .map(|n| n.id)
             .unwrap_or(input[0].id);
 
-        // Compute depths via BFS (skipping dangling or already-visited IDs so
-        // cycles and duplicate child edges terminate cleanly).
+        // Compute depths and spanning-tree parent map via BFS (skipping dangling
+        // or already-visited IDs so cycles, diamonds, unreachable nodes, and
+        // duplicate child edges terminate cleanly and preserve tree invariants).
         let mut depths: HashMap<u32, u16> = HashMap::new();
+        let mut parent_map: HashMap<u32, u32> = HashMap::new();
         let mut queue = std::collections::VecDeque::new();
         depths.insert(root_id, 0u16);
         queue.push_back((root_id, 0u16));
@@ -114,16 +116,17 @@ impl<T: Clone> VebTree<T> {
                 for &cid in &node.children {
                     if node_map.contains_key(&cid) && !depths.contains_key(&cid) {
                         depths.insert(cid, next_d);
+                        parent_map.insert(cid, nid);
                         queue.push_back((cid, next_d));
                     }
                 }
             }
         }
 
-        // Collect DFS order (used as input to vEB layout), deduplicating visited IDs.
-        let mut dfs_order: Vec<u32> = Vec::with_capacity(input.len());
+        // Collect DFS order over the spanning tree (used as input to vEB layout).
+        let mut dfs_order: Vec<u32> = Vec::with_capacity(depths.len());
         let mut dfs_visited: std::collections::HashSet<u32> =
-            std::collections::HashSet::with_capacity(input.len());
+            std::collections::HashSet::with_capacity(depths.len());
         let mut stack = vec![root_id];
         while let Some(nid) = stack.pop() {
             if !dfs_visited.insert(nid) {
@@ -131,9 +134,9 @@ impl<T: Clone> VebTree<T> {
             }
             if let Some(node) = node_map.get(&nid) {
                 dfs_order.push(nid);
-                // Push children in reverse so leftmost is visited first.
+                // Push spanning-tree children in reverse so leftmost is visited first.
                 for &cid in node.children.iter().rev() {
-                    if node_map.contains_key(&cid) && !dfs_visited.contains(&cid) {
+                    if parent_map.get(&cid) == Some(&nid) && !dfs_visited.contains(&cid) {
                         stack.push(cid);
                     }
                 }
@@ -149,21 +152,15 @@ impl<T: Clone> VebTree<T> {
             id_to_pos.insert(nid, pos as u32);
         }
 
-        // Build parent map.
-        let mut parent_map: HashMap<u32, u32> = HashMap::new();
-        for node in &input {
-            for &cid in &node.children {
-                parent_map.insert(cid, node.id);
-            }
-        }
-
         let nodes: Vec<VebEntry<T>> = veb_order
             .iter()
             .filter_map(|&nid| {
                 let node = node_map.get(&nid)?;
+                let mut seen_children = std::collections::HashSet::new();
                 let child_indices: Vec<u32> = node
                     .children
                     .iter()
+                    .filter(|cid| parent_map.get(cid) == Some(&nid) && seen_children.insert(**cid))
                     .filter_map(|cid| id_to_pos.get(cid).copied())
                     .collect();
                 let parent_index = parent_map
@@ -221,12 +218,22 @@ impl<T: Clone> VebTree<T> {
             return Vec::new();
         }
         let mut result = Vec::with_capacity(self.nodes.len());
+        let mut visited = vec![false; self.nodes.len()];
         let mut stack = vec![0u32]; // Root is first in vEB layout
         while let Some(idx) = stack.pop() {
-            if let Some(entry) = self.nodes.get(idx as usize) {
+            let pos = idx as usize;
+            if let Some(entry) = self.nodes.get(pos) {
+                if visited[pos] {
+                    continue;
+                }
+                visited[pos] = true;
                 result.push(entry);
                 for &ci in entry.child_indices.iter().rev() {
-                    stack.push(ci);
+                    if let Some(&was_visited) = visited.get(ci as usize)
+                        && !was_visited
+                    {
+                        stack.push(ci);
+                    }
                 }
             }
         }
@@ -570,7 +577,8 @@ mod tests {
         assert_eq!(dangling.len(), 1);
         assert!(dangling.get(0).unwrap().child_indices.is_empty());
 
-        // Cyclic graph must terminate cleanly with each node included once.
+        // Cyclic graph must terminate cleanly with each node included once,
+        // root parent_index == u32::MAX, and iter_dfs() terminating with all 4 nodes.
         let cyclic = VebTree::build(vec![
             TreeNode::new(0, "a", vec![1]),
             TreeNode::new(1, "b", vec![2]),
@@ -578,12 +586,28 @@ mod tests {
             TreeNode::new(3, "d", vec![0]),
         ]);
         assert_eq!(cyclic.len(), 4);
+        assert_eq!(cyclic.root().unwrap().parent_index, u32::MAX);
+        assert!(cyclic.get(3).unwrap().child_indices.is_empty());
+        let cyclic_dfs: Vec<u32> = cyclic.iter_dfs().into_iter().map(|e| e.id).collect();
+        assert_eq!(cyclic_dfs, vec![0, 1, 2, 3]);
 
-        // Duplicate child edges must not duplicate nodes.
+        // Duplicate child edges must not duplicate nodes or DFS visits.
         let dup = VebTree::build(vec![
             TreeNode::new(0, "root", vec![1, 1]),
             TreeNode::new(1, "leaf", vec![]),
         ]);
         assert_eq!(dup.len(), 2);
+        assert_eq!(dup.get(0).unwrap().child_indices.len(), 1);
+        let dup_dfs: Vec<u32> = dup.iter_dfs().into_iter().map(|e| e.id).collect();
+        assert_eq!(dup_dfs, vec![0, 1]);
+
+        // Unreachable nodes referencing reachable children must not corrupt parent_index.
+        let with_unreachable = VebTree::build(vec![
+            TreeNode::new(0, "root", vec![1]),
+            TreeNode::new(1, "child", vec![]),
+            TreeNode::new(99, "orphan", vec![1]),
+        ]);
+        assert_eq!(with_unreachable.len(), 2);
+        assert_eq!(with_unreachable.get(1).unwrap().parent_index, 0);
     }
 }

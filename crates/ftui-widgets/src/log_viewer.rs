@@ -1636,6 +1636,7 @@ impl StatefulWidget for LogViewer {
         };
 
         // Render scroll indicator if not at bottom
+        let mut bottom_ind_len = 0u16;
         if !at_bottom && area.width >= 4 {
             let rendered_end = last_rendered_index.map_or(start_idx, |last| last + 1);
             let lines_below = if let Some(indices) = render_indices {
@@ -1646,6 +1647,7 @@ impl StatefulWidget for LogViewer {
             let indicator = format!(" {} ", lines_below);
             let indicator_len = display_width(&indicator) as u16;
             if indicator_len < area.width {
+                bottom_ind_len = indicator_len;
                 let indicator_x = if rtl {
                     area.x
                 } else {
@@ -1671,13 +1673,13 @@ impl StatefulWidget for LogViewer {
             }
         }
 
-        // Render search indicator if active
+        // Render search indicator if active and it does not collide with the jump indicator.
         if let Some((current, total)) = self.search_info()
             && area.width >= 10
         {
             let search_indicator = format!(" {}/{} ", current, total);
             let ind_len = display_width(&search_indicator) as u16;
-            if ind_len < area.width {
+            if ind_len < area.width && ind_len.saturating_add(bottom_ind_len) <= area.width {
                 let ind_x = if rtl {
                     area.right().saturating_sub(ind_len)
                 } else {
@@ -3394,6 +3396,33 @@ mod tests {
         assert_eq!(
             rtl_frame.buffer.get(15, 3).unwrap().content.as_char(),
             Some('1')
+        );
+
+        // On narrow widths where search + jump-to-bottom indicators would overlap,
+        // the search indicator must not overwrite the jump-to-bottom cells.
+        let mut big_lv = LogViewer::new(200).hit_id(hit_id);
+        for i in 0..120 {
+            big_lv.push(format!("line {i} hit"));
+        }
+        big_lv.search("hit");
+        big_lv.scroll_to_top();
+        let mut narrow_frame = Frame::with_hit_grid(10, 3, &mut pool);
+        let mut narrow_state = LogViewerState::default();
+        StatefulWidget::render(
+            &big_lv,
+            Rect::new(0, 0, 10, 3),
+            &mut narrow_frame,
+            &mut narrow_state,
+        );
+        // Jump indicator " 117 " occupies cols 5..10; search indicator " 1/120 " (7 cols)
+        // would collide (7 + 5 > 10), so col 6 must show '1' of " 117 ", not '/'.
+        assert_eq!(
+            narrow_frame.buffer.get(6, 2).unwrap().content.as_char(),
+            Some('1')
+        );
+        assert_eq!(
+            narrow_frame.hit_test(6, 2),
+            Some((hit_id, LOG_VIEWER_HIT_BOTTOM, 0))
         );
 
         // NoStyling strips colors; Skeleton suppresses rendering.

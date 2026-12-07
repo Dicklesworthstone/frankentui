@@ -2596,9 +2596,6 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
             };
             clear_text_area(frame, row_area, row_style);
 
-            // Render the item
-            self.items[idx].render(row_area, frame, is_selected, skip_rows);
-
             let logical_idx = self.items[idx].accessible_index(idx);
             if let Some(id) = self.hit_id {
                 frame.register_hit(
@@ -2608,6 +2605,10 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                     logical_idx as u64,
                 );
             }
+
+            // Render the item after registering the row hit so nested interactive
+            // sub-regions painted by the item can override the row fallback.
+            self.items[idx].render(row_area, frame, is_selected, skip_rows);
 
             if let Some(parent_id) = a11y_list_id {
                 let item_bounds = row_area.intersection(&frame.buffer.current_scissor());
@@ -2883,7 +2884,6 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
                 self.style
             };
             clear_text_area(frame, row_area, row_style);
-            self.items[idx].render(row_area, frame, is_selected, 0);
             let logical_idx = self.items[idx].accessible_index(idx);
             if let Some(id) = self.hit_id {
                 frame.register_hit(
@@ -2893,6 +2893,7 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
                     logical_idx as u64,
                 );
             }
+            self.items[idx].render(row_area, frame, is_selected, 0);
             if let Some(parent_id) = a11y_list_id {
                 let item_bounds = row_area.intersection(&frame.buffer.current_scissor());
                 if !item_bounds.is_empty() {
@@ -6480,5 +6481,44 @@ mod tests {
             &mut deg_state,
         );
         assert!(skel_frame.buffer.get(0, 0).unwrap().is_empty());
+
+        // Inner hit regions registered by RenderItem must not be clobbered by row hit registration.
+        struct InnerButtonItem(HitId);
+        impl RenderItem for InnerButtonItem {
+            fn render(&self, area: Rect, frame: &mut Frame, _selected: bool, _skip_rows: u16) {
+                if area.width >= 2 {
+                    frame.register_hit(
+                        Rect::new(area.x, area.y, 2, 1),
+                        self.0,
+                        HitRegion::Button,
+                        77,
+                    );
+                }
+            }
+            fn height(&self) -> u16 {
+                1
+            }
+        }
+        let btn_id = HitId::new(902);
+        let custom_items = vec![InnerButtonItem(btn_id)];
+        let mut inner_frame = Frame::with_hit_grid(12, 2, &mut pool);
+        let mut inner_state = VirtualizedListState::new();
+        let inner_list = VirtualizedList::new(&custom_items)
+            .fixed_height(1)
+            .hit_id(hit_id);
+        StatefulWidget::render(
+            &inner_list,
+            Rect::new(0, 0, 12, 2),
+            &mut inner_frame,
+            &mut inner_state,
+        );
+        assert_eq!(
+            inner_frame.hit_test(0, 0),
+            Some((btn_id, HitRegion::Button, 77))
+        );
+        assert_eq!(
+            inner_frame.hit_test(4, 0),
+            Some((hit_id, HitRegion::Content, 0))
+        );
     }
 }

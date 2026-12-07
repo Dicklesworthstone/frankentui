@@ -461,34 +461,35 @@ export async function mountShowcase({
     }
     const raw = runner.takeAccessibilityUpdateJson();
     if (!raw) return null;
+    let parsed;
     try {
-      const parsed = JSON.parse(raw);
-      latestAccessibilityUpdate = parsed;
-      if (typeof onAccessibilityUpdate === "function") {
-        onAccessibilityUpdate(parsed);
-      }
-      return parsed;
+      parsed = JSON.parse(raw);
     } catch {
       return null;
     }
+    latestAccessibilityUpdate = parsed;
+    if (typeof onAccessibilityUpdate === "function") {
+      onAccessibilityUpdate(parsed);
+    }
+    return parsed;
   }
 
-  let explicitLocale = Boolean(locale);
+  const normalizedInitialLocale = locale != null ? String(locale).trim() : "";
+  let explicitLocale = Boolean(normalizedInitialLocale);
   const resolvedInitialLocale =
-    locale || doc?.documentElement?.lang || win.navigator?.language || null;
+    normalizedInitialLocale || doc?.documentElement?.lang || win.navigator?.language || null;
   if (resolvedInitialLocale && typeof runner.setLocale === "function") {
     runner.setLocale(String(resolvedInitialLocale));
   }
   const onLanguageChange = () => {
     if (destroyed || explicitLocale || typeof runner.setLocale !== "function") return;
-    const nextLocale = doc?.documentElement?.lang || win.navigator?.language;
+    // The browser's languagechange event updates navigator.language without
+    // rewriting <html lang="...">, so prefer navigator.language here.
+    const nextLocale = win.navigator?.language || doc?.documentElement?.lang;
     if (nextLocale) {
       runner.setLocale(String(nextLocale));
     }
   };
-  if (!explicitLocale && typeof runner.setLocale === "function" && typeof win.addEventListener === "function") {
-    win.addEventListener("languagechange", onLanguageChange);
-  }
 
   if (gestures && typeof runner.setGesturesEnabled === "function") {
     runner.setGesturesEnabled(true);
@@ -523,7 +524,21 @@ export async function mountShowcase({
     syncPrefs();
   }
 
-  runner.init();
+  try {
+    runner.init();
+  } catch (err) {
+    for (const cleanup of mediaCleanups.splice(0)) {
+      cleanup();
+    }
+    throw err;
+  }
+  if (
+    !explicitLocale &&
+    typeof runner.setLocale === "function" &&
+    typeof win.addEventListener === "function"
+  ) {
+    win.addEventListener("languagechange", onLanguageChange);
+  }
   applyPatchesToGrid(gridState, runner.takeFlatPatches());
   drainAccessibilityUpdate();
 
@@ -737,11 +752,16 @@ export async function mountShowcase({
     geometry: () => ({ ...geometry }),
     accessibilityUpdate: () => latestAccessibilityUpdate,
     setLocale: (tag) => {
-      if (!destroyed && typeof runner.setLocale === "function") {
-        explicitLocale = true;
-        win.removeEventListener?.("languagechange", onLanguageChange);
-        runner.setLocale(String(tag));
+      if (destroyed || typeof runner.setLocale !== "function" || tag == null) {
+        return;
       }
+      const normalized = String(tag).trim();
+      if (!normalized) {
+        return;
+      }
+      explicitLocale = true;
+      win.removeEventListener?.("languagechange", onLanguageChange);
+      runner.setLocale(normalized);
     },
     locale: () => (typeof runner.locale === "function" ? runner.locale() : null),
     setGesturesEnabled: (enabled) => {
@@ -752,7 +772,11 @@ export async function mountShowcase({
     gesturesEnabled: () =>
       typeof runner.gesturesEnabled === "function" ? Boolean(runner.gesturesEnabled()) : false,
     gotoScreen: (index) =>
-      !destroyed && typeof runner.gotoScreen === "function"
+      !destroyed &&
+      typeof runner.gotoScreen === "function" &&
+      Number.isInteger(index) &&
+      index >= 0 &&
+      index <= 0xffff_ffff
         ? Boolean(runner.gotoScreen(index))
         : false,
     gotoScreenSelector: (selector) =>
@@ -766,6 +790,7 @@ export async function mountShowcase({
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      latestAccessibilityUpdate = null;
       if (rafId !== null && typeof win.cancelAnimationFrame === "function") {
         win.cancelAnimationFrame(rafId);
         rafId = null;

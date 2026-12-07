@@ -22,7 +22,7 @@
 use ftui_core::geometry::Rect;
 // Measure as the buffer draws: see the note on the same import in charts.rs.
 use ftui_core::text_width::{display_width, grapheme_width};
-use ftui_render::cell::{CellContent, PackedRgba};
+use ftui_render::cell::{Cell, CellAttrs, CellContent, PackedRgba};
 use ftui_render::frame::Frame;
 use ftui_style::Style;
 use ftui_widgets::Widget;
@@ -423,8 +423,11 @@ impl Spotlight {
                     if apply_styling {
                         cell.bg = self.config.panel_bg;
                         cell.fg = self.config.panel_fg;
+                        cell.attrs = CellAttrs::default();
+                        cell.content = CellContent::from_char(' ');
+                    } else {
+                        *cell = Cell::from_char(' ');
                     }
-                    cell.content = CellContent::from_char(' ');
                 }
             }
         }
@@ -1191,18 +1194,27 @@ mod tests {
         let area = Rect::new(0, 0, 50, 16);
         let mut pool = GraphemePool::new();
 
-        // NoStyling skips backdrop dimming while still rendering panel text.
+        // NoStyling skips backdrop dimming and clears underlying attrs inside the panel.
         let mut nostyle = Frame::new(50, 16, &mut pool);
+        let panel = spotlight.panel_bounds(area);
+        if let Some(cell) = nostyle.buffer.get_mut(panel.x, panel.y) {
+            cell.fg = PackedRgba::rgb(200, 10, 10);
+            cell.bg = PackedRgba::rgb(10, 200, 10);
+            cell.attrs = CellAttrs::new(ftui_render::cell::StyleFlags::REVERSE, 42);
+        }
         let original_bg = nostyle.buffer.get(0, 0).unwrap().bg;
         nostyle.buffer.degradation = DegradationLevel::NoStyling;
         spotlight.render(area, &mut nostyle);
         assert_eq!(nostyle.buffer.get(0, 0).unwrap().bg, original_bg);
+        let panel_cell = nostyle.buffer.get(panel.x, panel.y).unwrap();
+        assert_eq!(panel_cell.attrs, CellAttrs::default());
+        assert_ne!(panel_cell.fg, PackedRgba::rgb(200, 10, 10));
+        assert_ne!(panel_cell.bg, PackedRgba::rgb(10, 200, 10));
 
         // Skeleton suppresses spotlight completely.
         let mut skel = Frame::new(50, 16, &mut pool);
         skel.buffer.degradation = DegradationLevel::Skeleton;
         spotlight.render(area, &mut skel);
-        let panel = spotlight.panel_bounds(area);
         assert!(skel.buffer.get(panel.x, panel.y).unwrap().is_empty());
     }
 }

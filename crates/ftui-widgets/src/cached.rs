@@ -330,19 +330,16 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             frame
                 .buffer
                 .copy_from(&cache.buffer, src_rect, area.x, area.y);
-            if !cache.links.is_empty() && frame.links.is_some() {
+            let clip = area.intersection(&frame.buffer.current_scissor());
+            if !cache.links.is_empty() && frame.links.is_some() && !clip.is_empty() {
                 let remapped: Vec<(u32, u32)> = cache
                     .links
                     .iter()
                     .map(|(local_id, url)| (*local_id, frame.register_link(url)))
                     .collect();
-                let dst_w = area.width.min(frame.buffer.width().saturating_sub(area.x));
-                let dst_h = area
-                    .height
-                    .min(frame.buffer.height().saturating_sub(area.y));
-                for dy in 0..dst_h {
-                    for dx in 0..dst_w {
-                        if let Some(cell) = frame.buffer.get_mut(area.x + dx, area.y + dy) {
+                for y in clip.y..clip.bottom() {
+                    for x in clip.x..clip.right() {
+                        if let Some(cell) = frame.buffer.get_mut(x, y) {
                             let local_id = cell.attrs.link_id();
                             if local_id != 0
                                 && let Some((_, mapped_id)) =
@@ -829,6 +826,41 @@ mod tests {
                 .grapheme_id()
                 .unwrap();
             assert_eq!(frame.pool.get(gid), Some("🚀"));
+        }
+
+        // Link remapping must respect current_scissor() so unrelated links outside the
+        // scissor are never overwritten and empty clips register no leaked URLs.
+        {
+            let mut links = LinkRegistry::new();
+            let mut frame = Frame::new(4, 1, &mut pool);
+            frame.set_links(&mut links);
+            frame.set_text_direction(TextDirection::Rtl);
+            let foreign_id = frame.register_link("https://foreign.example");
+            assert_eq!(foreign_id, 1);
+            if let Some(cell) = frame.buffer.get_mut(0, 0) {
+                cell.attrs = cell.attrs.with_link(foreign_id);
+            }
+            // Clip CachedWidget to columns 2..4 so column 0 is outside the scissor.
+            frame.buffer.push_scissor(Rect::new(2, 0, 2, 1));
+            cached.render(area, &mut frame, &mut state);
+            assert_eq!(
+                frame
+                    .links
+                    .as_deref()
+                    .and_then(|r| r.get(frame.buffer.get(0, 0).unwrap().attrs.link_id())),
+                Some("https://foreign.example"),
+                "out-of-scissor cell must retain its own link"
+            );
+            frame.buffer.pop_scissor();
+
+            // Completely clipped render must not leak link registrations.
+            let mut empty_links = LinkRegistry::new();
+            let mut empty_clip_frame = Frame::new(4, 1, &mut pool);
+            empty_clip_frame.set_links(&mut empty_links);
+            empty_clip_frame.set_text_direction(TextDirection::Rtl);
+            empty_clip_frame.buffer.push_scissor(Rect::new(0, 0, 0, 0));
+            cached.render(area, &mut empty_clip_frame, &mut state);
+            assert!(empty_links.is_empty());
         }
     }
 }

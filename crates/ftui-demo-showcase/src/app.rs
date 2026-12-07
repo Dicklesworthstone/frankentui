@@ -5033,7 +5033,14 @@ impl Model for AppModel {
             && !self.a11y_panel_visible
             && !self.tour.is_active()
             && !self.screens.consumes_text_input(screen)
-            && !matches!(screen, ScreenId::MousePlayground | ScreenId::LayoutLab);
+            && !matches!(
+                screen,
+                ScreenId::MousePlayground
+                    | ScreenId::LayoutLab
+                    | ScreenId::KanbanBoard
+                    | ScreenId::SnapshotPlayer
+                    | ScreenId::VisualEffects
+            );
         if can_navigate {
             match gesture {
                 SemanticEvent::Swipe {
@@ -12272,15 +12279,21 @@ mod tests {
         assert_eq!(app.current_screen, start);
         app.help_visible = false;
 
-        // MousePlayground suppresses swipe screen-switching so local gestures stay uninterrupted.
-        app.current_screen = ScreenId::MousePlayground;
-        app.on_gesture(SemanticEvent::Swipe {
-            direction: SwipeDirection::Left,
-            distance: 12,
-            velocity: 60.0,
-        });
-        assert_eq!(app.gesture_count(), 4);
-        assert_eq!(app.current_screen, ScreenId::MousePlayground);
+        // Drag-interactive screens suppress swipe screen-switching so local drags stay uninterrupted.
+        for drag_screen in [
+            ScreenId::MousePlayground,
+            ScreenId::KanbanBoard,
+            ScreenId::SnapshotPlayer,
+        ] {
+            app.current_screen = drag_screen;
+            app.on_gesture(SemanticEvent::Swipe {
+                direction: SwipeDirection::Left,
+                distance: 12,
+                velocity: 60.0,
+            });
+            assert_eq!(app.current_screen, drag_screen);
+        }
+        assert_eq!(app.gesture_count(), 6);
     }
 
     #[test]

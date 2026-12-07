@@ -1083,8 +1083,19 @@ impl Help {
             Style::default()
         };
 
-        let mut x = slot.x;
         if rtl {
+            let sep_w = if is_first {
+                0
+            } else {
+                display_width(&self.separator)
+            };
+            let actual_w = display_width(&entry.desc)
+                .saturating_add(1)
+                .saturating_add(display_width(&entry.key))
+                .saturating_add(sep_w);
+            let mut x = max_x
+                .saturating_sub(u16::try_from(actual_w).unwrap_or(u16::MAX))
+                .max(slot.x);
             x = draw_text_span(frame, x, slot.y, &entry.desc, desc_style, max_x);
             x = draw_text_span(frame, x, slot.y, " ", desc_style, max_x);
             x = draw_text_span(frame, x, slot.y, &entry.key, key_style, max_x);
@@ -1092,6 +1103,7 @@ impl Help {
                 draw_text_span(frame, x, slot.y, &self.separator, sep_style, max_x);
             }
         } else {
+            let mut x = slot.x;
             if !is_first {
                 x = draw_text_span(frame, x, slot.y, &self.separator, sep_style, max_x);
             }
@@ -4363,6 +4375,31 @@ mod tests {
                     "stateful and stateless RTL short help must match at col {x}"
                 );
             }
+
+            // Shrinking entries in RTL partial dirty updates must remain right-aligned
+            // inside their slots so entry 0 stays flush at area.right() and entry 1's
+            // separator stays attached to entry 0's slot edge.
+            let help_shrunk = Help::new()
+                .with_mode(HelpMode::Short)
+                .with_separator(" | ")
+                .entry("q", "ok")
+                .entry("s", "go");
+            StatefulWidget::render(&help_shrunk, area, &mut rtl_frame, &mut state);
+            assert_eq!(
+                state.stats().misses,
+                2,
+                "shrinking entries should use partial dirty update without full cache miss"
+            );
+            assert_eq!(
+                rtl_frame.buffer.get(19, 0).unwrap().content.as_char(),
+                Some('q'),
+                "shrunk RTL entry 0 must remain anchored at area.right() - 1"
+            );
+            assert_eq!(
+                rtl_frame.buffer.get(12, 0).unwrap().content.as_char(),
+                Some('|'),
+                "shrunk RTL entry 1 separator must stay attached to slot 0"
+            );
         }
 
         // Full mode RTL right-aligns key column at area.right() and desc to its left.
