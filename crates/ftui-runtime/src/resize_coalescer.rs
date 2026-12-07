@@ -75,6 +75,11 @@ const MAX_CYCLE_TIME_SAMPLES: usize = 1024;
 /// flip, otherwise never truncated by the runtime).
 const MAX_TRANSITION_LOGS: usize = 256;
 
+/// Bound on retained decision log entries in memory so long-running sessions
+/// with `enable_logging = true` (required for evidence sinks) cannot grow
+/// without bound.
+const MAX_DECISION_LOGS: usize = 4096;
+
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 /// FNV-1a 64-bit prime.
 const FNV_PRIME: u64 = 0x100000001b3;
@@ -1973,6 +1978,10 @@ impl ResizeCoalescer {
             detector: self.last_detector,
             p_burst: self.bocpd_p_burst().filter(|p| p.is_finite()),
         });
+        let log_len = self.logs.len();
+        if log_len > MAX_DECISION_LOGS {
+            self.logs.drain(..log_len - MAX_DECISION_LOGS);
+        }
 
         if let Some(ref sink) = self.evidence_sink {
             let (cols, rows) = self.last_applied;
@@ -2296,6 +2305,20 @@ mod tests {
         }
         assert_eq!(c.transition_logs.len(), MAX_TRANSITION_LOGS);
         assert_eq!(c.transition_logs[0].event_idx, 100);
+
+        let mut cfg = test_config();
+        cfg.enable_logging = true;
+        let mut logged = ResizeCoalescer::new(cfg, (80, 24));
+        for i in 0..(MAX_DECISION_LOGS + 250) {
+            logged.log_decision(
+                now + Duration::from_millis(i as u64),
+                "coalesce",
+                false,
+                Some(1.0),
+                None,
+            );
+        }
+        assert_eq!(logged.logs.len(), MAX_DECISION_LOGS);
     }
 
     fn test_config() -> CoalescerConfig {

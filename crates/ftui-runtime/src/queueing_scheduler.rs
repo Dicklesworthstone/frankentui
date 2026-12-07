@@ -783,7 +783,8 @@ impl QueueingScheduler {
         estimate_source: EstimateSource,
         name: Option<impl Into<String>>,
     ) -> Option<u64> {
-        if self.queue.len() >= self.config.max_queue_size {
+        if self.queue.len() + usize::from(self.current_job.is_some()) >= self.config.max_queue_size
+        {
             self.stats.total_rejected += 1;
             return None;
         }
@@ -818,12 +819,13 @@ impl QueueingScheduler {
         self.queue.push(priority_job);
 
         self.stats.total_submitted += 1;
-        self.stats.queue_length = self.queue.len();
 
-        // Check for preemption
+        // Check for preemption before updating queue_length so stats reflect
+        // post-preemption state cleanly.
         if self.config.preemptive {
             self.maybe_preempt();
         }
+        self.stats.queue_length = self.queue.len() + usize::from(self.current_job.is_some());
 
         Some(id)
     }
@@ -874,10 +876,14 @@ impl QueueingScheduler {
 
         self.stats.total_processing_time += processed_time;
         self.current_time = now;
-        // Recompute priorities for aged jobs
+        // Recompute priorities for aged jobs and allow aged/starving jobs to
+        // preempt a lower-priority in-flight job on the next tick.
         self.refresh_priorities();
+        if self.config.preemptive {
+            self.maybe_preempt();
+        }
 
-        self.stats.queue_length = self.queue.len();
+        self.stats.queue_length = self.queue.len() + usize::from(self.current_job.is_some());
         completed
     }
 
@@ -3016,5 +3022,38 @@ mod tests {
         // must wait for the remaining 99.0ms of the in-flight long job, finishing at t=101.0.
         assert!((long_nonpreemptive - 100.0).abs() < 1e-9);
         assert!((short_nonpreemptive - 101.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tick_preempts_when_aged_job_overtakes_current_and_respects_max_queue_size() {
+        // 1. Starvation/aging during tick() must preempt a lower-effective-priority in-flight job.
+        let mut config = test_config();
+        config.preemptive = true;
+        config.aging_factor = 0.0;
+        config.wait_starve_ms = 10.0;
+        config.starve_boost_ratio = 10.0;
+        let mut scheduler = QueueingScheduler::new(config);
+        let _blocker = scheduler.submit(10.0, 5.0).unwrap();
+        let job_b = scheduler.submit(1.0, 100.0).unwrap();
+        // Complete blocker at t=5; job_b has waited 5ms (< wait_starve_ms).
+        scheduler.tick(5.0);
+        // Submit job_a at t=5 with higher base priority (0.02 > 0.01) so job_a starts running.
+        let job_a = scheduler.submit(2.0, 100.0).unwrap();
+        // Advance 6ms to t=11: job_a runs (age=6 < 10, prio≈0.0213), while job_b crosses
+        // wait_starve_ms (age=11 >= 10, prio=0.10) and must preempt job_a during tick().
+        scheduler.tick(6.0);
+        assert_eq!(scheduler.peek_next().map(|j| j.id), Some(job_b));
+        assert!(scheduler.stats().total_preemptions >= 1);
+        let _ = job_a;
+
+        // 2. Active in-flight job counts toward max_queue_size so preemption never exceeds cap.
+        let mut cap_cfg = test_config();
+        cap_cfg.max_queue_size = 1;
+        cap_cfg.preemptive = true;
+        let mut capped = QueueingScheduler::new(cap_cfg);
+        assert!(capped.submit(1.0, 100.0).is_some());
+        capped.tick(1.0); // job is now in current_job
+        assert!(capped.submit(1.0, 1.0).is_none());
+        assert!(capped.stats().queue_length <= 1);
     }
 }
