@@ -82,56 +82,48 @@ impl core::ops::Mul<f32> for Vec3 {
     }
 }
 
-// The level is authored in Quake units and scaled by 1/1024, so the player has
-// to be scaled the same way or nothing fits: id's player is 32 units wide and
-// 56 tall, which is 0.031 x 0.055 here. At the old 0.12-wide body the player
-// was twelve feet across and no corridor on the map would admit them.
-const QUAKE_EYE_HEIGHT: f32 = 0.045;
-const QUAKE_GRAVITY: f32 = -0.156;
-const QUAKE_JUMP_VELOCITY: f32 = 0.026;
-const QUAKE_COLLISION_RADIUS: f32 = 0.016;
+// The E1M1 OBJ mesh was authored Y-up and normalized so its longest horizontal
+// axis spans [-1, +1] (1 world unit ≈ 1700 Quake units, total vertical height
+// Z ∈ [-0.248, +0.248], typical room height 0.064–0.180). Player dimensions are
+// calibrated directly against id Software's 32×56-unit player hull at this scale.
+const QUAKE_EYE_HEIGHT: f32 = 0.027;
+const QUAKE_GRAVITY: f32 = -0.14;
+const QUAKE_JUMP_VELOCITY: f32 = 0.022;
+const QUAKE_COLLISION_RADIUS: f32 = 0.010;
 /// How far above the feet the body reaches for collision purposes.
-const QUAKE_BODY_HEIGHT: f32 = 0.055;
+const QUAKE_BODY_HEIGHT: f32 = 0.033;
 /// Ledges no taller than this are walked over rather than bumped into.
-const QUAKE_STEP_HEIGHT: f32 = 0.018;
+const QUAKE_STEP_HEIGHT: f32 = 0.011;
 /// Playable inset from the level bounding box.
-const QUAKE_PLAY_MARGIN: f32 = 0.02;
+const QUAKE_PLAY_MARGIN: f32 = 0.012;
 /// Largest distance moved between collision tests, as a fraction of the body
 /// radius. A whole tick of running covers more ground than the body is wide,
 /// and a single test at the destination would step clean through a thin wall.
 const QUAKE_SUBSTEP_FRACTION: f32 = 0.5;
 /// Cap on substeps per tick, so a wild velocity cannot stall the frame.
 ///
-/// Top speed needs eight; the headroom is so that nudging the move speed does
+/// Top speed needs eleven; the headroom is so that nudging the move speed does
 /// not silently reintroduce tunnelling. See `the_substep_cap_covers_top_speed`.
-const QUAKE_MAX_SUBSTEPS: usize = 12;
+const QUAKE_MAX_SUBSTEPS: usize = 16;
 /// How many of the widest floors to try before giving up on a spawn point.
-const QUAKE_SPAWN_CANDIDATES: usize = 24;
+const QUAKE_SPAWN_CANDIDATES: usize = 48;
 /// Headings sampled when choosing which way a fresh spawn faces.
 const QUAKE_SPAWN_YAW_STEPS: usize = 16;
 /// How far ahead a spawn candidate's sightline is probed, in body radii.
-/// Long enough to tell a hall from an alcove: 40 radii is half the map.
-const QUAKE_SPAWN_PROBE_STEPS: usize = 40;
+const QUAKE_SPAWN_PROBE_STEPS: usize = 56;
 /// Side of a collision-grid cell, in world units.
-const QUAKE_GRID_CELL: f32 = 0.03;
+const QUAKE_GRID_CELL: f32 = 0.025;
 /// Camera near plane.
 ///
 /// Must stay inside everything the player can physically reach: collision stops
 /// the body one radius from a wall and the eye sits `QUAKE_EYE_HEIGHT` above the
 /// floor, so a near plane beyond either of those clips away the surface you are
 /// standing against and leaves a hole in the middle of the view.
-const QUAKE_NEAR_PLANE: f32 = QUAKE_COLLISION_RADIUS * 0.5;
+const QUAKE_NEAR_PLANE: f32 = QUAKE_COLLISION_RADIUS * 0.45;
 /// How far the player's own light reaches, in world units.
-///
-/// The scene is lit by one fixed directional light plus a little ambient, so a
-/// wall facing away from it is nearly black. That never showed before, because
-/// the body was wide enough to keep such a wall outside the near plane; now the
-/// player can stand a finger's width from one and it fills the view. A light
-/// that travels with the camera is both the fix and the depth cue this flat
-/// little renderer was missing.
-const QUAKE_LAMP_RANGE: f32 = 0.7;
+const QUAKE_LAMP_RANGE: f32 = 0.55;
 /// How much the player's light adds at point-blank range.
-const QUAKE_LAMP_GAIN: f32 = 0.55;
+const QUAKE_LAMP_GAIN: f32 = 0.60;
 
 // Relationships the rest of the file assumes, checked where they are written
 // rather than in a test that can only report them after the fact.
@@ -139,9 +131,26 @@ const _: () = assert!(QUAKE_NEAR_PLANE < QUAKE_COLLISION_RADIUS);
 const _: () = assert!(QUAKE_NEAR_PLANE < QUAKE_EYE_HEIGHT);
 // The playable inset has to clear the body, or the bounds themselves collide.
 const _: () = assert!(QUAKE_PLAY_MARGIN >= QUAKE_COLLISION_RADIUS);
-const QUAKE_MOVE_SPEED: f32 = 0.08;
-const QUAKE_STRAFE_SPEED: f32 = 0.07;
+const QUAKE_MOVE_SPEED: f32 = 0.075;
+const QUAKE_STRAFE_SPEED: f32 = 0.065;
 const QUAKE_FRICTION: f32 = 0.85;
+/// Hold decay duration (seconds) for terminals that do not emit key-release events.
+const QUAKE_HOLD_DECAY_SECS: f32 = 0.34;
+
+/// Convert a raw Y-up OBJ vertex from `QUAKE_E1M1_VERTS` into right-handed Z-up
+/// world coordinates (`+X` right/east, `+Y` north, `+Z` up).
+///
+/// Rotation is `+90°` around `+X`: `(x, y, z) -> (x, -z, y)` (determinant `+1`,
+/// preserving inward-facing triangle winding).
+#[inline]
+fn mesh_vertex_to_world(v: (i16, i16, i16)) -> Vec3 {
+    const INV_SCALE: f32 = 1.0 / 1024.0;
+    Vec3::new(
+        v.0 as f32 * INV_SCALE,
+        -(v.2 as f32) * INV_SCALE,
+        v.1 as f32 * INV_SCALE,
+    )
+}
 
 fn cross2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     ax * by - ay * bx
@@ -234,6 +243,197 @@ fn clip_triangle_near(poly: [Vec3; 3], near: f32) -> ClippedTriangle {
     }
 
     out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClippedWorldTriangle {
+    cam: [Vec3; 4],
+    world: [Vec3; 4],
+    len: usize,
+}
+
+impl ClippedWorldTriangle {
+    fn new() -> Self {
+        Self {
+            cam: [Vec3::new(0.0, 0.0, 0.0); 4],
+            world: [Vec3::new(0.0, 0.0, 0.0); 4],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, cam: Vec3, world: Vec3) {
+        if self.len < 4 {
+            self.cam[self.len] = cam;
+            self.world[self.len] = world;
+            self.len += 1;
+        }
+    }
+}
+
+fn clip_triangle_near_with_world(
+    cam_poly: [Vec3; 3],
+    world_poly: [Vec3; 3],
+    near: f32,
+) -> ClippedWorldTriangle {
+    let mut out = ClippedWorldTriangle::new();
+    let mut prev_c = cam_poly[2];
+    let mut prev_w = world_poly[2];
+    let mut prev_in = prev_c.z >= near;
+
+    for i in 0..3 {
+        let curr_c = cam_poly[i];
+        let curr_w = world_poly[i];
+        let curr_in = curr_c.z >= near;
+        if prev_in != curr_in {
+            let denom = curr_c.z - prev_c.z;
+            if denom.abs() > 1e-6 {
+                let t = ((near - prev_c.z) / denom).clamp(0.0, 1.0);
+                out.push(
+                    Vec3::new(
+                        prev_c.x + (curr_c.x - prev_c.x) * t,
+                        prev_c.y + (curr_c.y - prev_c.y) * t,
+                        near,
+                    ),
+                    Vec3::new(
+                        prev_w.x + (curr_w.x - prev_w.x) * t,
+                        prev_w.y + (curr_w.y - prev_w.y) * t,
+                        prev_w.z + (curr_w.z - prev_w.z) * t,
+                    ),
+                );
+            }
+        }
+        if curr_in {
+            out.push(curr_c, curr_w);
+        }
+        prev_c = curr_c;
+        prev_w = curr_w;
+        prev_in = curr_in;
+    }
+
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceKind {
+    Wall,
+    Floor,
+    Ceiling,
+    Slope,
+    Hazard,
+}
+
+#[inline]
+fn quake_hash(a: i32, b: i32) -> i32 {
+    let mut h = a.wrapping_mul(374_761_393) ^ b.wrapping_mul(668_265_263);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    (h ^ (h >> 16)) & 0xFF
+}
+
+/// Sample procedural Quake 1 world-space surface material (`(rgb, emissive)`).
+#[inline]
+fn sample_e1m1_material(
+    kind: SurfaceKind,
+    base: PackedRgba,
+    normal: Vec3,
+    wpos: Vec3,
+    time_phase: i32,
+) -> ([u8; 3], bool) {
+    // 1 Quake unit ≈ 1/1700 world units -> 1600x scales world coords to ~Quake units.
+    let qx = (wpos.x * 1600.0).floor() as i32;
+    let qy = (wpos.y * 1600.0).floor() as i32;
+    let qz = (wpos.z * 1600.0).floor() as i32;
+
+    let scale = |rgb: [u8; 3], factor_128: i32| -> [u8; 3] {
+        [
+            ((rgb[0] as i32 * factor_128) >> 7).clamp(0, 255) as u8,
+            ((rgb[1] as i32 * factor_128) >> 7).clamp(0, 255) as u8,
+            ((rgb[2] as i32 * factor_128) >> 7).clamp(0, 255) as u8,
+        ]
+    };
+
+    match kind {
+        SurfaceKind::Wall => {
+            let u = if normal.x.abs() > normal.y.abs() {
+                qy
+            } else {
+                qx
+            };
+            let v = qz;
+            let row = v.div_euclid(16);
+            let stagger = (row & 1) * 16;
+            let bu = (u + stagger).rem_euclid(32);
+            let bv = v.rem_euclid(16);
+            let brick_var = (quake_hash((u + stagger).div_euclid(32), row) & 31) - 15;
+            let mortar = bu == 0 || bv == 0;
+            let bevel = bv == 1 || bu == 1;
+            let iron_band = v.rem_euclid(64) < 3;
+            let factor = if iron_band {
+                86
+            } else if mortar {
+                72
+            } else if bevel {
+                150 + (brick_var >> 1)
+            } else {
+                let fine = (quake_hash(u >> 2, v >> 2) & 15) - 7;
+                132 + brick_var + fine
+            };
+            (scale([base.r(), base.g(), base.b()], factor), false)
+        }
+        SurfaceKind::Floor => {
+            let tx = qx.rem_euclid(32);
+            let ty = qy.rem_euclid(32);
+            let tile_var = (quake_hash(qx.div_euclid(32), qy.div_euclid(32)) & 23) - 11;
+            let grout = tx == 0 || ty == 0;
+            let factor = if grout {
+                74
+            } else if tx == 1 || ty == 1 {
+                142 + (tile_var >> 1)
+            } else {
+                124 + tile_var + ((quake_hash(qx >> 2, qy >> 2) & 11) - 5)
+            };
+            let floor_base = [
+                base.r().saturating_sub(6),
+                base.g().saturating_sub(4),
+                base.b().saturating_add(4),
+            ];
+            (scale(floor_base, factor), false)
+        }
+        SurfaceKind::Slope => {
+            // Metal/stone stair treads & ramps
+            let tread = ((qx + qy) & 15) < 3 || (qz & 7) == 0;
+            let factor = if tread { 90 } else { 142 };
+            let tread_base = [
+                base.r().saturating_add(12),
+                base.g().saturating_add(6),
+                base.b().saturating_sub(6),
+            ];
+            (scale(tread_base, factor), false)
+        }
+        SurfaceKind::Ceiling => {
+            let cx = qx.rem_euclid(48);
+            let cy = qy.rem_euclid(48);
+            let beam = cx < 4 || cy < 4;
+            let factor = if beam { 88 } else { 126 };
+            let ceil_base = [
+                base.r().saturating_sub(10),
+                base.g().saturating_sub(8),
+                base.b().saturating_add(8),
+            ];
+            (scale(ceil_base, factor), false)
+        }
+        SurfaceKind::Hazard => {
+            // Animated Quake slipgate slime/magma pit at lowest map floor
+            let w1 = ((qx + time_phase) ^ (qy - (time_phase >> 1))).rem_euclid(64);
+            let w2 = ((qx * 2 - time_phase) + (qy + time_phase)).rem_euclid(48);
+            let wave =
+                (if w1 < 32 { w1 } else { 63 - w1 }) * 4 + (if w2 < 24 { w2 } else { 47 - w2 }) * 5;
+            let heat = wave.clamp(0, 255);
+            let r = (165 + (heat >> 2)).min(255) as u8;
+            let g = (75 + (heat * 3) / 5).min(230) as u8;
+            let b = (18 + (heat >> 3)).min(80) as u8;
+            ([r, g, b], true)
+        }
+    }
 }
 
 fn palette_quake_stone(t: f64) -> PackedRgba {
@@ -393,6 +593,7 @@ struct RenderTri {
     normal: Vec3,
     diffuse: f32,
     base: PackedRgba,
+    surface: SurfaceKind,
 }
 
 #[derive(Debug, Clone)]
@@ -402,6 +603,8 @@ pub struct QuakePlayer {
     pub yaw: f32,
     pub pitch: f32,
     pub grounded: bool,
+    pub bob_phase: f32,
+    pub bob_amount: f32,
 }
 
 impl QuakePlayer {
@@ -412,6 +615,8 @@ impl QuakePlayer {
             yaw: 0.0,
             pitch: 0.0,
             grounded: true,
+            bob_phase: 0.0,
+            bob_amount: 0.0,
         }
     }
 }
@@ -420,11 +625,16 @@ impl QuakePlayer {
 pub struct QuakeE1M1State {
     pub player: QuakePlayer,
     fire_flash: f32,
+    weapon_recoil: f32,
+    weapon: u8,
+    ammo: u16,
+    show_minimap: bool,
     bounds_min: Vec3,
     bounds_max: Vec3,
     wall_segments: Vec<WallSeg>,
     wall_grid: WallGrid,
     floor_tris: Vec<FloorTri>,
+    ceiling_tris: Vec<FloorTri>,
     world_vertices: Vec<Vec3>,
     camera_vertices: Vec<Vec3>,
     render_tris: Vec<RenderTri>,
@@ -439,7 +649,7 @@ pub struct QuakeE1M1State {
 impl Default for QuakeE1M1State {
     fn default() -> Self {
         let (min, max) = Self::compute_bounds();
-        let (wall_segments, floor_tris) = Self::build_collision();
+        let (wall_segments, floor_tris, ceiling_tris) = Self::build_collision();
         let wall_grid = WallGrid::new(&wall_segments, min, max);
         let (world_vertices, render_tris) = Self::build_render_mesh(min, max);
         let camera_vertices = vec![Vec3::new(0.0, 0.0, 0.0); world_vertices.len()];
@@ -451,11 +661,16 @@ impl Default for QuakeE1M1State {
         let mut state = Self {
             player: QuakePlayer::new(start),
             fire_flash: 0.0,
+            weapon_recoil: 0.0,
+            weapon: 0,
+            ammo: 50,
+            show_minimap: false,
             bounds_min: min,
             bounds_max: max,
             wall_segments,
             wall_grid,
             floor_tris,
+            ceiling_tris,
             world_vertices,
             camera_vertices,
             render_tris,
@@ -472,27 +687,24 @@ impl Default for QuakeE1M1State {
 
 impl QuakeE1M1State {
     fn compute_bounds() -> (Vec3, Vec3) {
-        let inv_scale = 1.0 / 1024.0;
         let mut min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
         let mut max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for (x, y, z) in QUAKE_E1M1_VERTS {
-            let wx = *x as f32 * inv_scale;
-            let wy = *y as f32 * inv_scale;
-            let wz = *z as f32 * inv_scale;
-            min.x = min.x.min(wx);
-            min.y = min.y.min(wy);
-            min.z = min.z.min(wz);
-            max.x = max.x.max(wx);
-            max.y = max.y.max(wy);
-            max.z = max.z.max(wz);
+        for &v in QUAKE_E1M1_VERTS {
+            let w = mesh_vertex_to_world(v);
+            min.x = min.x.min(w.x);
+            min.y = min.y.min(w.y);
+            min.z = min.z.min(w.z);
+            max.x = max.x.max(w.x);
+            max.y = max.y.max(w.y);
+            max.z = max.z.max(w.z);
         }
         (min, max)
     }
 
-    fn build_collision() -> (Vec<WallSeg>, Vec<FloorTri>) {
-        let inv_scale = 1.0 / 1024.0;
+    fn build_collision() -> (Vec<WallSeg>, Vec<FloorTri>, Vec<FloorTri>) {
         let mut walls = Vec::new();
         let mut floors = Vec::new();
+        let mut ceilings = Vec::new();
 
         let mut push_edge = |a: Vec3, b: Vec3, z_min: f32, z_max: f32| {
             let dx = b.x - a.x;
@@ -511,35 +723,16 @@ impl QuakeE1M1State {
         };
 
         for (i0, i1, i2) in QUAKE_E1M1_TRIS.iter().copied() {
-            let v0 = QUAKE_E1M1_VERTS[i0 as usize];
-            let v1 = QUAKE_E1M1_VERTS[i1 as usize];
-            let v2 = QUAKE_E1M1_VERTS[i2 as usize];
-
-            let w0 = Vec3::new(
-                v0.0 as f32 * inv_scale,
-                v0.1 as f32 * inv_scale,
-                v0.2 as f32 * inv_scale,
-            );
-            let w1 = Vec3::new(
-                v1.0 as f32 * inv_scale,
-                v1.1 as f32 * inv_scale,
-                v1.2 as f32 * inv_scale,
-            );
-            let w2 = Vec3::new(
-                v2.0 as f32 * inv_scale,
-                v2.1 as f32 * inv_scale,
-                v2.2 as f32 * inv_scale,
-            );
+            let w0 = mesh_vertex_to_world(QUAKE_E1M1_VERTS[i0 as usize]);
+            let w1 = mesh_vertex_to_world(QUAKE_E1M1_VERTS[i1 as usize]);
+            let w2 = mesh_vertex_to_world(QUAKE_E1M1_VERTS[i2 as usize]);
 
             let n = (w1 - w0).cross(w2 - w0);
             let len = n.len();
             if len <= 1e-6 {
                 continue;
             }
-            // Classify on the unit normal. The raw cross product scales with
-            // triangle area, and at this mesh's scale that is around 1e-6, so
-            // an un-normalized `n.z` compared against 0.35 calls every single
-            // triangle a wall: no floors, and a player sealed in place.
+            // Classify on the unit normal after rotating Y-up OBJ -> Z-up world.
             let n = n * (1.0 / len);
             let z_min = w0.z.min(w1.z).min(w2.z);
             let z_max = w0.z.max(w1.z).max(w2.z);
@@ -554,26 +747,25 @@ impl QuakeE1M1State {
                 && let Some(tri) = FloorTri::new(w0, w1, w2)
             {
                 floors.push(tri);
+            } else if n.z < -0.35
+                && let Some(tri) = FloorTri::new(w0, w1, w2)
+            {
+                ceilings.push(tri);
             }
         }
 
-        (walls, floors)
+        (walls, floors, ceilings)
     }
 
     fn build_render_mesh(bounds_min: Vec3, bounds_max: Vec3) -> (Vec<Vec3>, Vec<RenderTri>) {
-        let inv_scale = 1.0 / 1024.0;
         let world_vertices = QUAKE_E1M1_VERTS
             .iter()
-            .map(|(x, y, z)| {
-                Vec3::new(
-                    *x as f32 * inv_scale,
-                    *y as f32 * inv_scale,
-                    *z as f32 * inv_scale,
-                )
-            })
+            .copied()
+            .map(mesh_vertex_to_world)
             .collect::<Vec<_>>();
         let height_span = (bounds_max.z - bounds_min.z).max(0.001);
-        let light_dir = Vec3::new(0.4, -0.6, 0.5).normalized();
+        let hazard_z = bounds_min.z + 0.016;
+        let light_dir = Vec3::new(0.42, -0.38, 0.82).normalized();
         let render_tris = QUAKE_E1M1_TRIS
             .iter()
             .copied()
@@ -585,19 +777,65 @@ impl QuakeE1M1State {
                 let w1 = world_vertices[i1];
                 let w2 = world_vertices[i2];
                 let normal = (w1 - w0).cross(w2 - w0).normalized();
-                let height_t = ((w0.z - bounds_min.z) / height_span).clamp(0.0, 1.0);
+                let avg_z = (w0.z + w1.z + w2.z) / 3.0;
+                let height_t = ((avg_z - bounds_min.z) / height_span).clamp(0.0, 1.0);
+                let surface = if normal.z > 0.85 {
+                    if avg_z <= hazard_z {
+                        SurfaceKind::Hazard
+                    } else {
+                        SurfaceKind::Floor
+                    }
+                } else if normal.z > 0.35 {
+                    SurfaceKind::Slope
+                } else if normal.z < -0.35 {
+                    SurfaceKind::Ceiling
+                } else {
+                    SurfaceKind::Wall
+                };
+                // Directional sun/sky lighting plus slight N/S vs E/W wall contrast
+                let cardinal_boost = if surface == SurfaceKind::Wall {
+                    0.22 + 0.25 * normal.x.abs()
+                } else if surface == SurfaceKind::Ceiling {
+                    0.35
+                } else {
+                    0.28
+                };
+                let diffuse = (normal.dot(light_dir).max(0.0) * 0.72 + cardinal_boost).min(1.0);
                 RenderTri {
                     i0,
                     i1,
                     i2,
                     normal,
-                    diffuse: normal.dot(light_dir).max(0.0),
-                    base: palette_quake_stone(height_t as f64),
+                    diffuse,
+                    base: palette_quake_stone((0.25 + height_t * 0.75) as f64),
+                    surface,
                 }
             })
             .collect::<Vec<_>>();
 
         (world_vertices, render_tris)
+    }
+
+    /// Lowest ceiling strictly above `feet_z + 0.005` at `(x, y)`.
+    fn ceiling_height_at(&self, x: f32, y: f32, feet_z: f32) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        let min_z = feet_z + 0.005;
+        let eps = 1e-3;
+        for tri in &self.ceiling_tris {
+            if x < tri.min_x || x > tri.max_x || y < tri.min_y || y > tri.max_y {
+                continue;
+            }
+            let w0 = cross2(tri.v1.x - x, tri.v1.y - y, tri.v2.x - x, tri.v2.y - y) / tri.area;
+            let w1 = cross2(tri.v2.x - x, tri.v2.y - y, tri.v0.x - x, tri.v0.y - y) / tri.area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -eps && w1 >= -eps && w2 >= -eps {
+                let z = w0 * tri.v0.z + w1 * tri.v1.z + w2 * tri.v2.z;
+                if z > min_z && best.is_none_or(|b| z < b) {
+                    best = Some(z);
+                }
+            }
+        }
+        best
     }
 
     /// The floor the player would stand on at `(x, y)`, given that their feet
@@ -697,14 +935,11 @@ impl QuakeE1M1State {
         self.move_fwd = 0.0;
         self.move_side = 0.0;
         self.fire_flash = 0.0;
+        self.weapon_recoil = 0.0;
     }
 
     /// A standing spot and the direction to face, chosen for the longest clear
-    /// run ahead.
-    ///
-    /// Floor area picks the shortlist - a wide triangle is a room, a sliver is
-    /// a doorstep - and sightline picks the winner, so the player opens facing
-    /// down a hall instead of into a corner.
+    /// run ahead inside a room with verified ceiling headroom.
     fn pick_spawn(&self) -> (Vec3, f32) {
         let mut candidates: Vec<usize> = (0..self.floor_tris.len()).collect();
         candidates.sort_by(|&a, &b| {
@@ -714,7 +949,32 @@ impl QuakeE1M1State {
                 .total_cmp(&self.floor_tris[a].area.abs())
         });
 
+        let min_headroom = QUAKE_BODY_HEIGHT * 1.45;
         let mut best: Option<(f32, Vec3, f32)> = None;
+        for &i in candidates.iter().take(QUAKE_SPAWN_CANDIDATES) {
+            let tri = &self.floor_tris[i];
+            let x = (tri.v0.x + tri.v1.x + tri.v2.x) / 3.0;
+            let y = (tri.v0.y + tri.v1.y + tri.v2.y) / 3.0;
+            let z = (tri.v0.z + tri.v1.z + tri.v2.z) / 3.0;
+            if self.collides(x, y, z) {
+                continue;
+            }
+            if let Some(ceil_z) = self.ceiling_height_at(x, y, z)
+                && ceil_z - z < min_headroom
+            {
+                continue;
+            }
+            let pos = Vec3::new(x, y, z + QUAKE_EYE_HEIGHT);
+            let (yaw, reach) = self.most_open_heading(pos);
+            if best.is_none_or(|(best_reach, ..)| reach > best_reach) {
+                best = Some((reach, pos, yaw));
+            }
+        }
+        if let Some((_, pos, yaw)) = best {
+            return (pos, yaw);
+        }
+
+        // Fallback: relax headroom filter if every candidate was below a low soffit.
         for &i in candidates.iter().take(QUAKE_SPAWN_CANDIDATES) {
             let tri = &self.floor_tris[i];
             let x = (tri.v0.x + tri.v1.x + tri.v2.x) / 3.0;
@@ -733,8 +993,6 @@ impl QuakeE1M1State {
             return (pos, yaw);
         }
 
-        // No clear floor at all: the middle of the map at least keeps the
-        // camera inside the level.
         let x = (self.bounds_min.x + self.bounds_max.x) * 0.5;
         let y = (self.bounds_min.y + self.bounds_max.y) * 0.5;
         (
@@ -746,17 +1004,24 @@ impl QuakeE1M1State {
     /// The heading with the longest unobstructed run from `from`, and how far
     /// that run goes.
     fn most_open_heading(&self, from: Vec3) -> (f32, f32) {
-        let feet = from.z - QUAKE_EYE_HEIGHT;
         let mut best_yaw = 0.0;
         let mut best_reach = -1.0;
         for i in 0..QUAKE_SPAWN_YAW_STEPS {
             let yaw = i as f32 * TAU / QUAKE_SPAWN_YAW_STEPS as f32;
             let (sy, cy) = yaw.sin_cos();
             let mut reach = 0.0;
+            let mut probe_feet = from.z - QUAKE_EYE_HEIGHT;
             for step in 1..=QUAKE_SPAWN_PROBE_STEPS {
                 let d = step as f32 * QUAKE_COLLISION_RADIUS;
-                if self.collides(from.x + cy * d, from.y + sy * d, feet) {
+                let px = from.x + cy * d;
+                let py = from.y + sy * d;
+                if self.collides(px, py, probe_feet) {
                     break;
+                }
+                if let Some(floor_z) = self.ground_height_at(px, py, probe_feet)
+                    && (floor_z - probe_feet).abs() <= QUAKE_STEP_HEIGHT * 1.5
+                {
+                    probe_feet = floor_z;
                 }
                 reach = d;
             }
@@ -769,7 +1034,7 @@ impl QuakeE1M1State {
     }
 
     pub fn look(&mut self, yaw_delta: f32, pitch_delta: f32) {
-        self.player.yaw = (self.player.yaw + yaw_delta) % TAU;
+        self.player.yaw = (self.player.yaw + yaw_delta).rem_euclid(TAU);
         self.player.pitch = (self.player.pitch + pitch_delta).clamp(-1.2, 1.2);
     }
 
@@ -790,33 +1055,59 @@ impl QuakeE1M1State {
 
     pub fn fire(&mut self) {
         self.fire_flash = 1.0;
+        self.weapon_recoil = 1.0;
+        if self.ammo > 0 {
+            self.ammo -= 1;
+        }
     }
 
-    fn apply_physics(&mut self) {
+    pub fn set_weapon(&mut self, weapon: u8) {
+        self.weapon = weapon % 3;
+    }
+
+    pub fn weapon_name(&self) -> &'static str {
+        match self.weapon {
+            0 => "Shotgun",
+            1 => "Nailgun",
+            _ => "Rocket",
+        }
+    }
+
+    pub fn toggle_minimap(&mut self) {
+        self.show_minimap = !self.show_minimap;
+    }
+
+    fn apply_physics(&mut self, dt_scale: f32) {
+        let dt_scale = dt_scale.clamp(0.05, 2.0);
         let (sy, cy) = self.player.yaw.sin_cos();
         let fwd_x = cy;
         let fwd_y = sy;
-        let side_x = -sy;
-        let side_y = cy;
+        // Right-handed Z-up basis: right = (sy, -cy, 0) so +move_side ('d') strafes right.
+        let side_x = sy;
+        let side_y = -cy;
 
         let target_vx = (fwd_x * self.move_fwd * QUAKE_MOVE_SPEED)
             + (side_x * self.move_side * QUAKE_STRAFE_SPEED);
         let target_vy = (fwd_y * self.move_fwd * QUAKE_MOVE_SPEED)
             + (side_y * self.move_side * QUAKE_STRAFE_SPEED);
 
-        self.player.vel.x += (target_vx - self.player.vel.x) * 0.2;
-        self.player.vel.y += (target_vy - self.player.vel.y) * 0.2;
+        let accel = 1.0 - 0.8f32.powf(dt_scale);
+        let damp = QUAKE_FRICTION.powf(dt_scale);
 
-        self.player.vel.x *= QUAKE_FRICTION;
-        self.player.vel.y *= QUAKE_FRICTION;
+        self.player.vel.x += (target_vx - self.player.vel.x) * accel;
+        self.player.vel.y += (target_vy - self.player.vel.y) * accel;
 
+        self.player.vel.x *= damp;
+        self.player.vel.y *= damp;
+
+        let move_x = self.player.vel.x * dt_scale;
+        let move_y = self.player.vel.y * dt_scale;
         let feet_z = self.player.pos.z - QUAKE_EYE_HEIGHT;
-        let travel =
-            (self.player.vel.x * self.player.vel.x + self.player.vel.y * self.player.vel.y).sqrt();
+        let travel = (move_x * move_x + move_y * move_y).sqrt();
         let substep = QUAKE_COLLISION_RADIUS * QUAKE_SUBSTEP_FRACTION;
         let steps = ((travel / substep).ceil() as usize).clamp(1, QUAKE_MAX_SUBSTEPS);
-        let mut dx = self.player.vel.x / steps as f32;
-        let mut dy = self.player.vel.y / steps as f32;
+        let mut dx = move_x / steps as f32;
+        let mut dy = move_y / steps as f32;
         for _ in 0..steps {
             if dx != 0.0 {
                 let nx = self.player.pos.x + dx;
@@ -839,8 +1130,21 @@ impl QuakeE1M1State {
         }
 
         if !self.player.grounded {
-            self.player.vel.z += QUAKE_GRAVITY * 0.05;
-            self.player.pos.z += self.player.vel.z;
+            self.player.vel.z += QUAKE_GRAVITY * 0.05 * dt_scale;
+            self.player.pos.z += self.player.vel.z * dt_scale;
+        }
+
+        // Ceiling collision: prevent jumping or stepping through overhead geometry.
+        let cur_feet = self.player.pos.z - QUAKE_EYE_HEIGHT;
+        if let Some(ceil_z) = self.ceiling_height_at(self.player.pos.x, self.player.pos.y, cur_feet)
+        {
+            let max_eye_z = ceil_z - (QUAKE_BODY_HEIGHT - QUAKE_EYE_HEIGHT);
+            if self.player.pos.z > max_eye_z {
+                self.player.pos.z = max_eye_z;
+                if self.player.vel.z > 0.0 {
+                    self.player.vel.z = 0.0;
+                }
+            }
         }
 
         let ground = self.ground_eye_height(
@@ -853,16 +1157,41 @@ impl QuakeE1M1State {
             self.player.pos.z = ground;
             self.player.vel.z = 0.0;
             self.player.grounded = true;
+        } else if self.player.grounded && self.player.pos.z <= ground + QUAKE_STEP_HEIGHT {
+            // Smoothly follow downhill ramps & stairs without floating in air.
+            self.player.pos.z = ground;
+            self.player.vel.z = 0.0;
         } else if self.player.pos.z > ground + QUAKE_STEP_HEIGHT {
             self.player.grounded = false;
+        }
+
+        // View bobbing tied to horizontal ground speed.
+        let ground_speed =
+            (self.player.vel.x * self.player.vel.x + self.player.vel.y * self.player.vel.y).sqrt();
+        if self.player.grounded && ground_speed > 0.004 {
+            self.player.bob_phase = (self.player.bob_phase + ground_speed * 26.0 * dt_scale) % TAU;
+            self.player.bob_amount = (self.player.bob_amount + 0.35 * dt_scale).min(1.0);
+        } else {
+            self.player.bob_amount = (self.player.bob_amount * 0.65f32.powf(dt_scale)).max(0.0);
+            if self.player.bob_amount < 0.01 {
+                self.player.bob_amount = 0.0;
+            }
         }
     }
 
     pub fn update(&mut self) {
+        self.update_dt(0.1);
+    }
+
+    pub fn update_dt(&mut self, dt_secs: f32) {
+        let dt_scale = (dt_secs / 0.1).clamp(0.05, 2.0);
         if self.fire_flash > 0.0 {
-            self.fire_flash = (self.fire_flash - 0.1).max(0.0);
+            self.fire_flash = (self.fire_flash - 0.1 * dt_scale * 4.5).max(0.0);
         }
-        self.apply_physics();
+        if self.weapon_recoil > 0.0 {
+            self.weapon_recoil = (self.weapon_recoil - 0.1 * dt_scale * 3.2).max(0.0);
+        }
+        self.apply_physics(dt_scale);
     }
 
     fn ensure_depth(&mut self, width: u16, height: u16) {
@@ -892,20 +1221,38 @@ impl QuakeE1M1State {
         width: u16,
         height: u16,
         quality: FxQuality,
-        _time: f64,
-        frame: u64,
+        time: f64,
+        _frame: u64,
     ) {
-        if width == 0 || height == 0 {
+        self.render_with_aspect(painter, width, height, quality, time, 1.0);
+    }
+
+    pub fn render_with_aspect(
+        &mut self,
+        painter: &mut Painter,
+        width: u16,
+        height: u16,
+        quality: FxQuality,
+        time: f64,
+        pixel_aspect_y: f32,
+    ) {
+        if width == 0 || height == 0 || matches!(quality, FxQuality::Off) {
             return;
         }
 
-        let stride = match quality {
-            FxQuality::Off => 0,
-            _ => 1,
+        let (stride_x, stride_y): (usize, usize) = match quality {
+            FxQuality::Full => (1, 1),
+            FxQuality::Reduced => (2, 1),
+            FxQuality::Minimal => (2, 2),
+            FxQuality::Off => return,
         };
-        if stride == 0 {
-            return;
-        }
+        let draw_sky = matches!(quality, FxQuality::Full);
+        let far = match quality {
+            FxQuality::Full => 3.5f32,
+            FxQuality::Reduced => 1.55f32,
+            FxQuality::Minimal => 1.05f32,
+            FxQuality::Off => return,
+        };
 
         self.ensure_depth(width, height);
         self.clear_depth();
@@ -914,25 +1261,26 @@ impl QuakeE1M1State {
         let h = height as f32;
         let width_usize = width as usize;
         let center = Vec3::new(w * 0.5, h * 0.5, 0.0);
-        let eye = self.player.pos;
+        let bob_z = self.player.bob_amount * (self.player.bob_phase * 2.0).sin() * 0.0018;
+        let eye = Vec3::new(
+            self.player.pos.x,
+            self.player.pos.y,
+            self.player.pos.z + bob_z,
+        );
 
+        // Right-handed Z-up camera basis: right = (sy, -cy, 0), up = right × forward = +Z at pitch=0.
         let (sy, cy) = self.player.yaw.sin_cos();
         let (sp, cp) = self.player.pitch.sin_cos();
         let forward = Vec3::new(cy * cp, sy * cp, sp).normalized();
-        let right = Vec3::new(-sy, cy, 0.0).normalized();
+        let right = Vec3::new(sy, -cy, 0.0).normalized();
         let up = right.cross(forward).normalized();
 
-        let proj_scale = w.min(h) * 0.9;
+        // ~78° horizontal FOV gives imposing Quake corridor proportions.
+        let proj_x = (w * 0.62).max(h * 0.62);
+        let proj_y = proj_x * pixel_aspect_y.clamp(0.4, 2.0);
         let near = QUAKE_NEAR_PLANE;
-        let far = 8.0f32;
-
-        let tri_step = match quality {
-            FxQuality::Full => 1,
-            FxQuality::Reduced => 2,
-            FxQuality::Minimal => 4,
-            FxQuality::Off => 0,
-        };
-        let edge_stride = if tri_step == 1 { 1 } else { tri_step * 2 };
+        let time_phase = (time * 24.0) as i32;
+        let flash = self.fire_flash;
 
         let edge = |ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32| {
             (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
@@ -947,53 +1295,73 @@ impl QuakeE1M1State {
             *camera = Vec3::new(rel.dot(right), rel.dot(up), rel.dot(forward));
         }
 
-        for (tri_idx, tri) in self.render_tris.iter().enumerate().step_by(tri_step) {
+        // Quake fog tone (warm brownish-umber, readable even in deep corridors).
+        const FOG_R: f32 = 58.0;
+        const FOG_G: f32 = 50.0;
+        const FOG_B: f32 = 44.0;
+
+        for tri in &self.render_tris {
             let cam0 = self.camera_vertices[tri.i0];
             let cam1 = self.camera_vertices[tri.i1];
             let cam2 = self.camera_vertices[tri.i2];
             if cam0.z < near && cam1.z < near && cam2.z < near {
                 continue;
             }
-
-            let n = tri.normal;
-            let w0 = self.world_vertices[tri.i0];
-            let view_dir = (eye - w0).normalized();
-            let facing = n.dot(view_dir);
-            if facing <= 0.02 {
+            if cam0.z > far && cam1.z > far && cam2.z > far {
                 continue;
             }
 
-            let clipped = clip_triangle_near([cam0, cam1, cam2], near);
-            if clipped.len() < 3 {
+            let w0 = self.world_vertices[tri.i0];
+            let view_dir = (eye - w0).normalized();
+            let facing = tri.normal.dot(view_dir);
+            if facing <= 0.01 {
+                continue;
+            }
+
+            let w1 = self.world_vertices[tri.i1];
+            let w2 = self.world_vertices[tri.i2];
+            let clipped = clip_triangle_near_with_world([cam0, cam1, cam2], [w0, w1, w2], near);
+            if clipped.len < 3 {
                 continue;
             }
 
             let diffuse = tri.diffuse;
-            let rim = (1.0 - facing.clamp(0.0, 1.0)).powf(3.0) * 0.5;
-
+            let rim = (1.0 - facing.clamp(0.0, 1.0)).powf(2.5) * 0.25;
             let base = tri.base;
-            let ambient = 0.15f32;
-            let light = (ambient + diffuse * 0.8 + rim).clamp(0.0, 1.5);
+            let surface = tri.surface;
+            let normal = tri.normal;
+            let tri_light = (0.30 + diffuse * 0.72 + rim).clamp(0.25, 1.35);
 
-            let mut draw_tri = |a: Vec3, b: Vec3, c: Vec3| {
-                let sx0 = center.x + (a.x / a.z) * proj_scale;
-                let sy0 = center.y - (a.y / a.z) * proj_scale;
-                let sx1 = center.x + (b.x / b.z) * proj_scale;
-                let sy1 = center.y - (b.y / b.z) * proj_scale;
-                let sx2 = center.x + (c.x / c.z) * proj_scale;
-                let sy2 = center.y - (c.y / c.z) * proj_scale;
+            let mut draw_tri = |a: Vec3, b: Vec3, c: Vec3, wa: Vec3, wb: Vec3, wc: Vec3| {
+                let inv_za = 1.0 / a.z;
+                let inv_zb = 1.0 / b.z;
+                let inv_zc = 1.0 / c.z;
+                let sx0 = center.x + a.x * proj_x * inv_za;
+                let sy0 = center.y - a.y * proj_y * inv_za;
+                let sx1 = center.x + b.x * proj_x * inv_zb;
+                let sy1 = center.y - b.y * proj_y * inv_zb;
+                let sx2 = center.x + c.x * proj_x * inv_zc;
+                let sy2 = center.y - c.y * proj_y * inv_zc;
 
-                let minx = sx0.min(sx1).min(sx2).floor().max(0.0) as i32;
+                let mut minx = sx0.min(sx1).min(sx2).floor().max(0.0) as i32;
                 let maxx = sx0.max(sx1).max(sx2).ceil().min(w - 1.0) as i32;
-                let miny = sy0.min(sy1).min(sy2).floor().max(0.0) as i32;
+                let mut miny = sy0.min(sy1).min(sy2).floor().max(0.0) as i32;
                 let maxy = sy0.max(sy1).max(sy2).ceil().min(h - 1.0) as i32;
+                if stride_x > 1 {
+                    let s = stride_x as i32;
+                    minx = ((minx + s - 1) / s) * s;
+                }
+                if stride_y > 1 {
+                    let s = stride_y as i32;
+                    miny = ((miny + s - 1) / s) * s;
+                }
 
                 if minx > maxx || miny > maxy {
                     return;
                 }
 
                 let area = edge(sx0, sy0, sx1, sy1, sx2, sy2);
-                if area.abs() < 1e-5 {
+                if area.abs() < 1e-4 {
                     return;
                 }
 
@@ -1002,117 +1370,373 @@ impl QuakeE1M1State {
                 let e12_dx = sx2 - sx1;
                 let e20_dy = sy0 - sy2;
                 let e20_dx = sx0 - sx2;
-                let e01_dy = sy1 - sy0;
-                let e01_dx = sx1 - sx0;
-                let stride_usize = stride;
+                let dw0_dx = e12_dy * inv_area * stride_x as f32;
+                let dw1_dx = e20_dy * inv_area * stride_x as f32;
 
-                for py in (miny..=maxy).step_by(stride_usize) {
-                    let fy = py as f32;
+                let wa_z = wa * inv_za;
+                let wb_z = wb * inv_zb;
+                let wc_z = wc * inv_zc;
+
+                for py in (miny..=maxy).step_by(stride_y) {
+                    let fy = py as f32 + 0.5;
                     let row_w0_fy = (fy - sy1) * e12_dx;
                     let row_w1_fy = (fy - sy2) * e20_dx;
-                    let row_w2_fy = (fy - sy0) * e01_dx;
+                    let fx0 = minx as f32 + 0.5;
+                    let mut b0 = ((fx0 - sx1) * e12_dy - row_w0_fy) * inv_area;
+                    let mut b1 = ((fx0 - sx2) * e20_dy - row_w1_fy) * inv_area;
                     let mut entered = false;
 
-                    for px in (minx..=maxx).step_by(stride_usize) {
-                        let fx = px as f32;
-                        let w0e = (fx - sx1) * e12_dy - row_w0_fy;
-                        let w1e = (fx - sx2) * e20_dy - row_w1_fy;
-                        let w2e = (fx - sx0) * e01_dy - row_w2_fy;
-
-                        if (w0e * area) < 0.0 || (w1e * area) < 0.0 || (w2e * area) < 0.0 {
+                    for px in (minx..=maxx).step_by(stride_x) {
+                        let b2 = 1.0 - b0 - b1;
+                        if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
                             if entered {
                                 break;
                             }
+                            b0 += dw0_dx;
+                            b1 += dw1_dx;
                             continue;
                         }
                         entered = true;
 
-                        let b0 = w0e * inv_area;
-                        let b1 = w1e * inv_area;
-                        let b2 = w2e * inv_area;
-                        let z = b0 * a.z + b1 * b.z + b2 * c.z;
+                        // Perspective-correct 1/z depth interpolation
+                        let inv_z = b0 * inv_za + b1 * inv_zb + b2 * inv_zc;
+                        if inv_z <= 0.0 {
+                            b0 += dw0_dx;
+                            b1 += dw1_dx;
+                            continue;
+                        }
+                        let z = 1.0 / inv_z;
+                        if z > far {
+                            b0 += dw0_dx;
+                            b1 += dw1_dx;
+                            continue;
+                        }
 
                         let idx = py as usize * width_usize + px as usize;
                         if z >= self.depth[idx] {
+                            b0 += dw0_dx;
+                            b1 += dw1_dx;
                             continue;
                         }
                         self.depth[idx] = z;
 
-                        let fog = ((z - near) / (far - near)).clamp(0.0, 1.0);
-                        let fade = (1.0 - fog).powf(1.8);
-                        let grain = (((px as u64).wrapping_mul(73856093)
-                            ^ (py as u64).wrapping_mul(19349663)
-                            ^ frame)
-                            & 3) as f32
-                            / 12.0;
-                        let lamp = (1.0 - z / QUAKE_LAMP_RANGE).clamp(0.0, 1.0);
-                        let mut brightness =
-                            (light * fade + lamp * lamp * QUAKE_LAMP_GAIN + grain).clamp(0.0, 1.0);
-                        if self.fire_flash > 0.0 {
-                            brightness = (brightness + self.fire_flash * 0.4).min(1.3);
-                        }
+                        // Perspective-correct world coordinate for crisp stone/metal texturing
+                        let wpos = Vec3::new(
+                            (b0 * wa_z.x + b1 * wb_z.x + b2 * wc_z.x) * z,
+                            (b0 * wa_z.y + b1 * wb_z.y + b2 * wc_z.y) * z,
+                            (b0 * wa_z.z + b1 * wb_z.z + b2 * wc_z.z) * z,
+                        );
+                        let (tex_rgb, emissive) =
+                            sample_e1m1_material(surface, base, normal, wpos, time_phase);
 
-                        let r = (base.r() as f32 * brightness) as u8;
-                        let g = (base.g() as f32 * brightness) as u8;
-                        let b = (base.b() as f32 * brightness) as u8;
-                        painter
-                            .point_colored_sparse_at_index_in_bounds(idx, PackedRgba::rgb(r, g, b));
+                        let color = if emissive {
+                            let fog = ((z - near) / (far - near)).clamp(0.0, 0.45);
+                            let inv_fog = 1.0 - fog;
+                            PackedRgba::rgb(
+                                (tex_rgb[0] as f32 * inv_fog + FOG_R * fog) as u8,
+                                (tex_rgb[1] as f32 * inv_fog + FOG_G * fog) as u8,
+                                (tex_rgb[2] as f32 * inv_fog + FOG_B * fog) as u8,
+                            )
+                        } else {
+                            let fog = ((z - near) / (far - near)).clamp(0.0, 0.82);
+                            let fade = (1.0 - fog).powf(1.2);
+                            let lamp = (1.0 - z / QUAKE_LAMP_RANGE).clamp(0.0, 1.0);
+                            let flash_light = flash * (1.0 / (1.0 + z * 5.0)) * 0.55;
+                            let brightness =
+                                (tri_light * fade + lamp * lamp * QUAKE_LAMP_GAIN + flash_light)
+                                    .clamp(0.28, 1.38);
+                            let lit_r = (tex_rgb[0] as f32 * brightness).min(255.0);
+                            let lit_g = (tex_rgb[1] as f32 * brightness).min(255.0);
+                            let lit_b = (tex_rgb[2] as f32 * brightness).min(255.0);
+                            let fog_blend = fog * 0.65;
+                            let inv_fb = 1.0 - fog_blend;
+                            PackedRgba::rgb(
+                                (lit_r * inv_fb + FOG_R * fog_blend) as u8,
+                                (lit_g * inv_fb + FOG_G * fog_blend) as u8,
+                                (lit_b * inv_fb + FOG_B * fog_blend) as u8,
+                            )
+                        };
+
+                        painter.point_colored_sparse_at_index_in_bounds(idx, color);
+                        b0 += dw0_dx;
+                        b1 += dw1_dx;
                     }
-                }
-
-                if tri_idx % edge_stride == 0 {
-                    let edge_boost = (light + 0.4).clamp(0.0, 1.4);
-                    let er = (base.r() as f32 * edge_boost).min(255.0) as u8;
-                    let eg = (base.g() as f32 * edge_boost).min(255.0) as u8;
-                    let eb = (base.b() as f32 * edge_boost).min(255.0) as u8;
-                    let edge_color = PackedRgba::rgb(er, eg, eb);
-
-                    painter.line_colored(
-                        sx0 as i32,
-                        sy0 as i32,
-                        sx1 as i32,
-                        sy1 as i32,
-                        Some(edge_color),
-                    );
-                    painter.line_colored(
-                        sx1 as i32,
-                        sy1 as i32,
-                        sx2 as i32,
-                        sy2 as i32,
-                        Some(edge_color),
-                    );
-                    painter.line_colored(
-                        sx2 as i32,
-                        sy2 as i32,
-                        sx0 as i32,
-                        sy0 as i32,
-                        Some(edge_color),
-                    );
                 }
             };
 
-            let clipped = clipped.as_slice();
-            if clipped.len() == 3 {
-                draw_tri(clipped[0], clipped[1], clipped[2]);
+            if clipped.len == 3 {
+                draw_tri(
+                    clipped.cam[0],
+                    clipped.cam[1],
+                    clipped.cam[2],
+                    clipped.world[0],
+                    clipped.world[1],
+                    clipped.world[2],
+                );
             } else {
-                for i in 1..(clipped.len() - 1) {
-                    draw_tri(clipped[0], clipped[i], clipped[i + 1]);
+                for i in 1..(clipped.len - 1) {
+                    draw_tri(
+                        clipped.cam[0],
+                        clipped.cam[i],
+                        clipped.cam[i + 1],
+                        clipped.world[0],
+                        clipped.world[i],
+                        clipped.world[i + 1],
+                    );
                 }
             }
         }
 
+        // Fill open-sky courtyard openings with Quake's scrolling stormy dusk sky (Full quality).
+        if draw_sky {
+            let horizon_y = (h * 0.5 + self.player.pitch.tan() * proj_y).clamp(0.0, h) as usize;
+            let yaw_pan = (self.player.yaw * 180.0 / std::f32::consts::PI) as i32;
+            for py in 0..usize::from(height) {
+                let row_off = py * width_usize;
+                let above_horizon = py <= horizon_y;
+                let sky_t = if above_horizon {
+                    py as f32 / horizon_y.max(1) as f32
+                } else {
+                    1.0
+                };
+                for px in 0..width_usize {
+                    let idx = row_off + px;
+                    if self.depth[idx].is_finite() {
+                        continue;
+                    }
+                    let color = if above_horizon {
+                        let cloud = quake_hash(
+                            (px as i32 + yaw_pan + time_phase) >> 3,
+                            (py as i32 + (time_phase >> 2)) >> 2,
+                        ) as f32
+                            / 255.0;
+                        let r = (66.0 + 42.0 * sky_t + 26.0 * cloud).min(155.0) as u8;
+                        let g = (52.0 + 30.0 * sky_t + 18.0 * cloud).min(125.0) as u8;
+                        let b = (56.0 + 18.0 * sky_t + 22.0 * cloud).min(120.0) as u8;
+                        PackedRgba::rgb(r, g, b)
+                    } else {
+                        PackedRgba::rgb(58, 50, 44)
+                    };
+                    painter.point_colored_sparse_at_index_in_bounds(idx, color);
+                }
+            }
+        }
+
+        // Draw weapon viewmodel, firing tracer, crosshair, and optional radar minimap.
+        self.draw_weapon_and_tracer(painter, width, height);
+        if self.show_minimap {
+            self.draw_minimap(painter, width, height);
+        }
+
         let cx = (width / 2) as i32;
         let cy = (height / 2) as i32;
-        let flash = self.fire_flash;
-        let cross_r = (200.0 + flash * 55.0).min(255.0) as u8;
-        let cross_g = (240.0 - flash * 100.0).max(0.0) as u8;
+        let cross_r = (215.0 + flash * 40.0).min(255.0) as u8;
+        let cross_g = (235.0 - flash * 90.0).max(0.0) as u8;
         let cross = PackedRgba::rgb(cross_r, cross_g, cross_g);
 
         painter.line_colored(cx - 4, cy, cx - 2, cy, Some(cross));
         painter.line_colored(cx + 2, cy, cx + 4, cy, Some(cross));
         painter.line_colored(cx, cy - 4, cx, cy - 2, Some(cross));
         painter.line_colored(cx, cy + 2, cx, cy + 4, Some(cross));
-        painter.point_colored(cx, cy, PackedRgba::rgb(255, 50, 50));
+        painter.point_colored(cx, cy, PackedRgba::rgb(255, 70, 55));
+    }
+
+    fn draw_weapon_and_tracer(&self, painter: &mut Painter, width: u16, height: u16) {
+        let w = i32::from(width);
+        let h = i32::from(height);
+        if w < 24 || h < 18 {
+            return;
+        }
+
+        let bob_x = (self.player.bob_phase.cos() * self.player.bob_amount * (w as f32 * 0.015))
+            .round() as i32;
+        let bob_y = ((self.player.bob_phase * 2.0).sin().abs()
+            * self.player.bob_amount
+            * (h as f32 * 0.025))
+            .round() as i32;
+        let recoil_y = (self.weapon_recoil * (h as f32 * 0.10)).round() as i32;
+
+        let cx = w / 2 + bob_x;
+        let base_y = h + bob_y + recoil_y;
+        let gun_h = (h as f32 * 0.27).max(6.0) as i32;
+        let gun_w = (w as f32 * 0.13).max(6.0) as i32;
+        let top_y = (base_y - gun_h).max(h / 2 + 2);
+
+        // Glowing tracer bolt + muzzle flash star when firing
+        if self.fire_flash > 0.15 {
+            let muzzle_y = top_y.saturating_sub(1);
+            let target_x = w / 2;
+            let target_y = h / 2;
+            let bolt_color = match self.weapon {
+                2 => PackedRgba::rgb(255, 130, 45),
+                1 => PackedRgba::rgb(255, 230, 120),
+                _ => PackedRgba::rgb(255, 200, 85),
+            };
+            painter.line_colored(cx, muzzle_y, target_x, target_y, Some(bolt_color));
+            let flash_r = ((w as f32 * 0.05) * self.fire_flash).max(2.0) as i32;
+            let core = PackedRgba::rgb(255, 248, 195);
+            let glow = PackedRgba::rgb(255, 155, 42);
+            painter.line_colored(cx - flash_r, muzzle_y, cx + flash_r, muzzle_y, Some(glow));
+            painter.line_colored(
+                cx,
+                muzzle_y - flash_r,
+                cx,
+                muzzle_y + flash_r / 2,
+                Some(glow),
+            );
+            painter.point_colored(cx, muzzle_y, core);
+            painter.point_colored(target_x, target_y, core);
+        }
+
+        let dark_steel = PackedRgba::rgb(54, 52, 50);
+        let mid_steel = PackedRgba::rgb(104, 98, 92);
+        let hi_steel = PackedRgba::rgb(154, 146, 134);
+        let bronze = PackedRgba::rgb(156, 112, 62);
+        let wood = PackedRgba::rgb(112, 72, 42);
+
+        for y in top_y..base_y.min(h) {
+            let t = (y - top_y) as f32 / gun_h.max(1) as f32;
+            match self.weapon {
+                1 => {
+                    // Quake Twin Nailgun
+                    let sep = (gun_w / 4).max(2);
+                    let bw = (gun_w / 4).max(2);
+                    for side in [-1, 1] {
+                        let bx = cx + side * sep;
+                        for x in (bx - bw / 2)..=(bx + bw / 2) {
+                            let col = if (y & 1) == 0 && (x - bx).abs() == 0 {
+                                bronze
+                            } else if x == bx - bw / 2 {
+                                hi_steel
+                            } else {
+                                mid_steel
+                            };
+                            painter.point_colored(x, y, col);
+                        }
+                    }
+                    if t > 0.55 {
+                        let hw = (gun_w as f32 * (0.45 + 0.4 * t)) as i32;
+                        for x in (cx - hw)..=(cx + hw) {
+                            painter.point_colored(
+                                x,
+                                y,
+                                if (x - cx).abs() < 2 {
+                                    bronze
+                                } else {
+                                    dark_steel
+                                },
+                            );
+                        }
+                    }
+                }
+                2 => {
+                    // Quake Rocket Launcher
+                    let hw = (gun_w as f32 * (0.35 + 0.45 * t)).max(2.0) as i32;
+                    for x in (cx - hw)..=(cx + hw) {
+                        let col = if y <= top_y + 1 && (x - cx).abs() <= hw / 2 {
+                            PackedRgba::rgb(215, 78, 42)
+                        } else if x == cx - hw || x == cx + hw {
+                            dark_steel
+                        } else if (x - cx) < -hw / 3 {
+                            hi_steel
+                        } else if (t - 0.5).abs() < 0.08 {
+                            bronze
+                        } else {
+                            mid_steel
+                        };
+                        painter.point_colored(x, y, col);
+                    }
+                }
+                _ => {
+                    // Quake Classic Double-Barrel Shotgun
+                    let hw = (gun_w as f32 * (0.28 + 0.52 * t)).max(2.0) as i32;
+                    for x in (cx - hw)..=(cx + hw) {
+                        let col = if t > 0.72 {
+                            if (x - cx).abs() < hw / 3 {
+                                bronze
+                            } else {
+                                wood
+                            }
+                        } else if x == cx || x == cx - hw || x == cx + hw {
+                            dark_steel
+                        } else if (x - cx).abs() == (hw / 2).max(1) {
+                            hi_steel
+                        } else {
+                            mid_steel
+                        };
+                        painter.point_colored(x, y, col);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_minimap(&self, painter: &mut Painter, width: u16, height: u16) {
+        let w = i32::from(width);
+        let h = i32::from(height);
+        let size = (w.min(h) / 3).clamp(18, 44);
+        let margin = 3;
+        let ox = w - size - margin;
+        let oy = margin;
+        if ox < 0 || oy + size >= h {
+            return;
+        }
+
+        let bg = PackedRgba::rgb(26, 22, 20);
+        let border = PackedRgba::rgb(130, 102, 72);
+        for y in oy..=(oy + size) {
+            for x in ox..=(ox + size) {
+                let col = if x == ox || x == ox + size || y == oy || y == oy + size {
+                    border
+                } else {
+                    bg
+                };
+                painter.point_colored(x, y, col);
+            }
+        }
+
+        let radius = 0.28f32;
+        let scale = (size as f32 * 0.45) / radius;
+        let map_cx = ox + size / 2;
+        let map_cy = oy + size / 2;
+        let px = self.player.pos.x;
+        let py = self.player.pos.y;
+        let feet_z = self.player.pos.z - QUAKE_EYE_HEIGHT;
+        let wall_col = PackedRgba::rgb(168, 146, 114);
+
+        for idx in self.wall_grid.near(px, py, radius) {
+            let seg = &self.wall_segments[idx as usize];
+            if seg.z_max <= feet_z || seg.z_min >= feet_z + QUAKE_BODY_HEIGHT * 2.5 {
+                continue;
+            }
+            let sx1 = map_cx + ((seg.x1 - px) * scale) as i32;
+            let sy1 = map_cy - ((seg.y1 - py) * scale) as i32;
+            let sx2 = map_cx + ((seg.x2 - px) * scale) as i32;
+            let sy2 = map_cy - ((seg.y2 - py) * scale) as i32;
+            if (sx1 > ox && sx1 < ox + size && sy1 > oy && sy1 < oy + size)
+                || (sx2 > ox && sx2 < ox + size && sy2 > oy && sy2 < oy + size)
+            {
+                painter.line_colored(
+                    sx1.clamp(ox + 1, ox + size - 1),
+                    sy1.clamp(oy + 1, oy + size - 1),
+                    sx2.clamp(ox + 1, ox + size - 1),
+                    sy2.clamp(oy + 1, oy + size - 1),
+                    Some(wall_col),
+                );
+            }
+        }
+
+        let (sy, cy) = self.player.yaw.sin_cos();
+        let dir_x = (map_cx as f32 + cy * 5.0) as i32;
+        let dir_y = (map_cy as f32 - sy * 5.0) as i32;
+        painter.line_colored(
+            map_cx,
+            map_cy,
+            dir_x.clamp(ox + 1, ox + size - 1),
+            dir_y.clamp(oy + 1, oy + size - 1),
+            Some(PackedRgba::rgb(255, 225, 80)),
+        );
+        painter.point_colored(map_cx, map_cy, PackedRgba::rgb(255, 80, 60));
     }
 }
 
@@ -1120,9 +1744,17 @@ impl QuakeE1M1State {
 pub struct QuakeEasterEggScreen {
     quake: RefCell<QuakeE1M1State>,
     painter: RefCell<Painter>,
+    render_mode: Mode,
     quality: FxQuality,
     tick_count: u64,
     time: f64,
+    tick_interval_ms: u64,
+    seen_key_release: bool,
+    explicit_key_release: bool,
+    hold_fwd_ttl: f32,
+    hold_side_ttl: f32,
+    last_mouse: Option<(u16, u16)>,
+    dragged_since_down: bool,
 }
 
 impl Default for QuakeEasterEggScreen {
@@ -1135,11 +1767,29 @@ impl QuakeEasterEggScreen {
     pub fn new() -> Self {
         Self {
             quake: RefCell::new(QuakeE1M1State::default()),
-            painter: RefCell::new(Painter::new(0, 0, Mode::Braille)),
-            quality: FxQuality::Reduced,
+            painter: RefCell::new(Painter::new(0, 0, Mode::HalfBlock)),
+            render_mode: Mode::HalfBlock,
+            quality: FxQuality::Full,
             tick_count: 0,
             time: 0.0,
+            tick_interval_ms: 16,
+            seen_key_release: false,
+            explicit_key_release: false,
+            hold_fwd_ttl: 0.0,
+            hold_side_ttl: 0.0,
+            last_mouse: None,
+            dragged_since_down: false,
         }
+    }
+
+    pub fn set_tick_interval_ms(&mut self, ms: u64) {
+        self.tick_interval_ms = ms.max(1);
+    }
+
+    /// Inform the screen whether an external driver (such as the guided tour)
+    /// guarantees explicit `KeyEventKind::Release` events.
+    pub fn set_explicit_key_release(&mut self, enabled: bool) {
+        self.explicit_key_release = enabled;
     }
 
     fn cycle_quality(&mut self) {
@@ -1150,12 +1800,15 @@ impl QuakeEasterEggScreen {
         };
     }
 
+    fn cycle_render_mode(&mut self) {
+        self.render_mode = match self.render_mode {
+            Mode::HalfBlock => Mode::Block,
+            Mode::Block => Mode::Braille,
+            Mode::Braille => Mode::HalfBlock,
+        };
+    }
+
     /// Where the player is standing and which way they face: `(x, y, yaw)`.
-    ///
-    /// Movement is latched on key-down, so a driver that presses and releases
-    /// `w` in the same instant renders a perfectly good frame and never moves.
-    /// Only the pose tells those two apart - and it is also how a driver can
-    /// tell "walked into a wall and stopped" from "still showing the level".
     pub fn camera_pose(&self) -> (f32, f32, f32) {
         let state = self.quake.borrow();
         (state.player.pos.x, state.player.pos.y, state.player.yaw)
@@ -1169,6 +1822,21 @@ impl QuakeEasterEggScreen {
             FxQuality::Off => "Off",
         }
     }
+
+    fn render_mode_label(&self) -> &'static str {
+        match self.render_mode {
+            Mode::HalfBlock => "HalfBlock",
+            Mode::Block => "Block",
+            Mode::Braille => "Braille",
+        }
+    }
+
+    fn pixel_aspect_y(&self) -> f32 {
+        match self.render_mode {
+            Mode::Block => 0.5,
+            Mode::HalfBlock | Mode::Braille => 1.0,
+        }
+    }
 }
 
 impl Screen for QuakeEasterEggScreen {
@@ -1177,9 +1845,37 @@ impl Screen for QuakeEasterEggScreen {
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
         if let Event::Mouse(mouse) = event {
             match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => self.quake.borrow_mut().fire(),
-                MouseEventKind::ScrollUp => self.quake.borrow_mut().look(0.0, -0.06),
-                MouseEventKind::ScrollDown => self.quake.borrow_mut().look(0.0, 0.06),
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => {
+                    self.last_mouse = Some((mouse.x, mouse.y));
+                    self.dragged_since_down = false;
+                }
+                MouseEventKind::Drag(_) => {
+                    if let Some((lx, ly)) = self.last_mouse {
+                        let dx = i32::from(mouse.x) - i32::from(lx);
+                        let dy = i32::from(mouse.y) - i32::from(ly);
+                        if dx != 0 || dy != 0 {
+                            self.dragged_since_down = true;
+                            // Drag right turns right (-yaw); drag down looks down (-pitch).
+                            self.quake
+                                .borrow_mut()
+                                .look(-(dx as f32) * 0.045, -(dy as f32) * 0.032);
+                        }
+                    }
+                    self.last_mouse = Some((mouse.x, mouse.y));
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if !self.dragged_since_down {
+                        self.quake.borrow_mut().fire();
+                    }
+                    self.last_mouse = None;
+                    self.dragged_since_down = false;
+                }
+                MouseEventKind::Up(_) => {
+                    self.last_mouse = None;
+                    self.dragged_since_down = false;
+                }
+                MouseEventKind::ScrollUp => self.quake.borrow_mut().look(0.0, 0.06),
+                MouseEventKind::ScrollDown => self.quake.borrow_mut().look(0.0, -0.06),
                 _ => {}
             }
             return Cmd::None;
@@ -1188,33 +1884,57 @@ impl Screen for QuakeEasterEggScreen {
         if let Event::Key(key) = event {
             match key.kind {
                 KeyEventKind::Press | KeyEventKind::Repeat => match key.code {
-                    KeyCode::Char('w') | KeyCode::Up => self.quake.borrow_mut().set_move_fwd(1.0),
-                    KeyCode::Char('s') | KeyCode::Down => {
-                        self.quake.borrow_mut().set_move_fwd(-1.0)
+                    KeyCode::Char('w' | 'W') | KeyCode::Up => {
+                        self.quake.borrow_mut().set_move_fwd(1.0);
+                        self.hold_fwd_ttl = QUAKE_HOLD_DECAY_SECS;
                     }
-                    KeyCode::Char('a') => self.quake.borrow_mut().set_move_side(-1.0),
-                    KeyCode::Char('d') => self.quake.borrow_mut().set_move_side(1.0),
-                    KeyCode::Left => self.quake.borrow_mut().look(-0.11, 0.0),
-                    KeyCode::Right => self.quake.borrow_mut().look(0.11, 0.0),
-                    KeyCode::Char('j') => self.quake.borrow_mut().look(0.0, 0.07),
-                    KeyCode::Char('k') => self.quake.borrow_mut().look(0.0, -0.07),
+                    KeyCode::Char('s' | 'S') | KeyCode::Down => {
+                        self.quake.borrow_mut().set_move_fwd(-1.0);
+                        self.hold_fwd_ttl = QUAKE_HOLD_DECAY_SECS;
+                    }
+                    KeyCode::Char('a' | 'A') => {
+                        self.quake.borrow_mut().set_move_side(-1.0);
+                        self.hold_side_ttl = QUAKE_HOLD_DECAY_SECS;
+                    }
+                    KeyCode::Char('d' | 'D') => {
+                        self.quake.borrow_mut().set_move_side(1.0);
+                        self.hold_side_ttl = QUAKE_HOLD_DECAY_SECS;
+                    }
+                    // Left turns left (+yaw), Right turns right (-yaw) in right-handed Z-up.
+                    KeyCode::Left => self.quake.borrow_mut().look(0.11, 0.0),
+                    KeyCode::Right => self.quake.borrow_mut().look(-0.11, 0.0),
+                    // k looks up (+pitch), j looks down (-pitch).
+                    KeyCode::Char('k' | 'K') => self.quake.borrow_mut().look(0.0, 0.07),
+                    KeyCode::Char('j' | 'J') => self.quake.borrow_mut().look(0.0, -0.07),
                     KeyCode::Char(' ') => self.quake.borrow_mut().jump(),
-                    KeyCode::Char('f') => self.quake.borrow_mut().fire(),
-                    KeyCode::Char('v') => self.cycle_quality(),
-                    // Respawn, not rebuild: the level mesh costs 14k triangles
-                    // of setup and has not changed.
-                    KeyCode::Char('r') => self.quake.borrow_mut().respawn(),
-                    _ => {}
-                },
-                KeyEventKind::Release => match key.code {
-                    KeyCode::Char('w') | KeyCode::Char('s') | KeyCode::Up | KeyCode::Down => {
-                        self.quake.borrow_mut().set_move_fwd(0.0)
-                    }
-                    KeyCode::Char('a') | KeyCode::Char('d') => {
-                        self.quake.borrow_mut().set_move_side(0.0)
+                    KeyCode::Char('f' | 'F') | KeyCode::Enter => self.quake.borrow_mut().fire(),
+                    KeyCode::Char('1') => self.quake.borrow_mut().set_weapon(0),
+                    KeyCode::Char('2') => self.quake.borrow_mut().set_weapon(1),
+                    KeyCode::Char('3') => self.quake.borrow_mut().set_weapon(2),
+                    KeyCode::Char('m' | 'M') => self.quake.borrow_mut().toggle_minimap(),
+                    KeyCode::Char('b' | 'B') => self.cycle_render_mode(),
+                    KeyCode::Char('v' | 'V') => self.cycle_quality(),
+                    KeyCode::Char('r' | 'R') => {
+                        self.quake.borrow_mut().respawn();
+                        self.hold_fwd_ttl = 0.0;
+                        self.hold_side_ttl = 0.0;
                     }
                     _ => {}
                 },
+                KeyEventKind::Release => {
+                    self.seen_key_release = true;
+                    match key.code {
+                        KeyCode::Char('w' | 'W' | 's' | 'S') | KeyCode::Up | KeyCode::Down => {
+                            self.quake.borrow_mut().set_move_fwd(0.0);
+                            self.hold_fwd_ttl = 0.0;
+                        }
+                        KeyCode::Char('a' | 'A' | 'd' | 'D') => {
+                            self.quake.borrow_mut().set_move_side(0.0);
+                            self.hold_side_ttl = 0.0;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -1222,9 +1942,28 @@ impl Screen for QuakeEasterEggScreen {
     }
 
     fn tick(&mut self, tick_count: u64) {
+        let dt_secs = self.tick_interval_ms as f32 / 1000.0;
         self.tick_count = tick_count;
-        self.time = tick_count as f64 * 0.1;
-        self.quake.borrow_mut().update();
+        self.time += f64::from(dt_secs);
+
+        // On terminals without key-release events, gently expire latched movement
+        // shortly after the last Press/Repeat so the player never runs forever.
+        if !self.seen_key_release && !self.explicit_key_release {
+            if self.hold_fwd_ttl > 0.0 {
+                self.hold_fwd_ttl = (self.hold_fwd_ttl - dt_secs).max(0.0);
+                if self.hold_fwd_ttl == 0.0 {
+                    self.quake.borrow_mut().set_move_fwd(0.0);
+                }
+            }
+            if self.hold_side_ttl > 0.0 {
+                self.hold_side_ttl = (self.hold_side_ttl - dt_secs).max(0.0);
+                if self.hold_side_ttl == 0.0 {
+                    self.quake.borrow_mut().set_move_side(0.0);
+                }
+            }
+        }
+
+        self.quake.borrow_mut().update_dt(dt_secs);
     }
 
     fn view(&self, frame: &mut Frame, area: Rect) {
@@ -1248,39 +1987,43 @@ impl Screen for QuakeEasterEggScreen {
             .split(area);
 
         let header = format!(
-            "WASD move · Arrows look · Space jump · F fire · V quality [{}] · R reset",
-            self.quality_label()
+            "WASD · ←/→ look · Space jump · F fire · 1-3 gun · B[{}] · M map · R",
+            self.render_mode_label()
         );
         Paragraph::new(header)
             .style(Style::new().fg(theme::fg::SECONDARY).attrs(StyleFlags::DIM))
             .render(rows[0], frame);
 
         let mut painter = self.painter.borrow_mut();
-        painter.ensure_for_area(rows[1], Mode::Braille);
+        painter.ensure_for_area(rows[1], self.render_mode);
         painter.clear();
         let (pw, ph) = painter.size();
-        self.quake.borrow_mut().render(
+        self.quake.borrow_mut().render_with_aspect(
             &mut painter,
             pw,
             ph,
             self.quality,
             self.time,
-            self.tick_count,
+            self.pixel_aspect_y(),
         );
         Canvas::from_painter_ref(&painter).render(rows[1], frame);
 
-        let player = self.quake.borrow();
+        let state = self.quake.borrow();
+        let map_tag = if state.show_minimap { "ON" } else { "OFF" };
         let status = format!(
-            "pos=({:.2},{:.2},{:.2}) yaw={:.2} pitch={:.2} quality={}",
-            player.player.pos.x,
-            player.player.pos.y,
-            player.player.pos.z,
-            player.player.yaw,
-            player.player.pitch,
-            self.quality_label()
+            " QUAKE E1M1 │ {} ({:02}) │ pos=({:.2},{:.2},{:.2}) yaw={:.0}° │ mode={} │ qual={} │ map={}",
+            state.weapon_name(),
+            state.ammo,
+            state.player.pos.x,
+            state.player.pos.y,
+            state.player.pos.z,
+            state.player.yaw.to_degrees(),
+            self.render_mode_label(),
+            self.quality_label(),
+            map_tag
         );
         Paragraph::new(status)
-            .style(theme::muted())
+            .style(Style::new().fg(PackedRgba::rgb(225, 190, 125)).bold())
             .render(rows[2], frame);
     }
 
@@ -1288,14 +2031,14 @@ impl Screen for QuakeEasterEggScreen {
         vec![
             HelpEntry {
                 key: "W/A/S/D",
-                action: "Move",
+                action: "Move / strafe",
             },
             HelpEntry {
-                key: "←/→",
+                key: "←/→ / Drag",
                 action: "Look yaw",
             },
             HelpEntry {
-                key: "j/k",
+                key: "j/k / Wheel",
                 action: "Look pitch",
             },
             HelpEntry {
@@ -1303,8 +2046,20 @@ impl Screen for QuakeEasterEggScreen {
                 action: "Jump",
             },
             HelpEntry {
-                key: "f",
-                action: "Fire flash",
+                key: "f / Click",
+                action: "Fire weapon",
+            },
+            HelpEntry {
+                key: "1/2/3",
+                action: "Switch weapon",
+            },
+            HelpEntry {
+                key: "b",
+                action: "Cycle render mode",
+            },
+            HelpEntry {
+                key: "m",
+                action: "Toggle minimap",
             },
             HelpEntry {
                 key: "v",
@@ -1312,9 +2067,33 @@ impl Screen for QuakeEasterEggScreen {
             },
             HelpEntry {
                 key: "r",
-                action: "Reset run",
+                action: "Respawn",
             },
         ]
+    }
+
+    fn consumes_key(&self, key: char) -> bool {
+        matches!(
+            key,
+            'a' | 'A'
+                | 'b'
+                | 'B'
+                | 'f'
+                | 'F'
+                | 'j'
+                | 'J'
+                | 'k'
+                | 'K'
+                | 'm'
+                | 'M'
+                | 'r'
+                | 'R'
+                | 'v'
+                | 'V'
+                | '1'
+                | '2'
+                | '3'
+        )
     }
 
     fn title(&self) -> &'static str {
@@ -2086,15 +2865,15 @@ mod tests {
 
     #[test]
     fn a_wall_at_arms_length_is_lit_by_the_player() {
-        // Pressed against a wall, the whole view is that wall - one collision
-        // radius away. The scene's single fixed light leaves such a face at
-        // ambient, which is very nearly black, so the camera carries its own
-        // light. Without it the player walks up to a wall and the screen goes
-        // dark, which reads exactly like a crash.
+        // Walk from the Z-up spawn straight into a wall until blocked, then
+        // verify the wall fills the view within lamp range and receives strong
+        // headlamp illumination.
         let mut state = QuakeE1M1State::default();
-        state.player.pos = Vec3::new(-0.42, 0.08, -0.91);
-        state.player.yaw = std::f32::consts::PI;
-        let mut painter = Painter::new(160, 80, Mode::Braille);
+        state.set_move_fwd(1.0);
+        for _ in 0..80 {
+            state.update();
+        }
+        let mut painter = Painter::new(160, 80, Mode::HalfBlock);
         state.render(&mut painter, 160, 80, FxQuality::Full, 0.0, 0);
 
         let (pw, ph) = painter.size();
@@ -2117,6 +2896,36 @@ mod tests {
             lamp * lamp * QUAKE_LAMP_GAIN > 0.25,
             "the player's light adds only {} at {nearest} away",
             lamp * lamp * QUAKE_LAMP_GAIN
+        );
+    }
+
+    #[test]
+    fn level_is_oriented_z_up_and_non_kitty_hold_decays() {
+        let state = QuakeE1M1State::default();
+        let span_y = state.bounds_max.y - state.bounds_min.y;
+        let span_z = state.bounds_max.z - state.bounds_min.z;
+        assert!(
+            span_z < span_y * 0.5,
+            "E1M1 must be Z-up (vertical span {span_z:.3} < horizontal length {span_y:.3})"
+        );
+        assert!(
+            !state.ceiling_tris.is_empty(),
+            "Z-up E1M1 must classify real ceiling triangles"
+        );
+
+        // Verify non-Kitty terminals (Press without Release) auto-decay movement
+        // cleanly instead of walking infinitely.
+        let mut screen = QuakeEasterEggScreen::new();
+        let _ = screen.update(&Event::Key(ftui_core::event::KeyEvent::new(KeyCode::Char(
+            'w',
+        ))));
+        for t in 0..40 {
+            screen.tick(t);
+        }
+        assert_eq!(
+            screen.quake.borrow().move_fwd,
+            0.0,
+            "latched movement must auto-release on terminals without KeyEventKind::Release"
         );
     }
 

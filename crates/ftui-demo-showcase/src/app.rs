@@ -3392,12 +3392,13 @@ impl AppModel {
         if let Some(override_ms) = self.deterministic_tick_ms {
             return override_ms.max(1);
         }
-        // The effects screen animates at 60fps, tour or no tour. Checking the
-        // tour first pinned the most visual screen in the demo to a sixth of
-        // its frame rate for the whole of its two steps - with "10.0 FPS"
-        // printed across its own header. The storyboard advances by whatever
-        // the tick is, so a finer tick only makes its timing more precise.
-        if matches!(self.display_screen(), ScreenId::VisualEffects) {
+        // The effects and Quake screens animate at 60fps, tour or no tour.
+        // The storyboard advances by whatever the tick is, so a finer tick
+        // only makes its timing more precise.
+        if matches!(
+            self.display_screen(),
+            ScreenId::VisualEffects | ScreenId::QuakeEasterEgg
+        ) {
             return 16;
         }
         100
@@ -4391,6 +4392,12 @@ impl AppModel {
                 }
                 self.record_tick_timing();
                 if !self.a11y.reduced_motion {
+                    if self.display_screen() == ScreenId::QuakeEasterEgg {
+                        self.screens.quake_easter_egg.set_tick_interval_ms(tick_ms);
+                        self.screens
+                            .quake_easter_egg
+                            .set_explicit_key_release(self.tour.is_active());
+                    }
                     self.screens.tick(self.display_screen(), self.tick_count);
                     if self.sinkhorn_morph_enabled {
                         let mut slot = self.sinkhorn_transition.borrow_mut();
@@ -5039,9 +5046,11 @@ impl Model for AppModel {
                 screen,
                 ScreenId::MousePlayground
                     | ScreenId::LayoutLab
+                    | ScreenId::LayoutInspector
                     | ScreenId::KanbanBoard
                     | ScreenId::SnapshotPlayer
                     | ScreenId::VisualEffects
+                    | ScreenId::QuakeEasterEgg
             );
         if can_navigate {
             match gesture {
@@ -9690,7 +9699,8 @@ mod tests {
             let before = app.screens.quake_easter_egg.camera_pose();
 
             // Run the step out, however many ticks that takes at this speed.
-            let ticks = ((7200.0 / speed) / 100.0).ceil() as usize;
+            let tick_ms = app.tick_interval_ms() as f64;
+            let ticks = ((7200.0 / speed) / tick_ms).ceil() as usize;
             for _ in 0..ticks {
                 pump(&mut app, AppMsg::Tick);
             }
@@ -9718,7 +9728,10 @@ mod tests {
         let mut frame = Frame::new(120, 40, &mut pool);
         app.view(&mut frame);
         app.start_tour(quake_index, 1.0);
-        for _ in 0..10 {
+        let tick_ms = app.tick_interval_ms().max(1);
+        let into_hold_ticks = (1000 / tick_ms).max(1) as usize;
+        let coast_ticks = (1500 / tick_ms).max(1) as usize;
+        for _ in 0..into_hold_ticks {
             pump(&mut app, AppMsg::Tick);
         }
         assert!(app.tour.is_holding(), "expected to interrupt a held key");
@@ -9729,11 +9742,11 @@ mod tests {
         );
         assert!(!app.tour.is_holding(), "the skip left a key down");
 
-        for _ in 0..15 {
+        for _ in 0..coast_ticks {
             pump(&mut app, AppMsg::Tick);
         }
         let before = app.screens.quake_easter_egg.camera_pose();
-        for _ in 0..15 {
+        for _ in 0..coast_ticks {
             pump(&mut app, AppMsg::Tick);
         }
         let after = app.screens.quake_easter_egg.camera_pose();
@@ -9758,7 +9771,10 @@ mod tests {
         let mut frame = Frame::new(120, 40, &mut pool);
         app.view(&mut frame);
         app.start_tour(quake_index, 1.0);
-        for _ in 0..10 {
+        let tick_ms = app.tick_interval_ms().max(1);
+        let into_hold_ticks = (1000 / tick_ms).max(1) as usize;
+        let coast_ticks = (1500 / tick_ms).max(1) as usize;
+        for _ in 0..into_hold_ticks {
             pump(&mut app, AppMsg::Tick);
         }
         assert!(app.tour.is_holding(), "expected to interrupt a held key");
@@ -9766,11 +9782,11 @@ mod tests {
         app.stop_tour(false, "test");
         app.current_screen = ScreenId::QuakeEasterEgg;
         // Let any momentum bleed off, then watch.
-        for _ in 0..15 {
+        for _ in 0..coast_ticks {
             pump(&mut app, AppMsg::Tick);
         }
         let before = app.screens.quake_easter_egg.camera_pose();
-        for _ in 0..15 {
+        for _ in 0..coast_ticks {
             pump(&mut app, AppMsg::Tick);
         }
         let after = app.screens.quake_easter_egg.camera_pose();
@@ -9986,17 +10002,22 @@ mod tests {
         let mut frame = Frame::new(120, 40, &mut pool);
         app.view(&mut frame);
         app.start_tour(quake_index, 1.0);
-        // The step is 7.2s long and the tour pins the tick to 100ms.
-        const TICKS: usize = 72;
+        // The step is 7.2s long; sample pose every 100ms window across the full step.
+        const WINDOWS: usize = 72;
+        let tick_ms = app.tick_interval_ms().max(1);
+        let ticks_per_window = ((100 + tick_ms / 2) / tick_ms).max(1) as usize;
         let mut last = app.screens.quake_easter_egg.camera_pose();
         let mut frozen = 0;
         let mut run = 0;
         let mut longest = 0;
-        for _ in 0..TICKS {
-            pump(&mut app, AppMsg::Tick);
+        for _ in 0..WINDOWS {
+            for _ in 0..ticks_per_window {
+                pump(&mut app, AppMsg::Tick);
+            }
             let now = app.screens.quake_easter_egg.camera_pose();
             let moved = ((now.0 - last.0).powi(2) + (now.1 - last.1).powi(2)).sqrt();
-            let turned = (now.2 - last.2).abs();
+            let raw_turn = (now.2 - last.2).abs();
+            let turned = raw_turn.min(std::f32::consts::TAU - raw_turn);
             if moved < 0.002 && turned < 0.01 {
                 frozen += 1;
                 run += 1;
@@ -10008,12 +10029,12 @@ mod tests {
         }
 
         assert!(
-            frozen * 2 < TICKS,
-            "the camera is still for {frozen} of {TICKS} ticks of the Quake step"
+            frozen * 2 < WINDOWS,
+            "the camera is still for {frozen} of {WINDOWS} 100ms windows of the Quake step"
         );
         assert!(
             longest <= 8,
-            "the camera sits motionless for {longest} ticks in a row, which reads as a hang"
+            "the camera sits motionless for {longest} consecutive 100ms windows, which reads as a hang"
         );
     }
 
@@ -10034,8 +10055,10 @@ mod tests {
         app.start_tour(quake_index, 1.0);
 
         let before = app.screens.quake_easter_egg.camera_pose();
-        // The step is 7.2s long and the tour pins the tick to 100ms.
-        for _ in 0..72 {
+        // The step is 7.2s long; run enough ticks at the active frame rate to cover it.
+        let tick_ms = app.tick_interval_ms().max(1);
+        let ticks = (7200 / tick_ms).max(1) as usize;
+        for _ in 0..ticks {
             pump(&mut app, AppMsg::Tick);
         }
         let after = app.screens.quake_easter_egg.camera_pose();

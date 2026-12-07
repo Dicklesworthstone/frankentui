@@ -168,15 +168,20 @@ pub struct VisualEffectsScreen {
     fps_input: FpsInputState,
     /// Last mouse position for FPS-style mouse look.
     fps_last_mouse: Option<(u16, u16)>,
+    /// Whether the mouse moved while a button was held (distinguishes drag-look from click-to-fire).
+    fps_mouse_dragged: bool,
     /// Mouse sensitivity for FPS-style mouse look.
     fps_mouse_sensitivity: f32,
-    /// Render mode for FPS effects (Braille = high-density dots, HalfBlock = colored block pixels).
+    /// Render mode for FPS effects (HalfBlock = crisp 2-pixel-per-cell color, Block, Braille).
     fps_render_mode: Mode,
     /// Deterministic mode for harness runs (fixed FPS stats).
     deterministic_mode: bool,
     /// Tick cadence used for deterministic FPS stats.
     deterministic_tick_ms: u64,
 }
+
+/// Hold decay in ticks (~260ms at 60Hz) for terminals without KeyEventKind::Release.
+const FPS_HOLD_DECAY_TICKS: u8 = 16;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct FpsInputState {
@@ -186,6 +191,13 @@ struct FpsInputState {
     strafe_right: bool,
     turn_left: bool,
     turn_right: bool,
+    pitch_up: bool,
+    pitch_down: bool,
+    seen_key_release: bool,
+    fwd_ttl: u8,
+    strafe_ttl: u8,
+    turn_ttl: u8,
+    pitch_ttl: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,8 +351,8 @@ impl EffectType {
             Self::Spiral => "Logarithmic spiral galaxy with rotating star field",
             Self::SpinLattice => "Landau-Lifshitz spin dynamics on a magnetic lattice",
             Self::ThreeJsModel => "Terminal rasterizer for Three.js mesh JSON (OpenTUI-style)",
-            Self::DoomE1M1 => "First-person raycasted braille renderer (Freedoom E1M1)",
-            Self::QuakeE1M1 => "First-person braille rasterizer of Quake's Slipgate Complex",
+            Self::DoomE1M1 => "Textured BSP Doom E1M1 Hangar with sprites, weapons, and physics",
+            Self::QuakeE1M1 => "Textured 3D z-buffered Quake E1M1 Slipgate Complex",
         }
     }
 }
@@ -3043,9 +3055,10 @@ const DOOM_GRAVITY: f32 = -4.2;
 const DOOM_JUMP_VELOCITY: f32 = 28.0;
 const DOOM_COLLISION_RADIUS: f32 = 20.0;
 const DOOM_COLLISION_PAD: f32 = 2.0;
-const DOOM_MOVE_STEP: f32 = 2.8;
-const DOOM_STRAFE_STEP: f32 = 2.4;
-const DOOM_TURN_RATE: f32 = 0.07;
+const DOOM_MOVE_STEP: f32 = 0.95;
+const DOOM_STRAFE_STEP: f32 = 0.85;
+const DOOM_TURN_RATE: f32 = 0.065;
+const DOOM_PITCH_RATE: f32 = 0.045;
 const DOOM_SUBSTEP: f32 = 1.2;
 const DOOM_GRID_CELL: f32 = 64.0;
 
@@ -3209,10 +3222,40 @@ impl Default for DoomPlayer {
     }
 }
 
+/// Scale internal FPS framebuffer resolution smoothly by quality tier while
+/// always blitting at `stride = 1` so HalfBlock/Block/Braille render solidly
+/// with zero checkerboard holes.
+fn fps_scaled_resolution(quality: FxQuality, width: u16, height: u16) -> Option<(u32, u32)> {
+    let (num, den, max_w, max_h) = match quality {
+        FxQuality::Full => (1u32, 1u32, 320u32, 200u32),
+        FxQuality::Reduced => (3, 4, 240, 150),
+        FxQuality::Minimal => (1, 2, 160, 100),
+        FxQuality::Off => return None,
+    };
+    let w = (u32::from(width) * num / den).clamp(32, max_w);
+    let h = (u32::from(height) * num / den).clamp(20, max_h);
+    Some((w, h))
+}
+
+fn fps_pixel_aspect(mode: Mode) -> f32 {
+    match mode {
+        Mode::Block => 0.5,
+        Mode::HalfBlock | Mode::Braille => 1.0,
+    }
+}
+
 /// Doom E1M1 state wrapping the full BSP-based Doom engine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct DoomE1M1State {
     engine: ftui_extras::doom::DoomEngine,
+}
+
+impl Default for DoomE1M1State {
+    fn default() -> Self {
+        let mut engine = ftui_extras::doom::DoomEngine::new();
+        engine.load_e1m1_map();
+        Self { engine }
+    }
 }
 
 impl Clone for DoomE1M1State {
@@ -3228,7 +3271,7 @@ impl DoomE1M1State {
     }
 
     fn jump(&mut self) {
-        // No jump in the BSP engine yet (Phase 1)
+        self.engine.jump();
     }
 
     fn fire(&mut self) {
@@ -3243,8 +3286,53 @@ impl DoomE1M1State {
         self.engine.strafe(amount);
     }
 
+    fn toggle_minimap(&mut self) {
+        self.engine.show_minimap = !self.engine.show_minimap;
+    }
+
+    fn toggle_noclip(&mut self) {
+        self.engine.toggle_noclip();
+    }
+
+    fn toggle_run(&mut self) {
+        self.engine.toggle_run();
+    }
+
+    fn cycle_weapon(&mut self) {
+        let next = (self.engine.weapon + 1) % 3;
+        self.engine.set_weapon(next);
+    }
+
+    fn reset(&mut self) {
+        self.engine.reset();
+    }
+
     fn update(&mut self) {
         self.engine.update(1.0 / 60.0);
+    }
+
+    fn hud_summary(&self, mode: Mode) -> String {
+        let mode_label = match mode {
+            Mode::HalfBlock => "HalfBlock",
+            Mode::Block => "Block",
+            Mode::Braille => "Braille",
+        };
+        let flags = match (self.engine.player.noclip, self.engine.player.running) {
+            (true, true) => " NOCLIP RUN",
+            (true, false) => " NOCLIP",
+            (false, true) => " RUN",
+            (false, false) => "",
+        };
+        format!(
+            " DOOM E1M1 │ HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [F]Fire [E]Gun [Space]Jump [M]Map [R]Mode [[]/[]]FX",
+            self.engine.player.health,
+            self.engine.player.armor,
+            self.engine.weapon_name(),
+            self.engine.ammo,
+            self.engine.kills,
+            self.engine.total_enemies,
+            mode_label,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3254,14 +3342,16 @@ impl DoomE1M1State {
         width: u16,
         height: u16,
         quality: FxQuality,
+        mode: Mode,
         _time: f64,
         _frame: u64,
     ) {
-        let stride = fx_stride_for_area(quality, width, height, 12_000);
-        if stride == 0 {
+        let Some((rw, rh)) = fps_scaled_resolution(quality, width, height) else {
             return;
-        }
-        self.engine.render(painter, width, height, stride);
+        };
+        self.engine.set_resolution(rw, rh);
+        self.engine.set_pixel_aspect(fps_pixel_aspect(mode));
+        self.engine.render(painter, width, height, 1);
     }
 }
 
@@ -3269,9 +3359,10 @@ impl DoomE1M1State {
 // Quake E1M1 - Real Quake-ported 3D engine wrapper
 // =============================================================================
 
-const QUAKE_MOVE_STEP: f32 = 2.5;
-const QUAKE_STRAFE_STEP: f32 = 2.0;
+const QUAKE_MOVE_STEP: f32 = 0.45;
+const QUAKE_STRAFE_STEP: f32 = 0.40;
 const QUAKE_TURN_RATE: f32 = 0.06;
+const QUAKE_PITCH_RATE: f32 = 0.045;
 
 /// Quake E1M1 state wrapping the full face-based Quake engine.
 #[derive(Debug, Default)]
@@ -3306,8 +3397,48 @@ impl QuakeE1M1State {
         self.engine.strafe(amount);
     }
 
+    fn toggle_minimap(&mut self) {
+        self.engine.show_minimap = !self.engine.show_minimap;
+    }
+
+    fn toggle_noclip(&mut self) {
+        self.engine.toggle_noclip();
+    }
+
+    fn toggle_run(&mut self) {
+        self.engine.toggle_run();
+    }
+
+    fn reset(&mut self) {
+        self.engine.reset();
+    }
+
     fn update(&mut self) {
         self.engine.update(1.0 / 60.0);
+    }
+
+    fn hud_summary(&self, mode: Mode) -> String {
+        let mode_label = match mode {
+            Mode::HalfBlock => "HalfBlock",
+            Mode::Block => "Block",
+            Mode::Braille => "Braille",
+        };
+        let flags = match (self.engine.player.noclip, self.engine.player.running) {
+            (true, true) => " NOCLIP RUN",
+            (true, false) => " NOCLIP",
+            (false, true) => " RUN",
+            (false, false) => "",
+        };
+        format!(
+            " QUAKE E1M1 │ HP {:>3} │ ARM {:>3} │ SHELLS {:02} │ POS ({:.0},{:.0},{:.0}) │ {} │{flags} [F]Fire [Space]Jump [M]Map [R]Mode [[]/[]]FX",
+            self.engine.player.health,
+            self.engine.player.armor,
+            self.engine.ammo,
+            self.engine.player.pos[0],
+            self.engine.player.pos[1],
+            self.engine.player.pos[2],
+            mode_label,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3317,14 +3448,16 @@ impl QuakeE1M1State {
         width: u16,
         height: u16,
         quality: FxQuality,
+        mode: Mode,
         _time: f64,
         _frame: u64,
     ) {
-        let stride = fx_stride_for_area(quality, width, height, 12_000);
-        if stride == 0 {
+        let Some((rw, rh)) = fps_scaled_resolution(quality, width, height) else {
             return;
-        }
-        self.engine.render(painter, width, height, stride);
+        };
+        self.engine.set_resolution(rw, rh);
+        self.engine.set_pixel_aspect(fps_pixel_aspect(mode));
+        self.engine.render(painter, width, height, 1);
     }
 }
 
@@ -3995,8 +4128,9 @@ impl Default for VisualEffectsScreen {
             header_text_buf: RefCell::new(String::with_capacity(196)),
             fps_input: FpsInputState::default(),
             fps_last_mouse: None,
-            fps_mouse_sensitivity: 0.014,
-            fps_render_mode: Mode::Braille,
+            fps_mouse_dragged: false,
+            fps_mouse_sensitivity: 0.025,
+            fps_render_mode: Mode::HalfBlock,
             deterministic_mode: false,
             deterministic_tick_ms: 0,
         }
@@ -4172,11 +4306,66 @@ impl VisualEffectsScreen {
 
     fn update_fps_input(&mut self, code: KeyCode, kind: KeyEventKind) {
         let is_down = matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat);
+        if matches!(kind, KeyEventKind::Release) {
+            self.fps_input.seen_key_release = true;
+        }
         match code {
-            KeyCode::Char('w') | KeyCode::Char('W') => self.fps_input.forward = is_down,
-            KeyCode::Char('s') | KeyCode::Char('S') => self.fps_input.back = is_down,
-            KeyCode::Char('a') | KeyCode::Char('A') => self.fps_input.strafe_left = is_down,
-            KeyCode::Char('d') | KeyCode::Char('D') => self.fps_input.strafe_right = is_down,
+            KeyCode::Char('w' | 'W') | KeyCode::Up => {
+                self.fps_input.forward = is_down;
+                if is_down {
+                    self.fps_input.back = false;
+                    self.fps_input.fwd_ttl = FPS_HOLD_DECAY_TICKS;
+                }
+            }
+            KeyCode::Char('s' | 'S') | KeyCode::Down => {
+                self.fps_input.back = is_down;
+                if is_down {
+                    self.fps_input.forward = false;
+                    self.fps_input.fwd_ttl = FPS_HOLD_DECAY_TICKS;
+                }
+            }
+            KeyCode::Char('a' | 'A') => {
+                self.fps_input.strafe_left = is_down;
+                if is_down {
+                    self.fps_input.strafe_right = false;
+                    self.fps_input.strafe_ttl = FPS_HOLD_DECAY_TICKS;
+                }
+            }
+            KeyCode::Char('d' | 'D') => {
+                self.fps_input.strafe_right = is_down;
+                if is_down {
+                    self.fps_input.strafe_left = false;
+                    self.fps_input.strafe_ttl = FPS_HOLD_DECAY_TICKS;
+                }
+            }
+            KeyCode::Left | KeyCode::Char('j' | 'J' | ',') => {
+                self.fps_input.turn_left = is_down;
+                if is_down {
+                    self.fps_input.turn_right = false;
+                    self.fps_input.turn_ttl = FPS_HOLD_DECAY_TICKS;
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l' | 'L' | '.') => {
+                self.fps_input.turn_right = is_down;
+                if is_down {
+                    self.fps_input.turn_left = false;
+                    self.fps_input.turn_ttl = FPS_HOLD_DECAY_TICKS;
+                }
+            }
+            KeyCode::Char('i' | 'I') | KeyCode::PageUp => {
+                self.fps_input.pitch_up = is_down;
+                if is_down {
+                    self.fps_input.pitch_down = false;
+                    self.fps_input.pitch_ttl = FPS_HOLD_DECAY_TICKS;
+                }
+            }
+            KeyCode::Char('k' | 'K') | KeyCode::PageDown => {
+                self.fps_input.pitch_down = is_down;
+                if is_down {
+                    self.fps_input.pitch_up = false;
+                    self.fps_input.pitch_ttl = FPS_HOLD_DECAY_TICKS;
+                }
+            }
             _ => {}
         }
     }
@@ -4186,10 +4375,45 @@ impl VisualEffectsScreen {
             return;
         }
 
+        // On terminals that do not emit KeyEventKind::Release, expire latched
+        // movement axes cleanly after a short hold window so movement never sticks.
+        if !self.fps_input.seen_key_release {
+            if self.fps_input.fwd_ttl > 0 {
+                self.fps_input.fwd_ttl -= 1;
+                if self.fps_input.fwd_ttl == 0 {
+                    self.fps_input.forward = false;
+                    self.fps_input.back = false;
+                }
+            }
+            if self.fps_input.strafe_ttl > 0 {
+                self.fps_input.strafe_ttl -= 1;
+                if self.fps_input.strafe_ttl == 0 {
+                    self.fps_input.strafe_left = false;
+                    self.fps_input.strafe_right = false;
+                }
+            }
+            if self.fps_input.turn_ttl > 0 {
+                self.fps_input.turn_ttl -= 1;
+                if self.fps_input.turn_ttl == 0 {
+                    self.fps_input.turn_left = false;
+                    self.fps_input.turn_right = false;
+                }
+            }
+            if self.fps_input.pitch_ttl > 0 {
+                self.fps_input.pitch_ttl -= 1;
+                if self.fps_input.pitch_ttl == 0 {
+                    self.fps_input.pitch_up = false;
+                    self.fps_input.pitch_down = false;
+                }
+            }
+        }
+
         let mut forward = (self.fps_input.forward as i8 - self.fps_input.back as i8) as f32;
         let mut strafe =
             (self.fps_input.strafe_right as i8 - self.fps_input.strafe_left as i8) as f32;
-        let turn = (self.fps_input.turn_right as i8 - self.fps_input.turn_left as i8) as f32;
+        // Counter-clockwise yaw: +turn_left increases yaw, +turn_right decreases yaw.
+        let turn = (self.fps_input.turn_left as i8 - self.fps_input.turn_right as i8) as f32;
+        let pitch = (self.fps_input.pitch_up as i8 - self.fps_input.pitch_down as i8) as f32;
 
         let mag = (forward * forward + strafe * strafe).sqrt();
         if mag > 1.0 {
@@ -4206,8 +4430,8 @@ impl VisualEffectsScreen {
                     if strafe != 0.0 {
                         doom.strafe(strafe * DOOM_STRAFE_STEP);
                     }
-                    if turn != 0.0 {
-                        doom.look(turn * DOOM_TURN_RATE, 0.0);
+                    if turn != 0.0 || pitch != 0.0 {
+                        doom.look(turn * DOOM_TURN_RATE, pitch * DOOM_PITCH_RATE);
                     }
                 });
             }
@@ -4219,8 +4443,9 @@ impl VisualEffectsScreen {
                     if strafe != 0.0 {
                         quake.strafe(strafe * QUAKE_STRAFE_STEP);
                     }
-                    if turn != 0.0 {
-                        quake.look(turn * QUAKE_TURN_RATE, 0.0);
+                    if turn != 0.0 || pitch != 0.0 {
+                        // In quake/player.rs, +pitch tilts forward.z downward, so negate pitch_up.
+                        quake.look(turn * QUAKE_TURN_RATE, -pitch * QUAKE_PITCH_RATE);
                     }
                 });
             }
@@ -4240,14 +4465,36 @@ impl VisualEffectsScreen {
                 EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.jump()),
                 _ => {}
             },
-            KeyCode::Left => {
-                let effect = self.effect.prev();
-                self.switch_effect(effect);
+            KeyCode::Char('f' | 'F') | KeyCode::Enter => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
+                _ => {}
+            },
+            KeyCode::Char('e' | 'E') => {
+                if self.effect == EffectType::DoomE1M1 {
+                    self.with_doom_mut(|doom| doom.cycle_weapon());
+                }
             }
-            KeyCode::Right => {
-                let effect = self.effect.next();
-                self.switch_effect(effect);
-            }
+            KeyCode::Char('m' | 'M') => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.toggle_minimap()),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.toggle_minimap()),
+                _ => {}
+            },
+            KeyCode::Char('g' | 'G') => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.reset()),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.reset()),
+                _ => {}
+            },
+            KeyCode::Char('n' | 'N') => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.toggle_noclip()),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.toggle_noclip()),
+                _ => {}
+            },
+            KeyCode::Char('x' | 'X') => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.toggle_run()),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.toggle_run()),
+                _ => {}
+            },
             KeyCode::Char('[') => {
                 let effect = self.effect.prev();
                 self.switch_effect(effect);
@@ -4256,11 +4503,12 @@ impl VisualEffectsScreen {
                 let effect = self.effect.next();
                 self.switch_effect(effect);
             }
-            KeyCode::Char('r') => {
-                // Toggle between high-density braille and colored block pixels.
+            KeyCode::Char('r' | 'R') => {
+                // Cycle through crisp HalfBlock, chunky Block, and high-density Braille.
                 self.fps_render_mode = match self.fps_render_mode {
+                    Mode::HalfBlock => Mode::Block,
+                    Mode::Block => Mode::Braille,
                     Mode::Braille => Mode::HalfBlock,
-                    _ => Mode::Braille,
                 };
             }
             _ => {}
@@ -4269,27 +4517,54 @@ impl VisualEffectsScreen {
 
     fn handle_fps_mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
         match kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.fps_last_mouse = Some((x, y));
+                self.fps_mouse_dragged = false;
+                match self.effect {
+                    EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
+                    EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
+                    _ => {}
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.fps_last_mouse = Some((x, y));
+                self.fps_mouse_dragged = false;
+            }
             MouseEventKind::Moved | MouseEventKind::Drag(_) => {
                 if let Some((lx, ly)) = self.fps_last_mouse {
-                    let dx = x as i32 - lx as i32;
-                    let dy = y as i32 - ly as i32;
-                    let yaw_delta = dx as f32 * self.fps_mouse_sensitivity;
-                    let pitch_delta = dy as f32 * self.fps_mouse_sensitivity;
-                    match self.effect {
-                        EffectType::DoomE1M1 => {
-                            self.with_doom_mut(|doom| doom.look(yaw_delta, pitch_delta))
+                    let dx = i32::from(x) - i32::from(lx);
+                    let dy = i32::from(y) - i32::from(ly);
+                    if dx != 0 || dy != 0 {
+                        self.fps_mouse_dragged = true;
+                        // Drag right turns right (-yaw). Drag down looks down:
+                        // Doom (+pitch = up) => -pitch_delta; Quake (+pitch = down) => +pitch_delta.
+                        let yaw_delta = -(dx as f32) * self.fps_mouse_sensitivity;
+                        let pitch_mag = dy as f32 * self.fps_mouse_sensitivity * 0.75;
+                        match self.effect {
+                            EffectType::DoomE1M1 => {
+                                self.with_doom_mut(|doom| doom.look(yaw_delta, -pitch_mag))
+                            }
+                            EffectType::QuakeE1M1 => {
+                                self.with_quake_mut(|quake| quake.look(yaw_delta, pitch_mag));
+                            }
+                            _ => {}
                         }
-                        EffectType::QuakeE1M1 => {
-                            self.with_quake_mut(|quake| quake.look(yaw_delta, pitch_delta));
-                        }
-                        _ => {}
                     }
                 }
                 self.fps_last_mouse = Some((x, y));
             }
-            MouseEventKind::Down(MouseButton::Left) => match self.effect {
-                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
-                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
+            MouseEventKind::Up(_) => {
+                self.fps_last_mouse = None;
+                self.fps_mouse_dragged = false;
+            }
+            MouseEventKind::ScrollUp => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.look(0.0, 0.06)),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.look(0.0, -0.06)),
+                _ => {}
+            },
+            MouseEventKind::ScrollDown => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.look(0.0, -0.06)),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.look(0.0, 0.06)),
                 _ => {}
             },
             _ => {}
@@ -4889,7 +5164,7 @@ impl Screen for VisualEffectsScreen {
 
         if self.is_fps_effect() {
             header_text.push_str(
-                " │ WASD move/strafe │ Mouse look │ Space jump │ Click fire │ [r] Render mode │ ←/→ Switch │ [t] Text FX",
+                " │ WASD move │ ←/→/Mouse look │ Space jump │ F/Click fire │ [m] Map │ [r] Mode │ [[]/[]] Switch │ [t] Text FX",
             );
         } else {
             header_text.push_str(" │ ←/→ Switch │ [t] Text FX");
@@ -4909,12 +5184,26 @@ impl Screen for VisualEffectsScreen {
             .style(Style::new().bold().fg(PackedRgba::rgb(200, 200, 255)));
         header.render(header_area, frame);
 
+        // Reserve 1 bottom row for the Doom/Quake status HUD when there is room.
+        let show_fps_hud = self.is_fps_effect() && area.height >= 7;
+        let canvas_height = area.height.saturating_sub(if show_fps_hud { 2 } else { 1 });
+
         // Canvas area
         let canvas_area = Rect {
             x: area.x,
             y: area.y + 1,
             width: area.width,
-            height: area.height.saturating_sub(1),
+            height: canvas_height,
+        };
+        let hud_area = if show_fps_hud {
+            Some(Rect {
+                x: area.x,
+                y: area.y + 1 + canvas_height,
+                width: area.width,
+                height: 1,
+            })
+        } else {
+            None
         };
 
         // Reuse cached painter (grow-only) and render at sub-pixel resolution.
@@ -4975,12 +5264,28 @@ impl Screen for VisualEffectsScreen {
                         }
                         EffectType::DoomE1M1 => {
                             self.with_doom_mut(|doom| {
-                                doom.render(&mut painter, pw, ph, quality, self.time, self.frame);
+                                doom.render(
+                                    &mut painter,
+                                    pw,
+                                    ph,
+                                    quality,
+                                    mode,
+                                    self.time,
+                                    self.frame,
+                                );
                             });
                         }
                         EffectType::QuakeE1M1 => {
                             self.with_quake_mut(|quake| {
-                                quake.render(&mut painter, pw, ph, quality, self.time, self.frame);
+                                quake.render(
+                                    &mut painter,
+                                    pw,
+                                    ph,
+                                    quality,
+                                    mode,
+                                    self.time,
+                                    self.frame,
+                                );
                             });
                         }
                         EffectType::ThreeJsModel => self.with_three_model_mut(|model| {
@@ -5035,6 +5340,39 @@ impl Screen for VisualEffectsScreen {
                     )
                     .style(Style::new().fg(PackedRgba::rgb(255, 220, 220)))
                     .render(crash_area, frame);
+                }
+            }
+
+            if let Some(hud_rect) = hud_area {
+                let (hud_text, hud_style) = match self.effect {
+                    EffectType::DoomE1M1 => (
+                        self.with_doom_mut(|doom| doom.hud_summary(mode)),
+                        if frame.degradation.apply_styling() {
+                            Style::new()
+                                .bold()
+                                .fg(PackedRgba::rgb(255, 212, 118))
+                                .bg(PackedRgba::rgb(42, 16, 16))
+                        } else {
+                            Style::new()
+                        },
+                    ),
+                    EffectType::QuakeE1M1 => (
+                        self.with_quake_mut(|quake| quake.hud_summary(mode)),
+                        if frame.degradation.apply_styling() {
+                            Style::new()
+                                .bold()
+                                .fg(PackedRgba::rgb(225, 195, 138))
+                                .bg(PackedRgba::rgb(34, 26, 20))
+                        } else {
+                            Style::new()
+                        },
+                    ),
+                    _ => (String::new(), Style::new()),
+                };
+                if !hud_text.is_empty() {
+                    Paragraph::new(hud_text)
+                        .style(hud_style)
+                        .render(hud_rect, frame);
                 }
             }
         }
@@ -5299,27 +5637,43 @@ impl Screen for VisualEffectsScreen {
                 if self.is_fps_effect() {
                     vec![
                         HelpEntry {
-                            key: "WASD",
-                            action: "Move",
+                            key: "WASD/↑↓",
+                            action: "Move / strafe",
                         },
                         HelpEntry {
-                            key: "Mouse",
-                            action: "Look",
+                            key: "←/→/Mouse",
+                            action: "Turn / look",
+                        },
+                        HelpEntry {
+                            key: "I/K/Wheel",
+                            action: "Look pitch",
                         },
                         HelpEntry {
                             key: "Space",
                             action: "Jump",
                         },
                         HelpEntry {
-                            key: "Click",
-                            action: "Fire",
+                            key: "F / Click",
+                            action: "Fire weapon",
+                        },
+                        HelpEntry {
+                            key: "e",
+                            action: "Cycle Doom weapon",
+                        },
+                        HelpEntry {
+                            key: "m",
+                            action: "Toggle minimap",
                         },
                         HelpEntry {
                             key: "r",
-                            action: "Toggle render mode",
+                            action: "Cycle render mode",
                         },
                         HelpEntry {
-                            key: "←/→",
+                            key: "g / n / x",
+                            action: "Reset / noclip / run",
+                        },
+                        HelpEntry {
+                            key: "[ / ]",
                             action: "Switch effect",
                         },
                         HelpEntry {
@@ -5382,7 +5736,35 @@ impl Screen for VisualEffectsScreen {
     fn consumes_key(&self, key: char) -> bool {
         match self.demo_mode {
             DemoMode::TextEffects => matches!(key, '1'..='6'),
-            DemoMode::Canvas => self.is_fps_effect() && matches!(key, 'a' | 'A'),
+            DemoMode::Canvas => {
+                self.is_fps_effect()
+                    && matches!(
+                        key,
+                        'a' | 'A'
+                            | 'e'
+                            | 'E'
+                            | 'f'
+                            | 'F'
+                            | 'g'
+                            | 'G'
+                            | 'i'
+                            | 'I'
+                            | 'j'
+                            | 'J'
+                            | 'k'
+                            | 'K'
+                            | 'l'
+                            | 'L'
+                            | 'm'
+                            | 'M'
+                            | 'n'
+                            | 'N'
+                            | 'r'
+                            | 'R'
+                            | 'x'
+                            | 'X'
+                    )
+            }
         }
     }
 
@@ -5845,5 +6227,64 @@ mod tests {
         assert!(!screen.consumes_key('A'));
         assert!(!screen.consumes_key('a'));
         assert!(screen.consumes_key('1'));
+    }
+
+    #[test]
+    fn doom_and_quake_render_colorful_halfblock_with_controls_and_auto_release() {
+        for effect in [EffectType::DoomE1M1, EffectType::QuakeE1M1] {
+            let mut screen = VisualEffectsScreen {
+                effect,
+                ..Default::default()
+            };
+            assert_eq!(screen.fps_render_mode, Mode::HalfBlock);
+
+            let mut pool = GraphemePool::new();
+            let mut frame = Frame::new(100, 32, &mut pool);
+            let area = Rect::new(0, 0, 100, 32);
+            screen.view(&mut frame, area);
+
+            let mut distinct_colors = std::collections::HashSet::new();
+            let mut filled_cells = 0usize;
+            for y in 1..31u16 {
+                for x in 0..100u16 {
+                    if let Some(cell) = frame.buffer.get(x, y)
+                        && (cell.content.as_char() != Some(' ') || cell.bg.a() > 0)
+                    {
+                        filled_cells += 1;
+                        distinct_colors.insert((cell.fg.r(), cell.fg.g(), cell.fg.b()));
+                        distinct_colors.insert((cell.bg.r(), cell.bg.g(), cell.bg.b()));
+                    }
+                }
+            }
+            assert!(
+                filled_cells > 2000,
+                "{effect:?} should fill the HalfBlock viewport solidly (got {filled_cells} cells)"
+            );
+            assert!(
+                distinct_colors.len() >= 15,
+                "{effect:?} should render richly textured multi-color geometry (got {} distinct colors)",
+                distinct_colors.len()
+            );
+
+            // Pressing Left/Right turns in-game instead of switching away from the FPS effect.
+            let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Right)));
+            screen.tick(1);
+            assert_eq!(screen.effect, effect);
+
+            // Non-Kitty hold TTL auto-releases latched movement instead of running forever.
+            let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('w'))));
+            assert!(screen.fps_input.forward);
+            for t in 2..=30 {
+                screen.tick(t);
+            }
+            assert!(
+                !screen.fps_input.forward,
+                "{effect:?} movement must auto-release on terminals without KeyEventKind::Release"
+            );
+
+            // Bracket switches effects cleanly.
+            let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char(']'))));
+            assert_ne!(screen.effect, effect);
+        }
     }
 }
