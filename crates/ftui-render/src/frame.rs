@@ -943,9 +943,7 @@ impl<'a> Frame<'a> {
 
     /// [`Frame::push_a11y`], returning the id the node was stored under.
     fn push_a11y_node(&mut self, mut node: A11yNodeInfo) -> Option<u64> {
-        if self.a11y.is_none() {
-            return None;
-        }
+        let builder = self.a11y.as_deref_mut()?;
         let had_area = !node.bounds.is_empty();
         if had_area {
             node.bounds = node.bounds.intersection(&self.buffer.current_scissor());
@@ -955,7 +953,6 @@ impl<'a> Frame<'a> {
         } else if matches!(self.a11y_scope_stack.last(), Some(None)) {
             return None;
         }
-        let builder = self.a11y.as_deref_mut()?;
         if let Some(parent) = node.parent
             && let Some(&assigned) = self.a11y_rekeyed.get(&parent)
         {
