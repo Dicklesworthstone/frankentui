@@ -133,7 +133,13 @@ impl<'a> StatefulWidget for Spinner<'a> {
         if !deg.render_decorative() {
             clear_text_area(frame, area, Style::default());
             if let Some(label) = self.label {
-                crate::draw_text_span(frame, area.x, area.y, label, Style::default(), area.right());
+                let x = if frame.text_direction.is_rtl() {
+                    let w = display_width(label).min(area.width as usize) as u16;
+                    area.right().saturating_sub(w)
+                } else {
+                    area.x
+                };
+                crate::draw_text_span(frame, x, area.y, label, Style::default(), area.right());
             }
             return;
         }
@@ -158,23 +164,44 @@ impl<'a> StatefulWidget for Spinner<'a> {
             return;
         }
 
-        let mut x = spinner_area.left();
         let y = spinner_area.top();
-        if let Some(frame_char) =
-            self.frame_for_render(state.current_frame, deg.use_unicode_borders())
-        {
-            crate::draw_text_span(frame, x, y, frame_char, style, spinner_area.right());
-            let w = display_width(frame_char);
-            x += w as u16;
-        }
+        let frame_char = self.frame_for_render(state.current_frame, deg.use_unicode_borders());
 
-        // Render label
-        if let Some(label) = self.label {
-            if x > spinner_area.left() {
-                x += 1;
+        if frame.text_direction.is_rtl() {
+            let mut right_edge = spinner_area.right();
+            if let Some(frame_char) = frame_char {
+                let w = display_width(frame_char).min(spinner_area.width as usize) as u16;
+                let spinner_x = right_edge.saturating_sub(w);
+                crate::draw_text_span(frame, spinner_x, y, frame_char, style, right_edge);
+                right_edge = spinner_x;
             }
-            if x < spinner_area.right() {
-                crate::draw_text_span(frame, x, y, label, style, spinner_area.right());
+            if let Some(label) = self.label {
+                if right_edge < spinner_area.right() {
+                    right_edge = right_edge.saturating_sub(1);
+                }
+                if right_edge > spinner_area.left() {
+                    let avail = right_edge.saturating_sub(spinner_area.left()) as usize;
+                    let label_w = display_width(label).min(avail) as u16;
+                    let label_x = right_edge.saturating_sub(label_w);
+                    crate::draw_text_span(frame, label_x, y, label, style, right_edge);
+                }
+            }
+        } else {
+            let mut x = spinner_area.left();
+            if let Some(frame_char) = frame_char {
+                crate::draw_text_span(frame, x, y, frame_char, style, spinner_area.right());
+                let w = display_width(frame_char);
+                x += w as u16;
+            }
+
+            // Render label
+            if let Some(label) = self.label {
+                if x > spinner_area.left() {
+                    x += 1;
+                }
+                if x < spinner_area.right() {
+                    crate::draw_text_span(frame, x, y, label, style, spinner_area.right());
+                }
             }
         }
     }
@@ -553,5 +580,26 @@ mod tests {
         StatefulWidget::render(&spinner, area, &mut frame, &mut state);
 
         assert_eq!(raw_row_text(&frame.buffer, 0, 10), "Go        ");
+    }
+
+    #[test]
+    fn spinner_mirrors_glyph_and_label_in_rtl() {
+        use ftui_render::budget::DegradationLevel;
+
+        let frames: &[&str] = &["*"];
+        let spinner = Spinner::new().frames(frames).label("Go");
+        let area = Rect::new(0, 0, 10, 1);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 1, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+        let mut state = SpinnerState::default();
+
+        StatefulWidget::render(&spinner, area, &mut frame, &mut state);
+        assert_eq!(raw_row_text(&frame.buffer, 0, 10), "      Go *");
+
+        // EssentialOnly in RTL right-aligns label only.
+        frame.buffer.degradation = DegradationLevel::EssentialOnly;
+        StatefulWidget::render(&spinner, area, &mut frame, &mut state);
+        assert_eq!(raw_row_text(&frame.buffer, 0, 10), "        Go");
     }
 }

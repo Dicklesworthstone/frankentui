@@ -1268,8 +1268,14 @@ impl Widget for CommandPalette {
         } else {
             input_area.x + cursor_visual_pos.min(input_area.width as usize) as u16
         };
-        frame.cursor_position = Some((cursor_x, input_area.y));
-        frame.cursor_visible = true;
+        if frame
+            .buffer
+            .current_scissor()
+            .contains(cursor_x, input_area.y)
+        {
+            frame.cursor_position = Some((cursor_x, input_area.y));
+            frame.cursor_visible = true;
+        }
     }
 
     fn is_essential(&self) -> bool {
@@ -1427,8 +1433,9 @@ impl CommandPalette {
     fn clear_area(&self, area: Rect, frame: &mut Frame) {
         let apply_styling = frame.buffer.degradation.apply_styling();
         let bg = self.palette_background();
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
+        let clipped = area.intersection(&frame.buffer.current_scissor());
+        for y in clipped.y..clipped.bottom() {
+            for x in clipped.x..clipped.right() {
                 if let Some(cell) = frame.buffer.get_mut(x, y) {
                     *cell = Cell::from_char(' ');
                     if apply_styling {
@@ -1526,13 +1533,16 @@ impl CommandPalette {
         let bg = self.palette_background();
         let prompt_fg = PackedRgba::rgb(100, 180, 255);
 
+        let scissor = frame.buffer.current_scissor();
         // Draw prompt: ">" on the left in LTR, "<" on the right in RTL.
         let (prompt_x, prompt_ch) = if is_rtl {
             (area.right(), '<')
         } else {
             (area.x.saturating_sub(1), '>')
         };
-        if let Some(cell) = frame.buffer.get_mut(prompt_x, area.y) {
+        if scissor.contains(prompt_x, area.y)
+            && let Some(cell) = frame.buffer.get_mut(prompt_x, area.y)
+        {
             cell.content = CellContent::from_char(prompt_ch);
             if apply_styling {
                 cell.fg = prompt_fg;
@@ -1556,7 +1566,9 @@ impl CommandPalette {
                 if x >= area.right() {
                     break;
                 }
-                if let Some(cell) = frame.buffer.get_mut(x, area.y) {
+                if scissor.contains(x, area.y)
+                    && let Some(cell) = frame.buffer.get_mut(x, area.y)
+                {
                     cell.content = CellContent::from_char(ch);
                     if apply_styling {
                         cell.fg = hint_fg;
@@ -1609,6 +1621,7 @@ impl CommandPalette {
         }
         let apply_styling = frame.buffer.degradation.apply_styling();
         let is_rtl = frame.text_direction.is_rtl();
+        let scissor = frame.buffer.current_scissor();
         if self.filtered.is_empty() {
             // Empty state.
             let msg = if self.query.is_empty() {
@@ -1629,7 +1642,9 @@ impl CommandPalette {
                 if x >= area.right() {
                     break;
                 }
-                if let Some(cell) = frame.buffer.get_mut(x, area.y) {
+                if scissor.contains(x, area.y)
+                    && let Some(cell) = frame.buffer.get_mut(x, area.y)
+                {
                     cell.content = CellContent::from_char(ch);
                     if apply_styling {
                         cell.fg = hint_fg;
@@ -1693,7 +1708,8 @@ impl CommandPalette {
             };
 
             // Clear row.
-            for x in area.x..area.right() {
+            let row_clip = Rect::new(area.x, y, area.width, 1).intersection(&scissor);
+            for x in row_clip.x..row_clip.right() {
                 if let Some(cell) = frame.buffer.get_mut(x, y) {
                     *cell = Cell::from_char(' ');
                     if apply_styling {
@@ -1707,8 +1723,10 @@ impl CommandPalette {
             if is_rtl {
                 // RTL row layout: right-aligned `<` selection marker, optional `[cat]`, title,
                 // and optional description to the left when space permits.
+                let marker_x = area.right().saturating_sub(1);
                 if is_selected
-                    && let Some(cell) = frame.buffer.get_mut(area.right().saturating_sub(1), y)
+                    && scissor.contains(marker_x, y)
+                    && let Some(cell) = frame.buffer.get_mut(marker_x, y)
                 {
                     cell.content = CellContent::from_char('<');
                     if apply_styling {
@@ -1813,6 +1831,7 @@ impl CommandPalette {
                 }
                 if needs_ellipsis
                     && col < right_edge
+                    && scissor.contains(col, y)
                     && let Some(cell) = frame.buffer.get_mut(col, y)
                 {
                     cell.content = CellContent::from_char('\u{2026}');
@@ -1873,6 +1892,7 @@ impl CommandPalette {
                         }
                         if desc_needs_ellipsis
                             && dcol < desc_right
+                            && scissor.contains(dcol, y)
                             && let Some(cell) = frame.buffer.get_mut(dcol, y)
                         {
                             cell.content = CellContent::from_char('\u{2026}');
@@ -1889,7 +1909,10 @@ impl CommandPalette {
 
             // Selection marker (visible without color — structural indicator).
             let mut col = area.x;
-            if is_selected && let Some(cell) = frame.buffer.get_mut(col, y) {
+            if is_selected
+                && scissor.contains(col, y)
+                && let Some(cell) = frame.buffer.get_mut(col, y)
+            {
                 cell.content = CellContent::from_char('>');
                 if apply_styling {
                     cell.fg = highlight_fg;
@@ -1991,7 +2014,9 @@ impl CommandPalette {
 
             // Ellipsis for truncated titles.
             if needs_ellipsis && col < area.right() {
-                if let Some(cell) = frame.buffer.get_mut(col, y) {
+                if scissor.contains(col, y)
+                    && let Some(cell) = frame.buffer.get_mut(col, y)
+                {
                     cell.content = CellContent::from_char('\u{2026}'); // …
                     if apply_styling {
                         cell.fg = row_fg;
@@ -2048,6 +2073,7 @@ impl CommandPalette {
 
                     if desc_needs_ellipsis
                         && col < area.right()
+                        && scissor.contains(col, y)
                         && let Some(cell) = frame.buffer.get_mut(col, y)
                     {
                         cell.content = CellContent::from_char('\u{2026}');
@@ -4238,6 +4264,29 @@ mod widget_tests {
         assert!(
             cx < 28,
             "RTL cursor must not overlap '<' prompt at col 28, got {cx}"
+        );
+    }
+
+    #[test]
+    fn command_palette_respects_scissor_clipping() {
+        let mut palette = CommandPalette::new().with_fill_area(true);
+        palette.register("Alpha", Some("First"), &[]);
+        palette.open();
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(30, 8, &mut pool);
+        frame.buffer.set(0, 0, Cell::from_char('K'));
+        frame.buffer.set(1, 2, Cell::from_char('M'));
+        // Scissor covers only the right half (x >= 15).
+        frame.buffer.push_scissor(Rect::new(15, 0, 15, 8));
+        Widget::render(&palette, Rect::new(0, 0, 30, 8), &mut frame);
+        frame.buffer.pop_scissor();
+
+        assert_eq!(frame.buffer.get(0, 0).unwrap().content.as_char(), Some('K'));
+        assert_eq!(frame.buffer.get(1, 2).unwrap().content.as_char(), Some('M'));
+        assert_eq!(
+            frame.cursor_position, None,
+            "cursor at x=3 must not be set when clipped by scissor x>=15"
         );
     }
 }

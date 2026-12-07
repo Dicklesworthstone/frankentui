@@ -941,6 +941,13 @@ impl<'a> Frame<'a> {
 
     /// [`Frame::push_a11y`], returning the id the node was stored under.
     fn push_a11y_node(&mut self, mut node: A11yNodeInfo) -> Option<u64> {
+        let had_area = !node.bounds.is_empty();
+        if had_area {
+            node.bounds = node.bounds.intersection(&self.buffer.current_scissor());
+            if node.bounds.is_empty() {
+                return None;
+            }
+        }
         let builder = self.a11y.as_deref_mut()?;
         if let Some(parent) = node.parent
             && let Some(&assigned) = self.a11y_rekeyed.get(&parent)
@@ -2709,5 +2716,37 @@ mod tests {
 
         frame.register_hit(Rect::new(0, 0, 1, 1), HitId::new(9), HitRegion::Content, 0);
         assert_eq!(frame.hit_test_detailed(0, 0).unwrap().owner, None);
+    }
+
+    #[test]
+    fn push_a11y_clips_bounds_to_scissor_and_drops_clipped_nodes() {
+        use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+        use ftui_a11y::tree::A11yTreeBuilder;
+
+        let mut pool = GraphemePool::new();
+        let mut builder = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(20, 10, &mut pool);
+            frame.set_a11y(&mut builder);
+            frame.buffer.push_scissor(Rect::new(5, 2, 6, 4));
+            // Partially visible node: clipped to intersection (5, 2, 5, 3).
+            frame.push_a11y(
+                A11yNodeInfo::new(1, A11yRole::Button, Rect::new(2, 1, 8, 4)).with_name("Visible"),
+            );
+            // Completely outside scissor: dropped.
+            frame.push_a11y(
+                A11yNodeInfo::new(2, A11yRole::Button, Rect::new(0, 0, 4, 2)).with_name("Hidden"),
+            );
+            // Explicit empty-rect synthetic node: preserved.
+            frame.push_a11y(
+                A11yNodeInfo::new(3, A11yRole::Group, Rect::default()).with_name("Synthetic"),
+            );
+            frame.buffer.pop_scissor();
+            frame.finish_a11y();
+        }
+        let tree = builder.build();
+        assert_eq!(tree.node(1).unwrap().bounds, Rect::new(5, 2, 5, 3));
+        assert!(tree.node(2).is_none());
+        assert!(tree.node(3).is_some());
     }
 }

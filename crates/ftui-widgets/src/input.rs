@@ -1943,6 +1943,7 @@ impl Widget for TextInput {
         if self.focused {
             // Set cursor style at cursor position
             let cursor_rel_x = cursor_visual_pos.saturating_sub(effective_scroll);
+            let scissor = frame.buffer.current_scissor();
             if is_rtl {
                 let cursor_screen_x = if effective_scroll == 0 && content_visible_w == 0 {
                     area.right().saturating_sub(1).max(area.x)
@@ -1951,21 +1952,25 @@ impl Widget for TextInput {
                         .saturating_add(cursor_rel_x.min(viewport_width) as u16)
                         .min(area.right().saturating_sub(1))
                 };
-                if let Some(cell) = frame.buffer.get_mut(cursor_screen_x, y) {
-                    if !deg.apply_styling() || self.cursor_style.is_empty() {
-                        use ftui_render::cell::StyleFlags;
-                        let current_flags = cell.attrs.flags();
-                        cell.attrs = cell.attrs.with_flags(current_flags ^ StyleFlags::REVERSE);
-                    } else {
-                        crate::apply_style(cell, self.cursor_style);
+                if scissor.contains(cursor_screen_x, y) {
+                    if let Some(cell) = frame.buffer.get_mut(cursor_screen_x, y) {
+                        if !deg.apply_styling() || self.cursor_style.is_empty() {
+                            use ftui_render::cell::StyleFlags;
+                            let current_flags = cell.attrs.flags();
+                            cell.attrs = cell.attrs.with_flags(current_flags ^ StyleFlags::REVERSE);
+                        } else {
+                            crate::apply_style(cell, self.cursor_style);
+                        }
                     }
+                    frame.set_cursor(Some((cursor_screen_x, y)));
+                    frame.set_cursor_visible(true);
                 }
-                frame.set_cursor(Some((cursor_screen_x, y)));
-                frame.set_cursor_visible(true);
             } else {
                 if cursor_rel_x < viewport_width {
                     let cursor_screen_x = area.x.saturating_add(cursor_rel_x as u16);
-                    if let Some(cell) = frame.buffer.get_mut(cursor_screen_x, y) {
+                    if scissor.contains(cursor_screen_x, y)
+                        && let Some(cell) = frame.buffer.get_mut(cursor_screen_x, y)
+                    {
                         if !deg.apply_styling() {
                             // At NoStyling, just use reverse video for cursor
                             use ftui_render::cell::StyleFlags;
@@ -1984,8 +1989,11 @@ impl Widget for TextInput {
                     }
                 }
 
-                frame.set_cursor(Some(self.cursor_position(area)));
-                frame.set_cursor_visible(true);
+                let cursor_pos = self.cursor_position(area);
+                if scissor.contains(cursor_pos.0, cursor_pos.1) {
+                    frame.set_cursor(Some(cursor_pos));
+                    frame.set_cursor_visible(true);
+                }
             }
         }
     }
@@ -3866,5 +3874,28 @@ mod scroll_edge_tests {
         scrolled.handle_event(&Event::Key(KeyEvent::new(KeyCode::Left)));
         assert_eq!(scrolled.cursor(), 5);
         assert_eq!(scrolled.cursor_position(narrow), (3, 0));
+    }
+
+    #[test]
+    fn cursor_and_highlight_respect_scissor() {
+        let input = TextInput::new().with_value("hello").with_focused(true);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 2, &mut pool);
+        frame.buffer.set(5, 0, Cell::from_char('Z'));
+        // Scissor hides the cursor column (x=5).
+        frame.buffer.push_scissor(Rect::new(0, 0, 4, 1));
+        input.render(Rect::new(0, 0, 10, 1), &mut frame);
+        frame.buffer.pop_scissor();
+
+        assert_eq!(frame.cursor_position, None);
+        assert!(
+            !frame
+                .buffer
+                .get(5, 0)
+                .unwrap()
+                .attrs
+                .has_flag(ftui_render::cell::StyleFlags::REVERSE),
+            "clipped cursor must not toggle reverse video outside scissor"
+        );
     }
 }

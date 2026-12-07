@@ -2347,7 +2347,9 @@ impl Widget for TextArea {
                 } else {
                     text_area_x
                 };
-                frame.set_cursor(Some((cx, area.y)));
+                if frame.buffer.current_scissor().contains(cx, area.y) {
+                    frame.set_cursor(Some((cx, area.y)));
+                }
             }
             return;
         }
@@ -2421,8 +2423,11 @@ impl Widget for TextArea {
                         && let Some(cl_style) = self.cursor_line_style
                         && deg.apply_styling()
                     {
+                        let scissor = frame.buffer.current_scissor();
                         for cx in text_area_x..text_area_right {
-                            if let Some(cell) = frame.buffer.get_mut(cx, current_y) {
+                            if scissor.contains(cx, current_y)
+                                && let Some(cell) = frame.buffer.get_mut(cx, current_y)
+                            {
                                 apply_style(cell, cl_style);
                             }
                         }
@@ -2536,7 +2541,12 @@ impl Widget for TextArea {
                         } else {
                             text_area_x.saturating_add(cursor_col_in_wrap as u16)
                         };
-                        if cursor_screen_x < text_area_right {
+                        if cursor_screen_x < text_area_right
+                            && frame
+                                .buffer
+                                .current_scissor()
+                                .contains(cursor_screen_x, current_y)
+                        {
                             frame.set_cursor(Some((cursor_screen_x, current_y)));
                         }
                     }
@@ -2577,8 +2587,11 @@ impl Widget for TextArea {
                 && let Some(cl_style) = self.cursor_line_style
                 && deg.apply_styling()
             {
+                let scissor = frame.buffer.current_scissor();
                 for cx in text_area_x..text_area_right {
-                    if let Some(cell) = frame.buffer.get_mut(cx, y) {
+                    if scissor.contains(cx, y)
+                        && let Some(cell) = frame.buffer.get_mut(cx, y)
+                    {
                         apply_style(cell, cl_style);
                     }
                 }
@@ -2768,6 +2781,7 @@ impl Widget for TextArea {
                 if let Some(cx) = cursor_screen_x
                     && cx < text_area_right
                     && cursor_screen_y < area.bottom()
+                    && frame.buffer.current_scissor().contains(cx, cursor_screen_y)
                 {
                     frame.set_cursor(Some((cx, cursor_screen_y)));
                 }
@@ -4690,6 +4704,30 @@ mod tests {
         assert_eq!(
             narrow_frame.cursor_position, None,
             "horizontally off-screen RTL cursor must not clamp onto right edge"
+        );
+    }
+
+    #[test]
+    fn cursor_and_highlight_respect_scissor() {
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let mut ta = TextArea::new()
+            .with_text("hello")
+            .with_focus(true)
+            .with_cursor_line_style(Style::new().bg(PackedRgba::rgb(20, 30, 40)));
+        ta.move_to_line_end(); // cursor at x=5, y=0
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 2, &mut pool);
+        frame.buffer.push_scissor(Rect::new(0, 0, 3, 1));
+        Widget::render(&ta, Rect::new(0, 0, 10, 2), &mut frame);
+        frame.buffer.pop_scissor();
+
+        assert_eq!(frame.cursor_position, None);
+        assert_ne!(
+            frame.buffer.get(5, 0).unwrap().bg,
+            PackedRgba::rgb(20, 30, 40),
+            "cursor-line highlight must not paint outside scissor"
         );
     }
 }

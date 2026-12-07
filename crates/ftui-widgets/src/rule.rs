@@ -205,6 +205,11 @@ impl Widget for Rule<'_> {
                     if title_width > width {
                         // Title doesn't even fit; just draw the rule line.
                         self.fill_rule_char(&mut frame.buffer, y, area.x, area.right());
+                    } else if frame.text_direction.is_rtl() {
+                        // Title fits but no room for padding; right-align title in RTL.
+                        let title_x = area.right().saturating_sub(title_width);
+                        self.fill_rule_char(&mut frame.buffer, y, area.x, title_x);
+                        draw_text_span(frame, title_x, y, title, title_style, area.right());
                     } else {
                         // Title fits but no room for rule chars; show truncated title.
                         draw_text_span(frame, area.x, y, title, title_style, area.right());
@@ -222,7 +227,16 @@ impl Widget for Rule<'_> {
 
                 // Calculate where the title block starts (including 1-char pad on each side).
                 let title_block_width = display_width + 2; // pad + title + pad
-                let title_block_x = match self.title_alignment {
+                let effective_alignment = if frame.text_direction.is_rtl() {
+                    match self.title_alignment {
+                        Alignment::Left => Alignment::Right,
+                        Alignment::Center => Alignment::Center,
+                        Alignment::Right => Alignment::Left,
+                    }
+                } else {
+                    self.title_alignment
+                };
+                let title_block_x = match effective_alignment {
                     Alignment::Left => area.x,
                     Alignment::Center => area
                         .x
@@ -797,5 +811,18 @@ mod tests {
         let rule = Rule::new().title(&huge);
         let c = rule.measure(Size::MAX);
         assert_eq!(c.preferred, Size::new(u16::MAX, 1));
+    }
+
+    #[test]
+    fn rule_mirrors_title_alignment_in_rtl() {
+        let rule = Rule::new().title("Hi").title_alignment(Alignment::Left);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 1, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+        rule.render(Rect::new(0, 0, 10, 1), &mut frame);
+
+        // Title block (" Hi ", len 4) is right-aligned to cols 6..10 -> "Hi" at 7..9.
+        assert_eq!(frame.buffer.get(7, 0).unwrap().content.as_char(), Some('H'));
+        assert_eq!(frame.buffer.get(8, 0).unwrap().content.as_char(), Some('i'));
     }
 }

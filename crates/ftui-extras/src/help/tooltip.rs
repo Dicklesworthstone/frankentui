@@ -325,10 +325,14 @@ impl Widget for Tooltip {
         let content_x = bounds.x + padding;
         let content_y = bounds.y + padding;
 
+        let scissor = frame.buffer.current_scissor();
         for (i, line) in lines.iter().enumerate() {
             let y = content_y + i as u16;
             if y >= bounds.bottom().saturating_sub(padding) {
                 break;
+            }
+            if y < scissor.y || y >= scissor.bottom() {
+                continue;
             }
 
             let mut x = content_x;
@@ -337,23 +341,26 @@ impl Widget for Tooltip {
                 if w == 0 {
                     continue;
                 }
-                if x + w as u16 > bounds.right().saturating_sub(padding) {
+                let next_x = x.saturating_add(w as u16);
+                if next_x > bounds.right().saturating_sub(padding) {
                     break;
                 }
 
                 // Write the whole grapheme. Only its first scalar went in, so
                 // combining marks, ZWJ parts and skin tones were dropped.
-                let content = grapheme_content(frame, grapheme, w);
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    cell.content = content;
-                }
-                // Mark continuation cells for wide chars
-                for offset in 1..w {
-                    if let Some(cell) = frame.buffer.get_mut(x + offset as u16, y) {
-                        cell.content = CellContent::CONTINUATION;
+                if x >= scissor.x && next_x <= scissor.right() {
+                    let content = grapheme_content(frame, grapheme, w);
+                    if let Some(cell) = frame.buffer.get_mut(x, y) {
+                        cell.content = content;
+                    }
+                    // Mark continuation cells for wide chars
+                    for offset in 1..w {
+                        if let Some(cell) = frame.buffer.get_mut(x + offset as u16, y) {
+                            cell.content = CellContent::CONTINUATION;
+                        }
                     }
                 }
-                x += w as u16;
+                x = next_x;
             }
         }
 
@@ -389,15 +396,16 @@ impl Widget for Tooltip {
     }
 }
 
-/// Apply a style to all cells in a rectangular area.
+/// Apply a style to all cells in a rectangular area, respecting the active scissor.
 fn apply_style_to_area(buf: &mut ftui_render::buffer::Buffer, area: Rect, style: &Style) {
     if style.is_empty() {
         return;
     }
+    let clipped = area.intersection(&buf.current_scissor());
     let fg = style.fg;
     let bg = style.bg;
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
+    for y in clipped.y..clipped.bottom() {
+        for x in clipped.x..clipped.right() {
             if let Some(cell) = buf.get_mut(x, y) {
                 if let Some(fg) = fg {
                     cell.fg = fg;
@@ -1424,6 +1432,36 @@ mod tests {
         assert!(
             skel.buffer
                 .get(bounds.x + 1, bounds.y + 1)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tooltip_respects_scissor_clipping() {
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let bg = PackedRgba::rgb(50, 60, 70);
+        let tooltip = Tooltip::new("HelloTooltip")
+            .for_widget(Rect::new(2, 0, 6, 1))
+            .config(TooltipConfig::default().style(Style::new().bg(bg)));
+        let area = Rect::new(0, 0, 40, 8);
+        let bounds = tooltip.bounds(area);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(40, 8, &mut pool);
+        frame
+            .buffer
+            .push_scissor(Rect::new(bounds.x, bounds.y, 4, bounds.height));
+        tooltip.render(area, &mut frame);
+        frame.buffer.pop_scissor();
+
+        assert_eq!(frame.buffer.get(bounds.x, bounds.y).unwrap().bg, bg);
+        assert_ne!(frame.buffer.get(bounds.x + 6, bounds.y + 1).unwrap().bg, bg);
+        assert!(
+            frame
+                .buffer
+                .get(bounds.x + 6, bounds.y + 1)
                 .unwrap()
                 .is_empty()
         );

@@ -1293,6 +1293,17 @@ impl Widget for Backdrop {
         let h = clipped.height;
         let len = w as usize * h as usize;
 
+        // Derive quality from frame degradation level, with area-based clamping.
+        // Override takes precedence if set (for demos/testing).
+        let quality = self.quality_override.unwrap_or_else(|| {
+            FxQuality::from_degradation_with_area(frame.buffer.degradation, len)
+        });
+        if !quality.is_enabled()
+            || (self.quality_override.is_none() && !frame.buffer.degradation.apply_styling())
+        {
+            return;
+        }
+
         // Grow-only buffer; never shrink.
         {
             let mut buf = self.fx_buf.borrow_mut();
@@ -1314,12 +1325,6 @@ impl Widget for Backdrop {
                 *last = (w, h);
             }
         }
-
-        // Derive quality from frame degradation level, with area-based clamping.
-        // Override takes precedence if set (for demos/testing).
-        let quality = self.quality_override.unwrap_or_else(|| {
-            FxQuality::from_degradation_with_area(frame.buffer.degradation, len)
-        });
 
         let ctx = FxContext {
             width: w,
@@ -3246,5 +3251,31 @@ mod tests {
 
         // base_fill should be updated to light theme's bg_surface
         assert_eq!(backdrop.base_fill, light.bg_surface);
+    }
+
+    #[test]
+    fn backdrop_skips_painting_when_off_or_no_styling() {
+        use ftui_render::budget::DegradationLevel;
+
+        let theme = ThemeInputs::default_dark();
+        let backdrop = Backdrop::new(Box::new(SolidBg), theme);
+        let area = Rect::new(0, 0, 6, 4);
+        let mut pool = GraphemePool::new();
+
+        for level in [
+            DegradationLevel::NoStyling,
+            DegradationLevel::EssentialOnly,
+            DegradationLevel::Skeleton,
+            DegradationLevel::SkipFrame,
+        ] {
+            let mut frame = Frame::new(6, 4, &mut pool);
+            frame.set_degradation(level);
+            backdrop.render(area, &mut frame);
+            assert_eq!(
+                frame.buffer.get(0, 0).unwrap().bg,
+                PackedRgba::TRANSPARENT,
+                "Backdrop must not paint background colors at {level:?}"
+            );
+        }
     }
 }

@@ -683,7 +683,9 @@ impl JsonView {
             x = draw_text_span(frame, x, y, text, style, max_x);
         }
         if is_cursor && styling {
-            for cx in area.x..area.right() {
+            let row_clip =
+                Rect::new(area.x, y, area.width, 1).intersection(&frame.buffer.current_scissor());
+            for cx in row_clip.x..row_clip.right() {
                 if let Some(cell) = frame.buffer.get_mut(cx, y) {
                     crate::apply_style(cell, self.cursor_style);
                 }
@@ -2127,5 +2129,24 @@ mod tests {
         ));
         assert!(state.handle_event(&scroll_down));
         assert!(state.cursor_line > 1);
+    }
+
+    #[test]
+    fn cursor_highlight_respects_scissor() {
+        let bg = PackedRgba::rgb(12, 34, 56);
+        let view = JsonView::new(r#"{"a": 1}"#).with_cursor_style(Style::new().bg(bg));
+        let mut state = JsonViewState::new();
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::new(20, 4, &mut pool);
+        frame.buffer.push_scissor(Rect::new(0, 0, 4, 4));
+        StatefulWidget::render(&view, Rect::new(0, 0, 20, 4), &mut frame, &mut state);
+        frame.buffer.pop_scissor();
+
+        assert_eq!(frame.buffer.get(0, 0).unwrap().bg, bg);
+        assert_ne!(
+            frame.buffer.get(10, 0).unwrap().bg,
+            bg,
+            "cursor highlight must not leak past scissor"
+        );
     }
 }

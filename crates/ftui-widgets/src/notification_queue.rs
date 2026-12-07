@@ -250,9 +250,12 @@ impl Widget for NotificationStack<'_> {
             return;
         }
 
-        let positions = self
-            .queue
-            .calculate_positions(area.width, area.height, self.margin);
+        let positions = self.queue.calculate_positions_for_direction(
+            area.width,
+            area.height,
+            self.margin,
+            frame.text_direction.is_rtl(),
+        );
 
         for (toast, (_, rel_x, rel_y)) in self.queue.visible().iter().zip(positions.iter()) {
             let (toast_width, toast_height) = toast.calculate_dimensions();
@@ -502,9 +505,32 @@ impl NotificationQueue {
         terminal_height: u16,
         margin: u16,
     ) -> Vec<(ToastId, u16, u16)> {
+        self.calculate_positions_for_direction(terminal_width, terminal_height, margin, false)
+    }
+
+    /// Calculate stacking positions for all visible toasts, optionally mirroring
+    /// horizontal anchor corners for RTL layouts.
+    pub fn calculate_positions_for_direction(
+        &self,
+        terminal_width: u16,
+        terminal_height: u16,
+        margin: u16,
+        rtl: bool,
+    ) -> Vec<(ToastId, u16, u16)> {
         let mut positions = Vec::with_capacity(self.visible.len());
+        let effective_pos = if rtl {
+            match self.config.position {
+                ToastPosition::TopLeft => ToastPosition::TopRight,
+                ToastPosition::TopRight => ToastPosition::TopLeft,
+                ToastPosition::BottomLeft => ToastPosition::BottomRight,
+                ToastPosition::BottomRight => ToastPosition::BottomLeft,
+                other => other,
+            }
+        } else {
+            self.config.position
+        };
         let is_top = matches!(
-            self.config.position,
+            effective_pos,
             ToastPosition::TopLeft | ToastPosition::TopCenter | ToastPosition::TopRight
         );
 
@@ -512,7 +538,7 @@ impl NotificationQueue {
 
         for toast in &self.visible {
             let (toast_width, toast_height) = toast.calculate_dimensions();
-            let (base_x, base_y) = self.config.position.calculate_position(
+            let (base_x, base_y) = effective_pos.calculate_position(
                 terminal_width,
                 terminal_height,
                 toast_width,
@@ -1140,5 +1166,21 @@ mod tests {
         );
         assert_eq!(q3.handle_mouse(&click), None);
         assert!(!q3.visible()[0].state.dismissed);
+    }
+
+    #[test]
+    fn notification_stack_mirrors_corner_in_rtl() {
+        let mut queue =
+            NotificationQueue::new(QueueConfig::default().position(ToastPosition::TopRight));
+        queue.push(
+            Toast::new("Saved").no_animation(),
+            NotificationPriority::Normal,
+        );
+        queue.tick(Duration::from_millis(16));
+
+        let ltr_pos = queue.calculate_positions_for_direction(60, 20, 1, false);
+        let rtl_pos = queue.calculate_positions_for_direction(60, 20, 1, true);
+        assert!(ltr_pos[0].1 > 20, "LTR TopRight should sit on right edge");
+        assert_eq!(rtl_pos[0].1, 1, "RTL TopRight should mirror to left margin");
     }
 }

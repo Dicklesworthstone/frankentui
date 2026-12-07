@@ -94,9 +94,10 @@ impl<W: Widget> Widget for Padding<W> {
 
         // Padding owns the full wrapper rect. Clear stale child glyphs before
         // rendering the current inner area while preserving any parent-applied
-        // styling already present in the buffer.
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
+        // styling already present in the buffer and respecting the active scissor.
+        let clear = area.intersection(&frame.buffer.current_scissor());
+        for y in clear.y..clear.bottom() {
+            for x in clear.x..clear.right() {
                 if let Some(cell) = frame.buffer.get_mut(x, y) {
                     cell.content = ftui_render::cell::CellContent::EMPTY;
                 }
@@ -136,8 +137,9 @@ impl<W: StatefulWidget> StatefulWidget for Padding<W> {
             return;
         }
 
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
+        let clear = area.intersection(&frame.buffer.current_scissor());
+        for y in clear.y..clear.bottom() {
+            for x in clear.x..clear.right() {
                 if let Some(cell) = frame.buffer.get_mut(x, y) {
                     cell.content = ftui_render::cell::CellContent::EMPTY;
                 }
@@ -519,5 +521,22 @@ mod tests {
         assert!(frame.buffer.get(0, 0).unwrap().is_empty());
         // (2,2) is inside inner, should be written
         assert_eq!(frame.buffer.get(2, 2).unwrap().content.as_char(), Some('Y'));
+    }
+
+    #[test]
+    fn padding_clear_respects_outer_scissor() {
+        let pad = Padding::new(Fill('X'), Sides::all(1));
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(6, 4, &mut pool);
+        frame.buffer.set(0, 0, Cell::from_char('K'));
+        frame.buffer.push_scissor(Rect::new(2, 0, 4, 4));
+        pad.render(Rect::new(0, 0, 6, 4), &mut frame);
+        frame.buffer.pop_scissor();
+
+        assert_eq!(
+            frame.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('K'),
+            "Padding clear must not erase cells outside the active scissor"
+        );
     }
 }

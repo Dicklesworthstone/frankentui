@@ -4354,6 +4354,20 @@ impl StyledText {
 
     /// Render at a specific position.
     pub fn render_at(&self, x: u16, y: u16, frame: &mut Frame) {
+        let bounds = Rect::new(0, 0, frame.buffer.width(), frame.buffer.height());
+        self.render_in_area(x, y, bounds, frame);
+    }
+
+    /// Render at `(x, y)` clamped within `bounds`.
+    fn render_in_area(&self, x: u16, y: u16, bounds: Rect, frame: &mut Frame) {
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() || bounds.is_empty() || y < bounds.y || y >= bounds.bottom() {
+            return;
+        }
+
+        let apply_styling = deg.apply_styling();
+        let render_decorative = deg.render_decorative();
+
         struct Run<'a> {
             idx: usize,
             grapheme: &'a str,
@@ -4370,6 +4384,9 @@ impl StyledText {
                 continue;
             }
             let base_px = x.saturating_add(col as u16);
+            if base_px >= bounds.right() || base_px.saturating_add(width as u16) > bounds.right() {
+                break;
+            }
             let simple_char = if width == 1 && grapheme.chars().count() == 1 {
                 grapheme.chars().next()
             } else {
@@ -4396,7 +4413,7 @@ impl StyledText {
                 TextEffect::FadeIn { .. } | TextEffect::FadeOut { .. }
             )
         });
-        let has_position_effects = self.has_position_effects();
+        let has_position_effects = render_decorative && self.has_position_effects();
 
         let frame_width = frame.buffer.width();
         let frame_height = frame.buffer.height();
@@ -4404,7 +4421,10 @@ impl StyledText {
         // =====================================================================
         // Phase 1: Render glow layers (outermost first)
         // =====================================================================
-        if let Some(ref glow) = self.glow_config {
+        if render_decorative
+            && apply_styling
+            && let Some(ref glow) = self.glow_config
+        {
             // Iterate from layer 0 (outermost) to layers-1 (innermost)
             for layer_idx in 0..glow.layers {
                 let glow_color = glow.layer_color(layer_idx);
@@ -4424,10 +4444,10 @@ impl StyledText {
                         let glow_y = (y as i32).saturating_add(i32::from(*dy));
 
                         // Bounds check and render
-                        if glow_x >= 0
-                            && glow_x < i32::from(frame_width)
-                            && glow_y >= 0
-                            && glow_y < i32::from(frame_height)
+                        if glow_x >= i32::from(bounds.x)
+                            && glow_x < i32::from(bounds.right())
+                            && glow_y >= i32::from(bounds.y)
+                            && glow_y < i32::from(bounds.bottom())
                         {
                             let mut cell = Cell::new(content);
                             cell.fg = glow_color;
@@ -4441,24 +4461,30 @@ impl StyledText {
         // =====================================================================
         // Phase 2: Render shadows (first shadow = furthest from text)
         // =====================================================================
-        for shadow in &self.shadows {
-            let shadow_color = shadow.effective_color();
+        if render_decorative && apply_styling {
+            for shadow in &self.shadows {
+                let shadow_color = shadow.effective_color();
 
-            for run in &runs {
-                let content = if let Some(ch) = run.simple_char {
-                    CellContent::from_char(self.char_at(run.idx, ch))
-                } else {
-                    let id = frame.intern_with_width(run.grapheme, run.width as u8);
-                    CellContent::from_grapheme(id)
-                };
+                for run in &runs {
+                    let content = if let Some(ch) = run.simple_char {
+                        CellContent::from_char(self.char_at(run.idx, ch))
+                    } else {
+                        let id = frame.intern_with_width(run.grapheme, run.width as u8);
+                        CellContent::from_grapheme(id)
+                    };
 
-                // Apply shadow offset using the helper method
-                if let Some((shadow_x, shadow_y)) =
-                    shadow.apply_offset(run.base_px, y, frame_width, frame_height)
-                {
-                    let mut cell = Cell::new(content);
-                    cell.fg = shadow_color;
-                    frame.buffer.set_fast(shadow_x, shadow_y, cell);
+                    // Apply shadow offset using the helper method
+                    if let Some((shadow_x, shadow_y)) =
+                        shadow.apply_offset(run.base_px, y, frame_width, frame_height)
+                        && shadow_x >= bounds.x
+                        && shadow_x < bounds.right()
+                        && shadow_y >= bounds.y
+                        && shadow_y < bounds.bottom()
+                    {
+                        let mut cell = Cell::new(content);
+                        cell.fg = shadow_color;
+                        frame.buffer.set_fast(shadow_x, shadow_y, cell);
+                    }
                 }
             }
         }
@@ -4466,7 +4492,10 @@ impl StyledText {
         // =====================================================================
         // Phase 2.5: Render outline/border (after shadows, before main text)
         // =====================================================================
-        if let Some(ref outline) = self.outline_config {
+        if render_decorative
+            && apply_styling
+            && let Some(ref outline) = self.outline_config
+        {
             // For Double style, we render two passes: outer ring first, then inner
             let passes = if outline.is_double() { 2 } else { 1 };
 
@@ -4513,10 +4542,10 @@ impl StyledText {
                         let outline_y = (y as i32).saturating_add(i32::from(*dy));
 
                         // Bounds check and render
-                        if outline_x >= 0
-                            && outline_x < i32::from(frame_width)
-                            && outline_y >= 0
-                            && outline_y < i32::from(frame_height)
+                        if outline_x >= i32::from(bounds.x)
+                            && outline_x < i32::from(bounds.right())
+                            && outline_y >= i32::from(bounds.y)
+                            && outline_y < i32::from(bounds.bottom())
                         {
                             let mut cell = Cell::new(content);
                             cell.fg = outline_color;
@@ -4542,8 +4571,13 @@ impl StyledText {
                 CellContent::from_grapheme(id)
             };
 
-            // Skip fully transparent
-            if color.r() == 0 && color.g() == 0 && color.b() == 0 && has_fade_effect {
+            // Skip fully transparent when styling is active
+            if apply_styling
+                && color.r() == 0
+                && color.g() == 0
+                && color.b() == 0
+                && has_fade_effect
+            {
                 continue;
             }
             if !matches!(content.as_char(), Some(ch) if ch.is_whitespace()) {
@@ -4555,36 +4589,44 @@ impl StyledText {
                 let offset = self.char_offset(run.idx, total);
                 let clamped = offset.clamp_for_position(run.base_px, y, frame_width, frame_height);
 
-                let fx = (run.base_px as i32 + clamped.dx as i32).clamp(0, frame_width as i32 - 1)
-                    as u16;
-                let fy = (y as i32 + clamped.dy as i32).clamp(0, frame_height as i32 - 1) as u16;
+                let fx = (run.base_px as i32 + clamped.dx as i32).clamp(
+                    i32::from(bounds.x),
+                    i32::from(bounds.right().saturating_sub(1)),
+                ) as u16;
+                let fy = (y as i32 + clamped.dy as i32).clamp(
+                    i32::from(bounds.y),
+                    i32::from(bounds.bottom().saturating_sub(1)),
+                ) as u16;
                 (fx, fy)
             } else {
                 (run.base_px, y)
             };
 
             let mut cell = Cell::new(content);
-            cell.fg = color;
-            if let Some(bg) = self.bg_color {
-                cell.bg = bg;
-            }
+            if apply_styling {
+                cell.fg = color;
+                if let Some(bg) = self.bg_color {
+                    cell.bg = bg;
+                }
 
-            let mut flags = CellStyleFlags::empty();
-            if self.bold {
-                flags = flags.union(CellStyleFlags::BOLD);
+                let mut flags = CellStyleFlags::empty();
+                if self.bold {
+                    flags = flags.union(CellStyleFlags::BOLD);
+                }
+                if self.italic {
+                    flags = flags.union(CellStyleFlags::ITALIC);
+                }
+                if self.underline {
+                    flags = flags.union(CellStyleFlags::UNDERLINE);
+                }
+                cell.attrs = CellAttrs::new(flags, 0);
             }
-            if self.italic {
-                flags = flags.union(CellStyleFlags::ITALIC);
-            }
-            if self.underline {
-                flags = flags.union(CellStyleFlags::UNDERLINE);
-            }
-            cell.attrs = CellAttrs::new(flags, 0);
             frame.buffer.set_fast(final_x, final_y, cell);
         }
 
         // Render cursor if visible
-        if self.cursor_visible()
+        if render_decorative
+            && self.cursor_visible()
             && let Some(cursor_idx) = self.cursor_index()
         {
             let cursor_x = if cursor_idx >= total {
@@ -4597,22 +4639,26 @@ impl StyledText {
             if let Some(TextEffect::Cursor { style, .. }) = self.cursor_effect() {
                 let cursor_char = style.char();
 
-                // Bounds check
-                if cursor_x < frame_width
+                // Bounds and scissor check
+                if cursor_x >= bounds.x
+                    && cursor_x < bounds.right()
+                    && frame.buffer.current_scissor().contains(cursor_x, y)
                     && let Some(cell) = frame.buffer.get_mut(cursor_x, y)
                 {
                     cell.content = CellContent::from_char(cursor_char);
-                    cell.fg = self.base_color;
+                    if apply_styling {
+                        cell.fg = self.base_color;
 
-                    if let Some(bg) = self.bg_color {
-                        cell.bg = bg;
-                    }
+                        if let Some(bg) = self.bg_color {
+                            cell.bg = bg;
+                        }
 
-                    let mut flags = CellStyleFlags::empty();
-                    if self.bold {
-                        flags = flags.union(CellStyleFlags::BOLD);
+                        let mut flags = CellStyleFlags::empty();
+                        if self.bold {
+                            flags = flags.union(CellStyleFlags::BOLD);
+                        }
+                        cell.attrs = CellAttrs::new(flags, 0);
                     }
-                    cell.attrs = CellAttrs::new(flags, 0);
                 }
             }
         }
@@ -4654,7 +4700,13 @@ impl Widget for StyledText {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        self.render_at(area.x, area.y, frame);
+        let x = if frame.text_direction.is_rtl() {
+            let text_w = display_width(&self.text).min(area.width as usize) as u16;
+            area.right().saturating_sub(text_w)
+        } else {
+            area.x
+        };
+        self.render_in_area(x, area.y, area, frame);
     }
 }
 
@@ -4740,7 +4792,11 @@ impl TransitionOverlay {
 impl Widget for TransitionOverlay {
     fn render(&self, area: Rect, frame: &mut Frame) {
         let opacity = self.opacity();
-        if opacity < 0.01 || area.width < 10 || area.height < 3 {
+        if !frame.buffer.degradation.render_content()
+            || opacity < 0.01
+            || area.width < 10
+            || area.height < 3
+        {
             return;
         }
 
@@ -4764,7 +4820,7 @@ impl Widget for TransitionOverlay {
             .base_color(apply_alpha(self.primary_color, opacity))
             .bold()
             .time(self.time);
-        title_text.render_at(title_x, title_y, frame);
+        title_text.render_in_area(title_x, title_y, area, frame);
 
         // Render subtitle
         if !self.subtitle.is_empty() && title_y + 1 < area.y + area.height {
@@ -4779,7 +4835,7 @@ impl Widget for TransitionOverlay {
                 .base_color(self.secondary_color)
                 .italic()
                 .time(self.time);
-            subtitle_text.render_at(subtitle_x, subtitle_y, frame);
+            subtitle_text.render_in_area(subtitle_x, subtitle_y, area, frame);
         }
     }
 }
@@ -10143,7 +10199,7 @@ impl StyledMultiLine {
         color
     }
 
-    /// Render one line of the multi-line block.
+    /// Render one line of the multi-line block within `bounds`.
     #[allow(clippy::too_many_arguments)]
     fn render_line(
         &self,
@@ -10154,10 +10210,14 @@ impl StyledMultiLine {
         total_width: usize,
         total_height: usize,
         opacity: f64,
+        bounds: Rect,
         frame: &mut Frame,
     ) {
-        let frame_width = frame.buffer.width();
-        let frame_height = frame.buffer.height();
+        if y < bounds.y || y >= bounds.bottom() {
+            return;
+        }
+        let apply_styling = frame.buffer.degradation.apply_styling();
+        let scissor = frame.buffer.current_scissor();
 
         let mut flags = CellStyleFlags::empty();
         if self.bold {
@@ -10178,7 +10238,10 @@ impl StyledMultiLine {
             let px = x.saturating_add(col as u16);
             let py = y;
 
-            if px >= frame_width || py >= frame_height {
+            if px >= bounds.right() || px.saturating_add(width as u16) > bounds.right() {
+                break;
+            }
+            if px < bounds.x {
                 col = col.saturating_add(width);
                 continue;
             }
@@ -10189,7 +10252,9 @@ impl StyledMultiLine {
             }
 
             if grapheme == " " {
-                if let Some(bg) = self.bg_color
+                if apply_styling
+                    && let Some(bg) = self.bg_color
+                    && scissor.contains(px, py)
                     && let Some(cell) = frame.buffer.get_mut(px, py)
                 {
                     cell.bg = bg;
@@ -10209,10 +10274,12 @@ impl StyledMultiLine {
             };
 
             let mut cell = Cell::new(content);
-            cell.fg = color;
-            cell.attrs = attrs;
-            if let Some(bg) = self.bg_color {
-                cell.bg = bg;
+            if apply_styling {
+                cell.fg = color;
+                cell.attrs = attrs;
+                if let Some(bg) = self.bg_color {
+                    cell.bg = bg;
+                }
             }
             frame.buffer.set_fast(px, py, cell);
             col = col.saturating_add(width);
@@ -10226,6 +10293,7 @@ impl StyledMultiLine {
         y: u16,
         total_width: usize,
         reflection: &Reflection,
+        bounds: Rect,
         frame: &mut Frame,
     ) {
         let src_height = self.lines.len();
@@ -10270,6 +10338,7 @@ impl StyledMultiLine {
                     total_width,
                     src_height,
                     opacity,
+                    bounds,
                     frame,
                 );
             }
@@ -10278,6 +10347,15 @@ impl StyledMultiLine {
 
     /// Render the multi-line text at the given position.
     pub fn render_at(&self, x: u16, y: u16, frame: &mut Frame) {
+        let bounds = Rect::new(0, 0, frame.buffer.width(), frame.buffer.height());
+        self.render_in_area(x, y, bounds, frame);
+    }
+
+    fn render_in_area(&self, x: u16, y: u16, bounds: Rect, frame: &mut Frame) {
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() || bounds.is_empty() {
+            return;
+        }
         let total_width = self.width();
         let total_height = self.lines.len();
 
@@ -10288,13 +10366,25 @@ impl StyledMultiLine {
         // Render primary lines
         for (row, line) in self.lines.iter().enumerate() {
             let py = y.saturating_add(row as u16);
-            self.render_line(line, x, py, row, total_width, total_height, 1.0, frame);
+            self.render_line(
+                line,
+                x,
+                py,
+                row,
+                total_width,
+                total_height,
+                1.0,
+                bounds,
+                frame,
+            );
         }
 
         // Render reflection (with gap)
-        if let Some(ref reflection) = self.reflection {
+        if deg.render_decorative()
+            && let Some(ref reflection) = self.reflection
+        {
             let refl_y = y.saturating_add(total_height as u16 + reflection.gap);
-            self.render_reflection(x, refl_y, total_width, reflection, frame);
+            self.render_reflection(x, refl_y, total_width, reflection, bounds, frame);
         }
 
         if frame.a11y_enabled() {
@@ -10303,9 +10393,10 @@ impl StyledMultiLine {
                 y,
                 total_width.min(u16::MAX as usize) as u16,
                 total_height.min(u16::MAX as usize) as u16,
-            );
-            let bounds = rect.intersection(&frame.buffer.current_scissor());
-            if !bounds.is_empty() {
+            )
+            .intersection(&bounds);
+            let a11y_bounds = rect.intersection(&frame.buffer.current_scissor());
+            if !a11y_bounds.is_empty() {
                 let collapsed: String = self
                     .lines
                     .iter()
@@ -10325,7 +10416,7 @@ impl StyledMultiLine {
                         A11yNodeInfo::new(
                             A11yNodeInfo::stable_id_for(A11yRole::Label, rect),
                             A11yRole::Label,
-                            bounds,
+                            a11y_bounds,
                         )
                         .with_name(label),
                     );
@@ -10340,7 +10431,13 @@ impl Widget for StyledMultiLine {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        self.render_at(area.x, area.y, frame);
+        let x = if frame.text_direction.is_rtl() {
+            let block_w = self.width().min(area.width as usize) as u16;
+            area.right().saturating_sub(block_w)
+        } else {
+            area.x
+        };
+        self.render_in_area(x, area.y, area, frame);
     }
 }
 
@@ -10405,11 +10502,19 @@ impl SparkleField {
 
     /// Render sparkles to frame.
     pub fn render(&self, offset_x: u16, offset_y: u16, frame: &mut Frame) {
+        let deg = frame.buffer.degradation;
+        if !deg.render_decorative() {
+            return;
+        }
+        let apply_styling = deg.apply_styling();
+        let scissor = frame.buffer.current_scissor();
         for sparkle in &self.sparkles {
             let px = offset_x.saturating_add(sparkle.x as u16);
             let py = offset_y.saturating_add(sparkle.y as u16);
 
-            if let Some(cell) = frame.buffer.get_mut(px, py) {
+            if scissor.contains(px, py)
+                && let Some(cell) = frame.buffer.get_mut(px, py)
+            {
                 let b = (sparkle.brightness * 255.0) as u8;
                 // Use star characters for sparkle
                 let ch = if sparkle.brightness > 0.8 {
@@ -10420,7 +10525,9 @@ impl SparkleField {
                     '.'
                 };
                 cell.content = CellContent::from_char(ch);
-                cell.fg = PackedRgba::rgb(b, b, b.saturating_add(50));
+                if apply_styling {
+                    cell.fg = PackedRgba::rgb(b, b, b.saturating_add(50));
+                }
             }
         }
     }
@@ -10700,9 +10807,12 @@ impl MatrixRainState {
 
     /// Render the Matrix rain to a Frame.
     pub fn render(&self, area: Rect, frame: &mut Frame) {
-        if !self.initialized || area.is_empty() {
+        let deg = frame.buffer.degradation;
+        if !self.initialized || area.is_empty() || !deg.render_decorative() {
             return;
         }
+        let apply_styling = deg.apply_styling();
+        let scissor = frame.buffer.current_scissor();
 
         for col in &self.columns {
             // Column coordinates are relative to `area`.
@@ -10724,7 +10834,7 @@ impl MatrixRainState {
                 }
 
                 let py = area.y.saturating_add(char_y as u16);
-                if py >= area.bottom() {
+                if py >= area.bottom() || !scissor.contains(px, py) {
                     continue;
                 }
 
@@ -10749,9 +10859,11 @@ impl MatrixRainState {
                 // Write to frame buffer
                 if let Some(cell) = frame.buffer.get_mut(px, py) {
                     cell.content = CellContent::from_char(*ch);
-                    cell.fg = color;
-                    // Keep background as-is or set to black for proper Matrix look
-                    cell.bg = PackedRgba::rgb(0, 0, 0);
+                    if apply_styling {
+                        cell.fg = color;
+                        // Keep background as-is or set to black for proper Matrix look
+                        cell.bg = PackedRgba::rgb(0, 0, 0);
+                    }
                 }
             }
         }
@@ -11677,6 +11789,56 @@ mod preset_tests {
                     frame.buffer.get(x, y).unwrap().content.as_char().is_none(),
                     "MatrixRainState must not write outside offset area at ({x}, {y})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn styled_text_clamps_area_degrades_and_aligns_rtl() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::frame::TextDirection;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let styled = StyledText::new("ABCDEFGHIJ").base_color(PackedRgba::rgb(255, 0, 0));
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 2, &mut pool);
+        styled.render(Rect::new(2, 0, 4, 1), &mut frame);
+        assert_eq!(frame.buffer.get(5, 0).unwrap().content.as_char(), Some('D'));
+        assert!(frame.buffer.get(6, 0).unwrap().is_empty());
+
+        // NoStyling drops color styling while preserving glyphs.
+        let mut nostyle = Frame::new(20, 2, &mut pool);
+        nostyle.buffer.degradation = DegradationLevel::NoStyling;
+        styled.render(Rect::new(0, 0, 10, 1), &mut nostyle);
+        assert_eq!(
+            nostyle.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('A')
+        );
+        assert_ne!(
+            nostyle.buffer.get(0, 0).unwrap().fg,
+            PackedRgba::rgb(255, 0, 0)
+        );
+
+        // RTL right-aligns text within area.
+        let short = StyledText::new("Hi");
+        let mut rtl = Frame::new(10, 1, &mut pool);
+        rtl.text_direction = TextDirection::Rtl;
+        short.render(Rect::new(0, 0, 10, 1), &mut rtl);
+        assert_eq!(rtl.buffer.get(8, 0).unwrap().content.as_char(), Some('H'));
+        assert_eq!(rtl.buffer.get(9, 0).unwrap().content.as_char(), Some('i'));
+
+        // MatrixRainState skips under EssentialOnly and respects scissor under Full.
+        let mut rain = MatrixRainState::with_seed(42);
+        rain.init(8, 6);
+        for _ in 0..40 {
+            rain.update();
+        }
+        let mut ess = Frame::new(8, 6, &mut pool);
+        ess.buffer.degradation = DegradationLevel::EssentialOnly;
+        rain.render(Rect::new(0, 0, 8, 6), &mut ess);
+        for y in 0..6 {
+            for x in 0..8 {
+                assert!(ess.buffer.get(x, y).unwrap().is_empty());
             }
         }
     }

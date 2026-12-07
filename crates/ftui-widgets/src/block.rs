@@ -322,7 +322,16 @@ impl<'a> Block<'a> {
                 return;
             }
 
-            let x = match self.title_alignment {
+            let alignment = if frame.text_direction.is_rtl() {
+                match self.title_alignment {
+                    Alignment::Left => Alignment::Right,
+                    Alignment::Center => Alignment::Center,
+                    Alignment::Right => Alignment::Left,
+                }
+            } else {
+                self.title_alignment
+            };
+            let x = match alignment {
                 Alignment::Left => area.x.saturating_add(1),
                 Alignment::Center => area
                     .x
@@ -1423,6 +1432,22 @@ mod tests {
     fn chrome_size_saturates_at_u16_max() {
         let block = Block::new().padding(Sides::all(u16::MAX));
         assert_eq!(block.chrome_size(), (u16::MAX, u16::MAX));
+    }
+
+    #[test]
+    fn block_title_mirrors_alignment_in_rtl() {
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .title("Hi")
+            .title_alignment(Alignment::Left);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(10, 3, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+        block.render(Rect::new(0, 0, 10, 3), &mut frame);
+
+        // In RTL, Alignment::Left mirrors to right side (cols 7..9 inside 10-col border).
+        assert_eq!(frame.buffer.get(7, 0).unwrap().content.as_char(), Some('H'));
+        assert_eq!(frame.buffer.get(8, 0).unwrap().content.as_char(), Some('i'));
     }
 
     use proptest::prelude::*;

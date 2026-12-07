@@ -269,7 +269,16 @@ impl<'a, W> Panel<'a, W> {
         let text = self.ellipsize(text, available_width);
         let text_width = display_width(text.as_ref()).min(available_width);
 
-        let x = match alignment {
+        let effective_alignment = if frame.text_direction.is_rtl() {
+            match alignment {
+                Alignment::Left => Alignment::Right,
+                Alignment::Center => Alignment::Center,
+                Alignment::Right => Alignment::Left,
+            }
+        } else {
+            alignment
+        };
+        let x = match effective_alignment {
             Alignment::Left => area.x.saturating_add(1),
             Alignment::Center => area
                 .x
@@ -307,7 +316,16 @@ impl<'a, W> Panel<'a, W> {
         let text = self.ellipsize(text, available_width);
         let text_width = display_width(text.as_ref()).min(available_width);
 
-        let x = match alignment {
+        let effective_alignment = if frame.text_direction.is_rtl() {
+            match alignment {
+                Alignment::Left => Alignment::Right,
+                Alignment::Center => Alignment::Center,
+                Alignment::Right => Alignment::Left,
+            }
+        } else {
+            alignment
+        };
+        let x = match effective_alignment {
             Alignment::Left => area.x.saturating_add(1),
             Alignment::Center => area
                 .x
@@ -981,5 +999,23 @@ mod tests {
 
         assert_eq!(cell_char(&frame, 0, 0), Some('X'));
         assert!(frame.buffer.get(1, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn panel_title_and_subtitle_mirror_alignment_in_rtl() {
+        let panel = Panel::new(MarkerWidget)
+            .borders(Borders::ALL)
+            .title("Top")
+            .title_alignment(Alignment::Left)
+            .subtitle("Bot")
+            .subtitle_alignment(Alignment::Left);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(12, 4, &mut pool);
+        frame.text_direction = ftui_render::frame::TextDirection::Rtl;
+        panel.render(Rect::new(0, 0, 12, 4), &mut frame);
+
+        // Right-aligned inside top/bottom border: cols 8..11.
+        assert_eq!(cell_char(&frame, 8, 0), Some('T'));
+        assert_eq!(cell_char(&frame, 8, 3), Some('B'));
     }
 }

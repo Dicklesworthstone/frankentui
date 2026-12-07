@@ -265,6 +265,12 @@ fn clear_area(frame: &mut Frame, area: Rect) {
 
 /// Render a fallback error indicator in the given area.
 fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
+    let deg = frame.buffer.degradation;
+    if !deg.render_content() {
+        clear_area(frame, area);
+        return;
+    }
+
     if frame.a11y_enabled() {
         let bounds = area.intersection(&frame.buffer.current_scissor());
         if !bounds.is_empty() {
@@ -298,25 +304,61 @@ fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
         }
     }
 
+    let apply_styling = deg.apply_styling();
+    let is_rtl = frame.text_direction.is_rtl();
     let error_fg = PackedRgba::rgb(255, 60, 60);
     let error_bg = PackedRgba::rgb(40, 0, 0);
-    let error_style = Style::new().fg(error_fg).bg(error_bg);
-    let border_style = Style::new().fg(error_fg);
+    let error_style = if apply_styling {
+        Style::new().fg(error_fg).bg(error_bg)
+    } else {
+        Style::default()
+    };
+    let border_style = if apply_styling {
+        Style::new().fg(error_fg)
+    } else {
+        Style::default()
+    };
 
     // The fallback owns the full area. Clear any stale glyphs first so the
     // error panel fully replaces prior widget content on re-render.
     clear_area(frame, area);
-    set_style_area(&mut frame.buffer, area, Style::new().bg(error_bg));
+    if apply_styling {
+        set_style_area(&mut frame.buffer, area, Style::new().bg(error_bg));
+    }
+
+    if !deg.render_decorative() {
+        // EssentialOnly: skip decorative box borders, render compact message directly.
+        let msg = format!("! {}", error.message);
+        let msg_w = display_width(&msg).min(area.width as usize) as u16;
+        let x = if is_rtl {
+            area.right().saturating_sub(msg_w)
+        } else {
+            area.x
+        };
+        draw_text_span(frame, x, area.y, &msg, error_style, area.right());
+        return;
+    }
 
     if area.width < 3 || area.height < 1 {
         // Too small for border, just show "!"
         if area.width >= 1 && area.height >= 1 {
             let mut cell = Cell::from_char('!');
             apply_style(&mut cell, error_style);
-            frame.buffer.set_fast(area.x, area.y, cell);
+            let x = if is_rtl {
+                area.right().saturating_sub(1)
+            } else {
+                area.x
+            };
+            frame.buffer.set_fast(x, area.y, cell);
         }
         return;
     }
+
+    let (tl, tr, bl, br, h, v) = if deg.use_unicode_borders() {
+        ('┌', '┐', '└', '┘', '─', '│')
+    } else {
+        ('+', '+', '+', '+', '-', '|')
+    };
 
     let top = area.y;
     let bottom = area.y.saturating_add(area.height).saturating_sub(1);
@@ -326,11 +368,11 @@ fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
     // Top border
     for x in left..=right {
         let c = if x == left && area.height > 1 {
-            '┌'
+            tl
         } else if x == right && area.height > 1 {
-            '┐'
+            tr
         } else {
-            '─'
+            h
         };
         let mut cell = Cell::from_char(c);
         apply_style(&mut cell, border_style);
@@ -341,11 +383,11 @@ fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
     if area.height > 1 {
         for x in left..=right {
             let c = if x == left {
-                '└'
+                bl
             } else if x == right {
-                '┘'
+                br
             } else {
-                '─'
+                h
             };
             let mut cell = Cell::from_char(c);
             apply_style(&mut cell, border_style);
@@ -356,11 +398,11 @@ fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
     // Side borders
     if area.height > 2 {
         for y in (top + 1)..bottom {
-            let mut cell_l = Cell::from_char('│');
+            let mut cell_l = Cell::from_char(v);
             apply_style(&mut cell_l, border_style);
             frame.buffer.set_fast(left, y, cell_l);
 
-            let mut cell_r = Cell::from_char('│');
+            let mut cell_r = Cell::from_char(v);
             apply_style(&mut cell_r, border_style);
             frame.buffer.set_fast(right, y, cell_r);
         }
@@ -368,14 +410,27 @@ fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
 
     // Title "[Error]" on top border
     if area.width >= 9 {
-        let title_x = left.saturating_add(1);
-        draw_text_span(frame, title_x, top, "[Error]", border_style, right);
+        let title = "[Error]";
+        let title_x = if is_rtl {
+            right.saturating_sub(display_width(title) as u16)
+        } else {
+            left.saturating_add(1)
+        };
+        draw_text_span(frame, title_x, top, title, border_style, right);
     }
 
     // Error message inside
     if area.height >= 3 && area.width >= 5 {
-        let inner_left = left.saturating_add(2);
-        let inner_right = right;
+        let inner_left = if is_rtl {
+            left.saturating_add(1)
+        } else {
+            left.saturating_add(2)
+        };
+        let inner_right = if is_rtl {
+            right.saturating_sub(1)
+        } else {
+            right
+        };
         let inner_y = top.saturating_add(1);
         let max_chars = (inner_right.saturating_sub(inner_left)) as usize;
 
@@ -396,15 +451,35 @@ fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
             format!("! {}", error.message)
         };
 
-        draw_text_span(frame, inner_left, inner_y, &msg, error_style, inner_right);
+        let aligned_x = |text: &str| -> u16 {
+            if is_rtl {
+                let w = display_width(text).min(max_chars) as u16;
+                inner_right.saturating_sub(w)
+            } else {
+                inner_left
+            }
+        };
+
+        draw_text_span(
+            frame,
+            aligned_x(&msg),
+            inner_y,
+            &msg,
+            error_style,
+            inner_right,
+        );
 
         // Widget name on next line if space
         if area.height >= 4 {
             let name_msg = format!("  in: {}", error.widget_name);
-            let name_style = Style::new().fg(PackedRgba::rgb(180, 180, 180)).bg(error_bg);
+            let name_style = if apply_styling {
+                Style::new().fg(PackedRgba::rgb(180, 180, 180)).bg(error_bg)
+            } else {
+                Style::default()
+            };
             draw_text_span(
                 frame,
-                inner_left,
+                aligned_x(&name_msg),
                 inner_y.saturating_add(1),
                 &name_msg,
                 name_style,
@@ -414,12 +489,17 @@ fn render_error_fallback(frame: &mut Frame, area: Rect, error: &CapturedError) {
 
         // Retry hint on next available line
         if area.height >= 5 {
-            let hint_style = Style::new().fg(PackedRgba::rgb(120, 120, 120)).bg(error_bg);
+            let hint = "  Press R to retry";
+            let hint_style = if apply_styling {
+                Style::new().fg(PackedRgba::rgb(120, 120, 120)).bg(error_bg)
+            } else {
+                Style::default()
+            };
             draw_text_span(
                 frame,
-                inner_left,
+                aligned_x(hint),
                 inner_y.saturating_add(2),
-                "  Press R to retry",
+                hint,
                 hint_style,
                 inner_right,
             );
@@ -483,11 +563,15 @@ impl Widget for FallbackWidget {
         render_error_fallback(frame, area, &self.error);
 
         // If retry hint is disabled, overwrite it with background
-        if !self.show_retry_hint && area.height >= 5 {
-            let error_bg = PackedRgba::rgb(40, 0, 0);
-            let bg_style = Style::new().bg(error_bg);
+        let deg = frame.buffer.degradation;
+        if !self.show_retry_hint && deg.render_decorative() && area.height >= 5 {
+            let bg_style = if deg.apply_styling() {
+                Style::new().bg(PackedRgba::rgb(40, 0, 0))
+            } else {
+                Style::default()
+            };
             let inner_y = area.y.saturating_add(3);
-            let inner_left = area.x.saturating_add(2);
+            let inner_left = area.x.saturating_add(1);
             let inner_right = area.x.saturating_add(area.width).saturating_sub(1);
             // Clear the retry hint line
             for x in inner_left..inner_right {
@@ -1211,5 +1295,53 @@ mod tests {
         render_n(&boundary, &mut state, 5);
         assert!(matches!(state, ErrorBoundaryState::Failed(_)));
         assert_eq!(boundary.inner.0.get(), 3);
+    }
+
+    #[test]
+    fn fallback_respects_degradation_and_rtl() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::frame::TextDirection;
+
+        let fb = FallbackWidget::from_message("Boom", "Chart");
+        let area = Rect::new(0, 0, 24, 5);
+        let mut pool = GraphemePool::new();
+
+        // SimpleBorders uses ASCII corners.
+        let mut simple = Frame::new(24, 5, &mut pool);
+        simple.buffer.degradation = DegradationLevel::SimpleBorders;
+        fb.render(area, &mut simple);
+        assert_eq!(
+            simple.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('+')
+        );
+
+        // NoStyling drops error background color.
+        let mut nostyle = Frame::new(24, 5, &mut pool);
+        nostyle.buffer.degradation = DegradationLevel::NoStyling;
+        fb.render(area, &mut nostyle);
+        assert_ne!(
+            nostyle.buffer.get(0, 0).unwrap().bg,
+            PackedRgba::rgb(40, 0, 0)
+        );
+
+        // EssentialOnly renders compact message without decorative box corners.
+        let mut ess = Frame::new(24, 5, &mut pool);
+        ess.buffer.degradation = DegradationLevel::EssentialOnly;
+        fb.render(area, &mut ess);
+        assert_eq!(ess.buffer.get(0, 0).unwrap().content.as_char(), Some('!'));
+
+        // Skeleton clears area.
+        let mut skel = Frame::new(24, 5, &mut pool);
+        skel.buffer.set(0, 0, Cell::from_char('X'));
+        skel.buffer.degradation = DegradationLevel::Skeleton;
+        fb.render(area, &mut skel);
+        assert_eq!(skel.buffer.get(0, 0).unwrap().content.as_char(), Some(' '));
+
+        // RTL places "[Error]" at right side of top border.
+        let mut rtl = Frame::new(24, 5, &mut pool);
+        rtl.text_direction = TextDirection::Rtl;
+        fb.render(area, &mut rtl);
+        assert_eq!(rtl.buffer.get(16, 0).unwrap().content.as_char(), Some('['));
+        assert_eq!(rtl.buffer.get(22, 0).unwrap().content.as_char(), Some(']'));
     }
 }

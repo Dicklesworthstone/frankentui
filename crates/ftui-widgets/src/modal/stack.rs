@@ -184,6 +184,13 @@ pub trait StackModal: Send {
         true
     }
 
+    /// Optional accessible dialog name announced to screen readers.
+    ///
+    /// Defaults to `None` (the stack falls back to `"Modal"`).
+    fn accessibility_name(&self) -> Option<&str> {
+        None
+    }
+
     /// Get the IDs of focusable widgets within this modal.
     ///
     /// These IDs are used to create a focus group when the modal opens.
@@ -553,7 +560,12 @@ impl ModalStack {
     /// Modals are rendered from bottom to top. Lower modals have reduced
     /// backdrop opacity to create a visual depth effect.
     pub fn render(&self, frame: &mut Frame, screen: Rect) {
-        if self.modals.is_empty() {
+        if self.modals.is_empty() || screen.is_empty() {
+            return;
+        }
+
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
             return;
         }
 
@@ -578,14 +590,14 @@ impl ModalStack {
                 "modal.render",
                 modal_type = modal.modal.modal_type(),
                 focus_trapped = (modal.focus_group_id.is_some() && modal.modal.aria_modal()),
-                backdrop_active = (opacity > 0.0),
+                backdrop_active = (deg.apply_styling() && opacity > 0.0),
                 render_duration_us = tracing::field::Empty,
             );
             #[cfg(feature = "tracing")]
             let _render_guard = render_span.enter();
 
             // Render backdrop
-            if opacity > 0.0 {
+            if deg.apply_styling() && opacity > 0.0 {
                 let bg_color = modal.modal.backdrop_config().color.with_opacity(opacity);
                 set_style_area(&mut frame.buffer, screen, Style::new().bg(bg_color));
             }
@@ -618,8 +630,19 @@ impl ModalStack {
                     frame.register_hit(content_area, modal.hit_id, MODAL_HIT_CONTENT, 0);
                 }
 
-                // Render modal content
-                modal.modal.render_content(content_area, frame);
+                // Render modal content, scoped under an accessible Dialog node when enabled.
+                let bounds = content_area.intersection(&frame.buffer.current_scissor());
+                if modal.modal.aria_modal() && frame.a11y_enabled() && !bounds.is_empty() {
+                    use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                    let node =
+                        A11yNodeInfo::new(u64::from(modal.hit_id.id()), A11yRole::Dialog, bounds)
+                            .with_name(modal.modal.accessibility_name().unwrap_or("Modal"));
+                    frame.with_a11y_scope(node, |frame| {
+                        modal.modal.render_content(content_area, frame);
+                    });
+                } else {
+                    modal.modal.render_content(content_area, frame);
+                }
             });
 
             #[cfg(feature = "tracing")]
@@ -2406,5 +2429,74 @@ mod tests {
             snapshot.trap_pop_count >= 1,
             "expected focus.trap_pop event"
         );
+    }
+
+    #[test]
+    fn modal_stack_respects_degradation_and_emits_dialog_a11y_scope() {
+        use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+        use ftui_a11y::tree::A11yTreeBuilder;
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        struct ButtonWidget;
+        impl crate::Widget for ButtonWidget {
+            fn render(&self, area: Rect, frame: &mut Frame) {
+                frame.push_a11y(
+                    A11yNodeInfo::new(4242, A11yRole::Button, area).with_name("Confirm"),
+                );
+            }
+        }
+
+        let mut stack = ModalStack::new();
+        stack.push(Box::new(
+            WidgetModalEntry::new(ButtonWidget)
+                .size(
+                    ModalSizeConstraints::new()
+                        .min_width(10)
+                        .max_width(10)
+                        .min_height(4)
+                        .max_height(4),
+                )
+                .backdrop(BackdropConfig::new(PackedRgba::rgb(10, 20, 30), 1.0)),
+        ));
+
+        let screen = Rect::new(0, 0, 30, 12);
+        let mut pool = GraphemePool::new();
+
+        // Full render emits a Dialog scope around modal children.
+        let mut builder = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(30, 12, &mut pool);
+            frame.set_a11y(&mut builder);
+            stack.render(&mut frame, screen);
+            frame.finish_a11y();
+        }
+        let tree = builder.build();
+        let dialog = tree
+            .nodes()
+            .find(|n| n.role == A11yRole::Dialog)
+            .expect("ModalStack should emit Dialog a11y container");
+        assert!(dialog.children.contains(&4242));
+
+        // NoStyling omits backdrop background fill while still rendering content.
+        let mut nostyle = Frame::new(30, 12, &mut pool);
+        nostyle.buffer.degradation = DegradationLevel::NoStyling;
+        stack.render(&mut nostyle, screen);
+        assert_ne!(
+            nostyle.buffer.get(0, 0).unwrap().bg,
+            PackedRgba::rgb(10, 20, 30)
+        );
+
+        // Skeleton skips modal rendering completely.
+        let mut skel_builder = A11yTreeBuilder::new();
+        {
+            let mut skel = Frame::new(30, 12, &mut pool);
+            skel.set_a11y(&mut skel_builder);
+            skel.buffer.degradation = DegradationLevel::Skeleton;
+            stack.render(&mut skel, screen);
+            skel.finish_a11y();
+        }
+        assert!(skel_builder.build().nodes().next().is_none());
     }
 }

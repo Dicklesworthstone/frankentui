@@ -137,11 +137,13 @@ impl GlowingText {
     }
 
     /// Render cells without emitting accessibility metadata (used for decorative halos).
-    fn render_cells_at(&self, x: u16, y: u16, frame: &mut Frame) -> u16 {
-        if self.fade < 0.01 {
+    fn render_cells_in_bounds(&self, x: u16, y: u16, max_x: u16, frame: &mut Frame) -> u16 {
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() || self.fade < 0.01 || x >= max_x {
             return 0;
         }
 
+        let apply_styling = deg.apply_styling();
         let color = self.effective_color();
         let mut flags = CellStyleFlags::empty();
         if self.bold {
@@ -155,6 +157,9 @@ impl GlowingText {
             if w == 0 {
                 continue;
             }
+            if px >= max_x || px.saturating_add(w as u16) > max_x {
+                break;
+            }
             let content = if w > 1 || grapheme.chars().count() > 1 {
                 let id = frame.intern_with_width(grapheme, w as u8);
                 CellContent::from_grapheme(id)
@@ -165,8 +170,10 @@ impl GlowingText {
             };
 
             let mut cell = Cell::new(content);
-            cell.fg = color;
-            cell.attrs = attrs;
+            if apply_styling {
+                cell.fg = color;
+                cell.attrs = attrs;
+            }
             frame.buffer.set_fast(px, y, cell);
 
             px = px.saturating_add(w as u16);
@@ -174,9 +181,9 @@ impl GlowingText {
         px.saturating_sub(x)
     }
 
-    /// Render to a frame at the specified position.
-    pub fn render_at(&self, x: u16, y: u16, frame: &mut Frame) {
-        let width = self.render_cells_at(x, y, frame);
+    /// Render to a frame within `[x, max_x)`.
+    fn render_in_bounds(&self, x: u16, y: u16, max_x: u16, frame: &mut Frame) {
+        let width = self.render_cells_in_bounds(x, y, max_x, frame);
         if width > 0 && frame.a11y_enabled() {
             let row = Rect::new(x, y, width, 1);
             let bounds = row.intersection(&frame.buffer.current_scissor());
@@ -203,6 +210,12 @@ impl GlowingText {
             }
         }
     }
+
+    /// Render to a frame at the specified position.
+    pub fn render_at(&self, x: u16, y: u16, frame: &mut Frame) {
+        let max_x = frame.buffer.width();
+        self.render_in_bounds(x, y, max_x, frame);
+    }
 }
 
 impl Widget for GlowingText {
@@ -210,7 +223,13 @@ impl Widget for GlowingText {
         if area.height == 0 || area.width == 0 {
             return;
         }
-        self.render_at(area.x, area.y, frame);
+        let x = if frame.text_direction.is_rtl() {
+            let text_w = display_width(&self.text).min(area.width as usize) as u16;
+            area.right().saturating_sub(text_w)
+        } else {
+            area.x
+        };
+        self.render_in_bounds(x, area.y, area.right(), frame);
     }
 }
 
@@ -288,8 +307,9 @@ impl TransitionOverlay {
 
 impl Widget for TransitionOverlay {
     fn render(&self, area: Rect, frame: &mut Frame) {
+        let deg = frame.buffer.degradation;
         let opacity = self.opacity();
-        if opacity < 0.01 || area.width < 10 || area.height < 3 {
+        if !deg.render_content() || opacity < 0.01 || area.width < 10 || area.height < 3 {
             return;
         }
 
@@ -307,7 +327,7 @@ impl Widget for TransitionOverlay {
             .glow_intensity(glow)
             .fade(opacity)
             .bold();
-        title_text.render_at(title_x, title_y, frame);
+        title_text.render_in_bounds(title_x, title_y, area.right(), frame);
 
         // Render subtitle below (if there's room and subtitle exists)
         if !self.subtitle.is_empty() && title_y + 1 < area.y + area.height {
@@ -320,11 +340,11 @@ impl Widget for TransitionOverlay {
                 .glow(self.secondary_color)
                 .glow_intensity(glow * 0.5)
                 .fade(opacity * 0.9);
-            subtitle_text.render_at(subtitle_x, subtitle_y, frame);
+            subtitle_text.render_in_bounds(subtitle_x, subtitle_y, area.right(), frame);
         }
 
         // Optional: render decorative glow "halo" around title
-        if glow > 0.3 && title_y > 0 {
+        if deg.render_decorative() && glow > 0.3 && title_y > 0 {
             let halo_chars = "~ ~ ~";
             let halo_len = display_width(halo_chars) as u16;
             let halo_x = area.x + area.width.saturating_sub(halo_len) / 2;
@@ -334,7 +354,7 @@ impl Widget for TransitionOverlay {
                 let halo_above = GlowingText::new(halo_chars)
                     .color(self.primary_color)
                     .fade(opacity * 0.3);
-                halo_above.render_cells_at(halo_x, title_y - 1, frame);
+                halo_above.render_cells_in_bounds(halo_x, title_y - 1, area.right(), frame);
             }
 
             // Below subtitle
@@ -347,7 +367,7 @@ impl Widget for TransitionOverlay {
                 let halo_below = GlowingText::new(halo_chars)
                     .color(self.primary_color)
                     .fade(opacity * 0.3);
-                halo_below.render_cells_at(halo_x, bottom_y, frame);
+                halo_below.render_cells_in_bounds(halo_x, bottom_y, area.right(), frame);
             }
         }
     }
@@ -1030,5 +1050,33 @@ mod tests {
             !tree.nodes().any(|n| n.name.as_deref() == Some("Hidden")),
             "fade=0.0 GlowingText must not emit a ghost label"
         );
+    }
+
+    #[test]
+    fn glowing_text_clamps_area_degrades_and_aligns_rtl() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::frame::TextDirection;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let text = GlowingText::new("ABCDEFGHIJ").color(PackedRgba::rgb(255, 0, 0));
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 2, &mut pool);
+        text.render(Rect::new(2, 0, 4, 1), &mut frame);
+        assert_eq!(frame.buffer.get(5, 0).unwrap().content.as_char(), Some('D'));
+        assert!(frame.buffer.get(6, 0).unwrap().is_empty());
+
+        // Skeleton suppresses content.
+        let mut skel = Frame::new(20, 2, &mut pool);
+        skel.buffer.degradation = DegradationLevel::Skeleton;
+        text.render(Rect::new(0, 0, 10, 1), &mut skel);
+        assert!(skel.buffer.get(0, 0).unwrap().is_empty());
+
+        // RTL right-aligns text within area.
+        let short = GlowingText::new("Hi");
+        let mut rtl = Frame::new(10, 1, &mut pool);
+        rtl.text_direction = TextDirection::Rtl;
+        short.render(Rect::new(0, 0, 10, 1), &mut rtl);
+        assert_eq!(rtl.buffer.get(8, 0).unwrap().content.as_char(), Some('H'));
+        assert_eq!(rtl.buffer.get(9, 0).unwrap().content.as_char(), Some('i'));
     }
 }
