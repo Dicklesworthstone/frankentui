@@ -47,6 +47,8 @@ pub(crate) const TARGET_WIDGET_GALLERY: &str = "ftui.demo.gallery";
 pub(crate) const TARGET_VIRTUALIZED_SEARCH: &str = "ftui.demo.vsearch";
 /// Tracing target for the action timeline screen's aggregate telemetry.
 pub(crate) const TARGET_ACTION_TIMELINE: &str = "ftui.demo.timeline";
+/// Tracing target for runtime semantic gestures handled by the showcase shell.
+const TARGET_SHOWCASE_GESTURE: &str = "ftui.showcase.gesture";
 use ftui_core::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -5020,7 +5022,7 @@ impl Model for AppModel {
         self.gesture_count = self.gesture_count.saturating_add(1);
         self.last_gesture = Some(gesture.clone());
         tracing::debug!(
-            target: "ftui.showcase.gesture",
+            target: TARGET_SHOWCASE_GESTURE,
             gesture_count = self.gesture_count,
             gesture = ?gesture,
             screen = ?self.display_screen(),
