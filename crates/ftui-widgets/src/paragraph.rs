@@ -701,22 +701,40 @@ fn reorder_line_bidi(
     };
     let bidi_info = unicode_bidi::BidiInfo::new(&full_text, level);
     let mut byte_styles: Vec<Option<Style>> = Vec::with_capacity(full_text.len());
-    for span in line.spans() {
+    let mut byte_link_spans: Vec<Option<usize>> = Vec::with_capacity(full_text.len());
+    for (span_idx, span) in line.spans().iter().enumerate() {
         byte_styles.extend(std::iter::repeat_n(span.style, span.content.len()));
+        let link_span = span.link.as_ref().map(|_| span_idx);
+        byte_link_spans.extend(std::iter::repeat_n(link_span, span.content.len()));
     }
+
+    let link_for = |span_idx: Option<usize>| -> Option<&str> {
+        span_idx.and_then(|idx| line.spans().get(idx)?.link.as_deref())
+    };
+    let make_span = |text: String, style: Option<Style>, link_span: Option<usize>| {
+        let span = match style {
+            Some(st) => ftui_text::Span::styled(text, st),
+            None => ftui_text::Span::raw(text),
+        };
+        match link_for(link_span) {
+            Some(url) => span.link(url.to_owned()),
+            None => span,
+        }
+    };
 
     let mut new_spans: Vec<ftui_text::Span<'static>> = Vec::new();
     let mut current_str = String::new();
     let mut current_style: Option<Style> = None;
-    let mut push_cluster = |cluster: &str, style: Option<Style>| {
-        if !current_str.is_empty() && current_style != style {
+    let mut current_link_span: Option<usize> = None;
+    let mut push_cluster = |cluster: &str, style: Option<Style>, link_span: Option<usize>| {
+        if !current_str.is_empty()
+            && (current_style != style || link_for(current_link_span) != link_for(link_span))
+        {
             let text = std::mem::take(&mut current_str);
-            new_spans.push(match current_style {
-                Some(st) => ftui_text::Span::styled(text, st),
-                None => ftui_text::Span::raw(text),
-            });
+            new_spans.push(make_span(text, current_style, current_link_span));
         }
         current_style = style;
+        current_link_span = link_span;
         current_str.push_str(cluster);
     };
     for para in &bidi_info.paragraphs {
@@ -728,22 +746,20 @@ fn reorder_line_bidi(
                     .collect();
             let rtl = levels.get(run.start).is_some_and(|l| l.is_rtl());
             let style_at = |off: usize| byte_styles.get(run.start + off).copied().flatten();
+            let link_at = |off: usize| byte_link_spans.get(run.start + off).copied().flatten();
             if rtl {
                 for &(off, g) in clusters.iter().rev() {
-                    push_cluster(g, style_at(off));
+                    push_cluster(g, style_at(off), link_at(off));
                 }
             } else {
                 for &(off, g) in &clusters {
-                    push_cluster(g, style_at(off));
+                    push_cluster(g, style_at(off), link_at(off));
                 }
             }
         }
     }
     if !current_str.is_empty() {
-        new_spans.push(match current_style {
-            Some(st) => ftui_text::Span::styled(current_str, st),
-            None => ftui_text::Span::raw(current_str),
-        });
+        new_spans.push(make_span(current_str, current_style, current_link_span));
     }
     let line = ftui_text::Line::from_spans(new_spans);
     let width = line.width();
@@ -2148,5 +2164,36 @@ mod tests {
                 "WrapMode::Optimal row {y} must match with and without FrameArena"
             );
         }
+    }
+
+    #[cfg(feature = "bidi")]
+    #[test]
+    fn bidi_reordering_preserves_osc8_hyperlinks_on_rtl_lines() {
+        let line = ftui_text::Line::from_spans([
+            ftui_text::Span::raw("שלום "),
+            ftui_text::Span::raw("example.com").link("https://example.com"),
+        ]);
+        let para = Paragraph::new(ftui_text::Text::from_lines([line]));
+        let mut pool = GraphemePool::new();
+        let mut links = ftui_render::link_registry::LinkRegistry::new();
+        let mut frame = Frame::new(30, 1, &mut pool);
+        frame.set_links(&mut links);
+        para.render(Rect::new(0, 0, 30, 1), &mut frame);
+
+        let linked_cells = (0..30)
+            .filter_map(|x| frame.buffer.get(x, 0))
+            .filter(|c| {
+                frame
+                    .links
+                    .as_deref()
+                    .and_then(|r| r.get(c.attrs.link_id()))
+                    == Some("https://example.com")
+            })
+            .count();
+        assert_eq!(
+            linked_cells,
+            "example.com".len(),
+            "OSC 8 hyperlink must survive BiDi reordering on RTL lines"
+        );
     }
 }

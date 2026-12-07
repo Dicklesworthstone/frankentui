@@ -4,9 +4,12 @@
 
 use crate::{StatefulWidget, Widget};
 use ftui_core::geometry::Rect;
+use ftui_render::budget::DegradationLevel;
 use ftui_render::buffer::Buffer;
-use ftui_render::cell::Cell;
-use ftui_render::frame::Frame;
+use ftui_render::cell::{Cell, GraphemeId};
+use ftui_render::frame::{Frame, TextDirection};
+use ftui_render::grapheme_pool::GraphemePool;
+use ftui_render::link_registry::LinkRegistry;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
@@ -62,6 +65,49 @@ pub struct CachedWidget<W, K = NoCacheKey> {
 #[derive(Debug, Clone)]
 struct CachedBuffer {
     buffer: Buffer,
+    /// Snapshot of interned graphemes referenced by `buffer` so cache hits
+    /// invalidate cleanly if `GraphemePool::gc()` or `clear()` swept a slot.
+    graphemes: Vec<(GraphemeId, String)>,
+    /// Local OSC 8 hyperlink URLs referenced by `buffer` so cache hits
+    /// re-register and remap link IDs onto the live `Frame::links`.
+    links: Vec<(u32, String)>,
+}
+
+impl CachedBuffer {
+    fn from_parts(
+        buffer: Buffer,
+        pool: &GraphemePool,
+        link_registry: Option<&LinkRegistry>,
+    ) -> Self {
+        let mut graphemes: Vec<(GraphemeId, String)> = Vec::new();
+        let mut links: Vec<(u32, String)> = Vec::new();
+        for cell in buffer.cells() {
+            if let Some(id) = cell.content.grapheme_id()
+                && !graphemes.iter().any(|(existing, _)| *existing == id)
+                && let Some(text) = pool.get(id)
+            {
+                graphemes.push((id, text.to_owned()));
+            }
+            let link_id = cell.attrs.link_id();
+            if link_id != 0
+                && !links.iter().any(|(existing, _)| *existing == link_id)
+                && let Some(url) = link_registry.and_then(|reg| reg.get(link_id))
+            {
+                links.push((link_id, url.to_owned()));
+            }
+        }
+        Self {
+            buffer,
+            graphemes,
+            links,
+        }
+    }
+
+    fn graphemes_live(&self, pool: &GraphemePool) -> bool {
+        self.graphemes
+            .iter()
+            .all(|(id, text)| pool.get(*id) == Some(text.as_str()))
+    }
 }
 
 /// State for a cached widget.
@@ -71,6 +117,9 @@ pub struct CachedWidgetState {
     last_area: Option<Rect>,
     dirty: bool,
     last_key: Option<u64>,
+    last_degradation: Option<DegradationLevel>,
+    last_text_direction: Option<TextDirection>,
+    last_has_links: Option<bool>,
 }
 
 #[cfg(feature = "tracing")]
@@ -80,6 +129,8 @@ enum CacheMissReason {
     Dirty,
     AreaChanged,
     KeyChanged,
+    ContextChanged,
+    GraphemesStale,
 }
 
 impl<W> CachedWidget<W, NoCacheKey> {
@@ -200,8 +251,23 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
         let key = self.key.cache_key(&self.inner);
         let area_changed = state.last_area != Some(area);
         let key_changed = key != state.last_key;
+        let degradation = frame.buffer.degradation;
+        let text_direction = frame.text_direction;
+        let has_links = frame.links.is_some();
+        let context_changed = state.last_degradation != Some(degradation)
+            || state.last_text_direction != Some(text_direction)
+            || state.last_has_links != Some(has_links);
+        let graphemes_stale = state
+            .cache
+            .as_ref()
+            .is_some_and(|cache| !cache.graphemes_live(frame.pool));
 
-        let needs_render = state.cache.is_none() || state.dirty || area_changed || key_changed;
+        let needs_render = state.cache.is_none()
+            || state.dirty
+            || area_changed
+            || key_changed
+            || context_changed
+            || graphemes_stale;
 
         #[cfg(feature = "tracing")]
         let reason = if state.cache.is_none() {
@@ -210,22 +276,40 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             CacheMissReason::Dirty
         } else if area_changed {
             CacheMissReason::AreaChanged
-        } else {
+        } else if key_changed {
             CacheMissReason::KeyChanged
+        } else if context_changed {
+            CacheMissReason::ContextChanged
+        } else {
+            CacheMissReason::GraphemesStale
         };
 
         if needs_render {
             let local_area = Rect::from_size(area.width, area.height);
-            // Create a temporary frame for the inner widget
-            let mut cache_frame = Frame::new(area.width, area.height, frame.pool);
-            self.inner.render(local_area, &mut cache_frame);
-            // Extract the buffer from the frame for caching
-            state.cache = Some(CachedBuffer {
-                buffer: cache_frame.buffer,
-            });
+            let mut local_links = has_links.then(LinkRegistry::new);
+            let buffer = {
+                // Create a temporary frame carrying the parent frame's rendering context.
+                let mut cache_frame = Frame::new(area.width, area.height, frame.pool);
+                cache_frame.set_degradation(degradation);
+                cache_frame.set_text_direction(text_direction);
+                if let Some(ref mut reg) = local_links {
+                    cache_frame.set_links(reg);
+                }
+                self.inner.render(local_area, &mut cache_frame);
+                cache_frame.buffer
+            };
+            // Extract buffer plus grapheme/link snapshots for safe cache hits.
+            state.cache = Some(CachedBuffer::from_parts(
+                buffer,
+                frame.pool,
+                local_links.as_ref(),
+            ));
             state.last_area = Some(area);
             state.dirty = false;
             state.last_key = key;
+            state.last_degradation = Some(degradation);
+            state.last_text_direction = Some(text_direction);
+            state.last_has_links = Some(has_links);
 
             #[cfg(feature = "tracing")]
             debug!(
@@ -246,6 +330,30 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             frame
                 .buffer
                 .copy_from(&cache.buffer, src_rect, area.x, area.y);
+            if !cache.links.is_empty() && frame.links.is_some() {
+                let remapped: Vec<(u32, u32)> = cache
+                    .links
+                    .iter()
+                    .map(|(local_id, url)| (*local_id, frame.register_link(url)))
+                    .collect();
+                let dst_w = area.width.min(frame.buffer.width().saturating_sub(area.x));
+                let dst_h = area
+                    .height
+                    .min(frame.buffer.height().saturating_sub(area.y));
+                for dy in 0..dst_h {
+                    for dx in 0..dst_w {
+                        if let Some(cell) = frame.buffer.get_mut(area.x + dx, area.y + dy) {
+                            let local_id = cell.attrs.link_id();
+                            if local_id != 0
+                                && let Some((_, mapped_id)) =
+                                    remapped.iter().find(|(id, _)| *id == local_id)
+                            {
+                                cell.attrs = cell.attrs.with_link(*mapped_id);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -618,5 +726,109 @@ mod tests {
         cached.render(area, &mut frame, &mut state);
 
         assert_eq!(count.get(), 1);
+    }
+
+    #[test]
+    fn cached_widget_invalidates_after_grapheme_pool_gc_and_preserves_links_and_context() {
+        struct RichWidget {
+            renders: Rc<CounterCell<usize>>,
+        }
+        impl Widget for RichWidget {
+            fn render(&self, area: Rect, frame: &mut Frame) {
+                self.renders.set(self.renders.get() + 1);
+                let link_id = frame.register_link("https://example.com");
+                let text = if frame.text_direction.is_rtl() {
+                    "🚀"
+                } else {
+                    "日"
+                };
+                let id = frame.intern_with_width(text, 2);
+                let mut cell = Cell::new(ftui_render::cell::CellContent::from_grapheme(id));
+                cell.attrs = cell.attrs.with_link(link_id);
+                if area.width >= 2 && area.height >= 1 {
+                    frame.buffer.set(area.x, area.y, cell);
+                }
+            }
+        }
+
+        let renders = Rc::new(CounterCell::new(0));
+        let cached = CachedWidget::new(RichWidget {
+            renders: renders.clone(),
+        });
+        let mut state = CachedWidgetState::new();
+        let mut pool = GraphemePool::new();
+        let area = Rect::new(0, 0, 4, 1);
+
+        // Initial render populates cache, graphemes, and links.
+        {
+            let mut links = LinkRegistry::new();
+            let mut frame = Frame::new(4, 1, &mut pool);
+            frame.set_links(&mut links);
+            cached.render(area, &mut frame, &mut state);
+            assert_eq!(renders.get(), 1);
+            let cell = frame.buffer.get(0, 0).unwrap();
+            let gid = cell.content.grapheme_id().expect("grapheme present");
+            assert_eq!(frame.pool.get(gid), Some("日"));
+            assert_eq!(
+                frame
+                    .links
+                    .as_deref()
+                    .and_then(|r| r.get(cell.attrs.link_id())),
+                Some("https://example.com")
+            );
+        }
+
+        // Cache hit on fresh frame remaps link IDs without re-rendering inner widget.
+        {
+            let mut links = LinkRegistry::new();
+            let mut frame = Frame::new(4, 1, &mut pool);
+            frame.set_links(&mut links);
+            cached.render(area, &mut frame, &mut state);
+            assert_eq!(renders.get(), 1);
+            let cell = frame.buffer.get(0, 0).unwrap();
+            assert_eq!(
+                frame
+                    .links
+                    .as_deref()
+                    .and_then(|r| r.get(cell.attrs.link_id())),
+                Some("https://example.com")
+            );
+        }
+
+        // Sweeping the pool invalidates stale GraphemeIds and triggers a clean re-render.
+        pool.clear();
+        {
+            let mut links = LinkRegistry::new();
+            let mut frame = Frame::new(4, 1, &mut pool);
+            frame.set_links(&mut links);
+            cached.render(area, &mut frame, &mut state);
+            assert_eq!(renders.get(), 2);
+            let gid = frame
+                .buffer
+                .get(0, 0)
+                .unwrap()
+                .content
+                .grapheme_id()
+                .unwrap();
+            assert_eq!(frame.pool.get(gid), Some("日"));
+        }
+
+        // Switching TextDirection invalidates cache and propagates context.
+        {
+            let mut links = LinkRegistry::new();
+            let mut frame = Frame::new(4, 1, &mut pool);
+            frame.set_links(&mut links);
+            frame.set_text_direction(TextDirection::Rtl);
+            cached.render(area, &mut frame, &mut state);
+            assert_eq!(renders.get(), 3);
+            let gid = frame
+                .buffer
+                .get(0, 0)
+                .unwrap()
+                .content
+                .grapheme_id()
+                .unwrap();
+            assert_eq!(frame.pool.get(gid), Some("🚀"));
+        }
     }
 }

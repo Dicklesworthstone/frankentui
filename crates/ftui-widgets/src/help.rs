@@ -22,8 +22,9 @@ use ftui_core::geometry::Rect;
 use ftui_core::keybinding::{ContextId, KeyMap};
 use ftui_render::budget::DegradationLevel;
 use ftui_render::buffer::Buffer;
-use ftui_render::cell::{Cell, PackedRgba};
+use ftui_render::cell::{Cell, GraphemeId, PackedRgba};
 use ftui_render::frame::Frame;
+use ftui_render::grapheme_pool::GraphemePool;
 use ftui_style::Style;
 use ftui_style::StyleFlags;
 use ftui_text::wrap::display_width;
@@ -207,6 +208,30 @@ struct HelpCache {
     key: LayoutKey,
     entry_hashes: Vec<u64>,
     enabled_count: usize,
+    /// Snapshot of interned graphemes referenced by `buffer` so cache hits
+    /// invalidate cleanly if `GraphemePool::gc()` or `clear()` swept a slot.
+    graphemes: Vec<(GraphemeId, String)>,
+}
+
+fn snapshot_buffer_graphemes(buffer: &Buffer, pool: &GraphemePool) -> Vec<(GraphemeId, String)> {
+    let mut graphemes: Vec<(GraphemeId, String)> = Vec::new();
+    for cell in buffer.cells() {
+        if let Some(id) = cell.content.grapheme_id()
+            && !graphemes.iter().any(|(existing, _)| *existing == id)
+            && let Some(text) = pool.get(id)
+        {
+            graphemes.push((id, text.to_owned()));
+        }
+    }
+    graphemes
+}
+
+impl HelpCache {
+    fn graphemes_live(&self, pool: &GraphemePool) -> bool {
+        self.graphemes
+            .iter()
+            .all(|(id, text)| pool.get(*id) == Some(text.as_str()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -521,14 +546,15 @@ impl Help {
         let max_x = area.right();
         let y = area.y;
         let mut x = area.x;
+        let mut emitted = false;
 
-        for (i, entry) in entries.iter().enumerate() {
+        for entry in &entries {
             if entry.key.is_empty() && entry.desc.is_empty() {
                 continue;
             }
 
-            // Separator before non-first items
-            let sep_w = if i > 0 { sep_width } else { 0 };
+            // Separator before non-first emitted items
+            let sep_w = if emitted { sep_width } else { 0 };
 
             // Calculate item width: key + " " + desc
             let key_w = display_width(&entry.key);
@@ -540,7 +566,7 @@ impl Help {
             let space_left = (max_x as usize).saturating_sub(x as usize);
             if total_item_w > space_left {
                 // Try to fit ellipsis
-                let ell_total = if i > 0 {
+                let ell_total = if emitted {
                     1 + ellipsis_width
                 } else {
                     ellipsis_width
@@ -551,7 +577,7 @@ impl Help {
                     } else {
                         Style::default()
                     };
-                    if i > 0 {
+                    if emitted {
                         x = draw_text_span(frame, x, y, " ", ellipsis_style, max_x);
                     }
                     draw_text_span(frame, x, y, &self.ellipsis, ellipsis_style, max_x);
@@ -560,7 +586,7 @@ impl Help {
             }
 
             // Draw separator
-            if i > 0 {
+            if emitted {
                 if deg.apply_styling() {
                     x = draw_text_span(frame, x, y, &self.separator, self.separator_style, max_x);
                 } else {
@@ -577,6 +603,7 @@ impl Help {
                 let text = format!("{} {}", entry.key, entry.desc);
                 x = draw_text_span(frame, x, y, &text, Style::default(), max_x);
             }
+            emitted = true;
         }
     }
 
@@ -1091,7 +1118,7 @@ impl StatefulWidget for Help {
         let cache_miss = state
             .cache
             .as_ref()
-            .is_none_or(|cache| cache.key != layout_key);
+            .is_none_or(|cache| cache.key != layout_key || !cache.graphemes_live(frame.pool));
 
         if cache_miss {
             rebuild_cache(self, area, frame, state, layout_key, enabled_count);
@@ -1180,6 +1207,7 @@ impl StatefulWidget for Help {
 
             cache_buffer = cache_frame.buffer;
         }
+        cache.graphemes = snapshot_buffer_graphemes(&cache_buffer, frame.pool);
         cache.buffer = cache_buffer;
 
         blit_cache(state.cache.as_ref(), area, frame);
@@ -1262,12 +1290,14 @@ fn rebuild_cache(
         entry_hashes.push(Help::entry_hash(&help.entries[*idx]));
     }
 
+    let graphemes = snapshot_buffer_graphemes(&buffer, frame.pool);
     state.cache = Some(HelpCache {
         buffer,
         layout,
         key: layout_key,
         entry_hashes,
         enabled_count,
+        graphemes,
     });
 }
 
@@ -4009,5 +4039,49 @@ mod tests {
                 .any(|n| n.role == A11yRole::Label && n.shortcut.as_deref() == Some("q")),
             "grouped KeybindingHints must emit shortcut metadata"
         );
+    }
+
+    #[test]
+    fn help_short_skips_leading_empty_entry_without_stray_separator_and_survives_pool_clear() {
+        let help = Help::new()
+            .with_mode(HelpMode::Short)
+            .entry("", "")
+            .entry("🚀", "launch");
+        let area = Rect::new(0, 0, 20, 1);
+        let mut pool = GraphemePool::new();
+        {
+            let mut frame = Frame::new(20, 1, &mut pool);
+            Widget::render(&help, area, &mut frame);
+            let gid = frame
+                .buffer
+                .get(0, 0)
+                .unwrap()
+                .content
+                .grapheme_id()
+                .expect("leading entry should start at col 0 with no stray separator");
+            assert_eq!(frame.pool.get(gid), Some("🚀"));
+        }
+
+        // Stateful HelpRenderState invalidates cleanly after GraphemePool::clear().
+        let mut state = HelpRenderState::default();
+        {
+            let mut frame = Frame::new(20, 1, &mut pool);
+            StatefulWidget::render(&help, area, &mut frame, &mut state);
+            assert_eq!(state.stats().misses, 1);
+        }
+        pool.clear();
+        {
+            let mut frame = Frame::new(20, 1, &mut pool);
+            StatefulWidget::render(&help, area, &mut frame, &mut state);
+            assert_eq!(state.stats().misses, 2);
+            let gid = frame
+                .buffer
+                .get(0, 0)
+                .unwrap()
+                .content
+                .grapheme_id()
+                .expect("rebuilt grapheme must resolve after pool clear");
+            assert_eq!(frame.pool.get(gid), Some("🚀"));
+        }
     }
 }
