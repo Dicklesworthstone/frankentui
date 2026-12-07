@@ -7710,7 +7710,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 return Ok(first);
             }
             Cmd::Tick(duration) => {
-                if self.tick_rate != Some(duration) {
+                if duration.is_zero() {
+                    self.tick_rate = None;
+                } else if self.tick_rate != Some(duration) {
                     self.tick_rate = Some(duration);
                     self.last_tick = Instant::now();
                 }
@@ -8783,7 +8785,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
     }
 
     fn tick_or_poll_timeout(&self) -> Duration {
-        if let Some(tick_rate) = self.tick_rate {
+        if let Some(tick_rate) = self.tick_rate.filter(|r| !r.is_zero()) {
             let elapsed = self.last_tick.elapsed();
             let mut timeout = tick_rate.saturating_sub(elapsed);
             if self.resize_behavior.uses_coalescer()
@@ -8806,12 +8808,13 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
     /// Pure check whether a tick is due without advancing `last_tick`.
     fn tick_is_due(&self) -> bool {
         self.tick_rate
+            .filter(|r| !r.is_zero())
             .is_some_and(|tick_rate| self.last_tick.elapsed() >= tick_rate)
     }
 
     /// Check if we should send a tick.
     fn should_tick(&mut self) -> bool {
-        if let Some(tick_rate) = self.tick_rate
+        if let Some(tick_rate) = self.tick_rate.filter(|r| !r.is_zero())
             && self.last_tick.elapsed() >= tick_rate
         {
             self.last_tick = Instant::now();
@@ -23271,6 +23274,15 @@ mod tests {
         program.execute_cmd(Cmd::Tick(new_rate)).expect("new tick");
         assert_eq!(program.tick_rate, Some(new_rate));
         assert!(program.last_tick > original_tick_time);
+
+        // Cmd::Tick(Duration::ZERO) must disable ticking rather than busy-spinning.
+        program
+            .execute_cmd(Cmd::Tick(Duration::ZERO))
+            .expect("zero tick disables");
+        assert_eq!(program.tick_rate, None);
+        assert!(!program.tick_is_due());
+        assert!(!program.should_tick());
+        assert_eq!(program.tick_or_poll_timeout(), program.poll_timeout);
     }
 
     #[test]

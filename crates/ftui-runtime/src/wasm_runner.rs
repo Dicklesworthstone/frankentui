@@ -72,8 +72,8 @@ pub struct WasmRunner<M: Model> {
 
     /// Current rendered buffer.
     current: Buffer,
-    /// Previous buffer for diffing.
-    previous: Option<Buffer>,
+    /// Whether `current` holds a rendered frame usable as the diff baseline.
+    has_rendered: bool,
 
     running: bool,
     dirty: bool,
@@ -112,7 +112,7 @@ impl<M: Model> WasmRunner<M> {
             model,
             pool: GraphemePool::new(),
             current: Buffer::new(width, height),
-            previous: None,
+            has_rendered: false,
             running: true,
             dirty: true, // First frame is always dirty.
             initialized: false,
@@ -309,14 +309,13 @@ impl<M: Model> WasmRunner<M> {
         let mut frame = Frame::new(self.width, self.height, &mut self.pool);
         self.model.view(&mut frame);
 
-        // Compute diff against previous buffer.
+        // Compute diff against the immediately preceding rendered buffer (frame N-1).
         let diff = self
-            .previous
-            .as_ref()
-            .map(|prev| BufferDiff::compute(prev, &frame.buffer));
+            .has_rendered
+            .then(|| BufferDiff::compute(&self.current, &frame.buffer));
 
-        // Rotate buffers.
-        self.previous = Some(std::mem::replace(&mut self.current, frame.buffer));
+        self.current = frame.buffer;
+        self.has_rendered = true;
 
         self.dirty = false;
         let idx = self.frame_idx;
@@ -339,7 +338,7 @@ impl<M: Model> WasmRunner<M> {
         self.width = width;
         self.height = height;
         self.current = Buffer::new(width, height);
-        self.previous = None; // Force full repaint.
+        self.has_rendered = false; // Force full repaint.
         self.dirty = true;
 
         // Deliver resize event to the model.
@@ -477,7 +476,7 @@ impl<M: Model> WasmRunner<M> {
             self.width = width;
             self.height = height;
             self.current = Buffer::new(width, height);
-            self.previous = None;
+            self.has_rendered = false;
         }
 
         let msg = M::Message::from(event);
@@ -1128,6 +1127,36 @@ mod tests {
             runner.model().ticks,
             0,
             "Cmd::Tick(Duration::ZERO) must disable ticking"
+        );
+    }
+
+    #[test]
+    fn force_render_diffs_against_previous_frame_not_two_frames_ago() {
+        let mut runner = WasmRunner::new(Counter { value: 1 }, 10, 2);
+        runner.init();
+
+        // Frame 0 (value=1): first render has no diff baseline.
+        let f0 = runner.render().expect("initial frame");
+        assert!(f0.diff.is_none());
+
+        // Frame 1 (value=2): must diff against frame 0 (only changed digit cell(s),
+        // not unchanged static cells from empty buffer).
+        runner.step_event(key_event('+'));
+        let f1 = runner.render().expect("second frame");
+        let diff1 = f1.diff.expect("second frame must have diff");
+        assert!(
+            !diff1.is_empty(),
+            "frame 1 must report the change from value 1 to 2"
+        );
+
+        // Frame 2 (value=1 again, A -> B -> A): previously diffed against frame 0 (A vs A),
+        // yielding an empty diff and leaving B stuck on screen! Must diff against frame 1 (B -> A).
+        runner.step_event(key_event('-'));
+        let f2 = runner.render().expect("third frame");
+        let diff2 = f2.diff.expect("third frame must have diff");
+        assert!(
+            !diff2.is_empty(),
+            "A -> B -> A transition must produce a non-empty diff against frame N-1"
         );
     }
 }

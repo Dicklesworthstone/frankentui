@@ -38,13 +38,39 @@ struct ComputedInner<T> {
     compute: Box<dyn Fn() -> T>,
     /// Cached result (None only before first computation).
     cached: Option<T>,
-    /// Whether the cached value is stale.
+    /// Whether the cached value is explicitly marked stale.
     dirty: Cell<bool>,
     /// Monotonically increasing version, bumped on each recomputation.
     version: u64,
+    /// Dependency `(version_reader, last_seen_version)` pairs for synchronous
+    /// staleness detection inside `BatchScope` or earlier subscriber callbacks.
+    dep_versions: Vec<(Box<dyn Fn() -> u64>, u64)>,
     /// Subscription guards keeping dependency callbacks alive.
     /// These are never read after construction, but must be kept alive.
     _subscriptions: Vec<Subscription>,
+}
+
+impl<T> ComputedInner<T> {
+    fn deps_changed(&self) -> bool {
+        self.dep_versions
+            .iter()
+            .any(|(ver_fn, seen)| ver_fn() != *seen)
+    }
+
+    fn is_stale(&self) -> bool {
+        self.dirty.get() || self.cached.is_none() || self.deps_changed()
+    }
+
+    fn recompute(&mut self) {
+        let next_versions: Vec<u64> = self.dep_versions.iter().map(|(f, _)| f()).collect();
+        let new_value = (self.compute)();
+        self.cached = Some(new_value);
+        for ((_, seen), v) in self.dep_versions.iter_mut().zip(next_versions) {
+            *seen = v;
+        }
+        self.dirty.set(false);
+        self.version += 1;
+    }
 }
 
 /// A lazily-evaluated, memoized value derived from one or more [`Observable`]
@@ -75,7 +101,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Computed<T> {
         let inner = self.inner.borrow();
         f.debug_struct("Computed")
             .field("cached", &inner.cached)
-            .field("dirty", &inner.dirty.get())
+            .field("dirty", &(inner.dirty.get() || inner.deps_changed()))
             .field("version", &inner.version)
             .finish()
     }
@@ -91,6 +117,7 @@ impl<T: Clone + 'static> Computed<T> {
         map: impl Fn(&S) -> T + 'static,
     ) -> Self {
         let source_clone = source.clone();
+        let source_ver = source.clone();
         let compute = Box::new(move || source_clone.with(|v| map(v)));
 
         let inner = Rc::new(RefCell::new(ComputedInner {
@@ -98,14 +125,18 @@ impl<T: Clone + 'static> Computed<T> {
             cached: None,
             dirty: Cell::new(true), // Dirty initially — will compute on first get().
             version: 0,
+            dep_versions: vec![(Box::new(move || source_ver.version()), source.version())],
             _subscriptions: Vec::new(),
         }));
 
-        // Subscribe to the source to mark dirty on change.
+        // Subscribe to the source to mark dirty on change (unless already recomputed).
         let weak_inner = Rc::downgrade(&inner);
         let sub = source.subscribe(move |_| {
             if let Some(strong) = weak_inner.upgrade() {
-                strong.borrow().dirty.set(true);
+                let inner = strong.borrow();
+                if inner.deps_changed() {
+                    inner.dirty.set(true);
+                }
             }
         });
 
@@ -126,6 +157,8 @@ impl<T: Clone + 'static> Computed<T> {
     {
         let s1_clone = s1.clone();
         let s2_clone = s2.clone();
+        let s1_ver = s1.clone();
+        let s2_ver = s2.clone();
         let compute = Box::new(move || s1_clone.with(|v1| s2_clone.with(|v2| map(v1, v2))));
 
         let inner = Rc::new(RefCell::new(ComputedInner {
@@ -133,6 +166,10 @@ impl<T: Clone + 'static> Computed<T> {
             cached: None,
             dirty: Cell::new(true),
             version: 0,
+            dep_versions: vec![
+                (Box::new(move || s1_ver.version()), s1.version()),
+                (Box::new(move || s2_ver.version()), s2.version()),
+            ],
             _subscriptions: Vec::new(),
         }));
 
@@ -140,14 +177,20 @@ impl<T: Clone + 'static> Computed<T> {
         let weak1 = Rc::downgrade(&inner);
         let sub1 = s1.subscribe(move |_| {
             if let Some(strong) = weak1.upgrade() {
-                strong.borrow().dirty.set(true);
+                let inner = strong.borrow();
+                if inner.deps_changed() {
+                    inner.dirty.set(true);
+                }
             }
         });
 
         let weak2 = Rc::downgrade(&inner);
         let sub2 = s2.subscribe(move |_| {
             if let Some(strong) = weak2.upgrade() {
-                strong.borrow().dirty.set(true);
+                let inner = strong.borrow();
+                if inner.deps_changed() {
+                    inner.dirty.set(true);
+                }
             }
         });
 
@@ -175,6 +218,9 @@ impl<T: Clone + 'static> Computed<T> {
         let s1_clone = s1.clone();
         let s2_clone = s2.clone();
         let s3_clone = s3.clone();
+        let s1_ver = s1.clone();
+        let s2_ver = s2.clone();
+        let s3_ver = s3.clone();
         let compute = Box::new(move || {
             s1_clone.with(|v1| s2_clone.with(|v2| s3_clone.with(|v3| map(v1, v2, v3))))
         });
@@ -184,27 +230,41 @@ impl<T: Clone + 'static> Computed<T> {
             cached: None,
             dirty: Cell::new(true),
             version: 0,
+            dep_versions: vec![
+                (Box::new(move || s1_ver.version()), s1.version()),
+                (Box::new(move || s2_ver.version()), s2.version()),
+                (Box::new(move || s3_ver.version()), s3.version()),
+            ],
             _subscriptions: Vec::new(),
         }));
 
         let weak1 = Rc::downgrade(&inner);
         let sub1 = s1.subscribe(move |_| {
             if let Some(strong) = weak1.upgrade() {
-                strong.borrow().dirty.set(true);
+                let inner = strong.borrow();
+                if inner.deps_changed() {
+                    inner.dirty.set(true);
+                }
             }
         });
 
         let weak2 = Rc::downgrade(&inner);
         let sub2 = s2.subscribe(move |_| {
             if let Some(strong) = weak2.upgrade() {
-                strong.borrow().dirty.set(true);
+                let inner = strong.borrow();
+                if inner.deps_changed() {
+                    inner.dirty.set(true);
+                }
             }
         });
 
         let weak3 = Rc::downgrade(&inner);
         let sub3 = s3.subscribe(move |_| {
             if let Some(strong) = weak3.upgrade() {
-                strong.borrow().dirty.set(true);
+                let inner = strong.borrow();
+                if inner.deps_changed() {
+                    inner.dirty.set(true);
+                }
             }
         });
 
@@ -230,6 +290,7 @@ impl<T: Clone + 'static> Computed<T> {
                 cached: None,
                 dirty: Cell::new(true),
                 version: 0,
+                dep_versions: Vec::new(),
                 _subscriptions: subscriptions,
             })),
         }
@@ -242,11 +303,8 @@ impl<T: Clone + 'static> Computed<T> {
     #[must_use]
     pub fn get(&self) -> T {
         let mut inner = self.inner.borrow_mut();
-        if inner.dirty.get() || inner.cached.is_none() {
-            let new_value = (inner.compute)();
-            inner.cached = Some(new_value);
-            inner.dirty.set(false);
-            inner.version += 1;
+        if inner.is_stale() {
+            inner.recompute();
         }
         inner
             .cached
@@ -268,11 +326,8 @@ impl<T: Clone + 'static> Computed<T> {
         // Ensure the value is fresh.
         {
             let mut inner = self.inner.borrow_mut();
-            if inner.dirty.get() || inner.cached.is_none() {
-                let new_value = (inner.compute)();
-                inner.cached = Some(new_value);
-                inner.dirty.set(false);
-                inner.version += 1;
+            if inner.is_stale() {
+                inner.recompute();
             }
         }
         let inner = self.inner.borrow();
@@ -285,7 +340,8 @@ impl<T: Clone + 'static> Computed<T> {
     /// Whether the cached value is stale.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.inner.borrow().dirty.get()
+        let inner = self.inner.borrow();
+        inner.dirty.get() || inner.deps_changed()
     }
 
     /// Force invalidation of the cached value. The next `get()` will
@@ -648,5 +704,52 @@ mod tests {
         }
         // 50 updates, each triggering a recomputation.
         assert_eq!(computed.version(), 50);
+    }
+
+    #[test]
+    fn computed_is_fresh_inside_batch_scope_and_earlier_subscribers() {
+        use super::super::batch::BatchScope;
+
+        // 1. Inside BatchScope, Observable::set defers notifications, yet Computed
+        // must synchronously detect the version bump and never return a stale cache.
+        let count = Observable::new(1);
+        let doubled = Computed::from_observable(&count, |v| v * 2);
+        assert_eq!(doubled.get(), 2);
+        assert_eq!(doubled.version(), 1);
+
+        {
+            let _batch = BatchScope::new();
+            count.set(5);
+            assert!(doubled.is_dirty());
+            assert_eq!(doubled.get(), 10);
+            assert_eq!(doubled.version(), 2);
+            assert!(!doubled.is_dirty());
+        }
+        // Flushing the deferred batch callback must not spuriously re-dirty or recompute.
+        assert!(!doubled.is_dirty());
+        assert_eq!(doubled.get(), 10);
+        assert_eq!(doubled.version(), 2);
+
+        // 2. Inside an earlier subscriber registered BEFORE Computed, reading Computed
+        // must still observe the updated value synchronously.
+        let src = Observable::new(3);
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observed_clone = Rc::clone(&observed);
+        let comp_slot: Rc<RefCell<Option<Computed<i32>>>> = Rc::new(RefCell::new(None));
+        let comp_slot_sub = Rc::clone(&comp_slot);
+
+        let _early_sub = src.subscribe(move |_| {
+            if let Some(ref c) = *comp_slot_sub.borrow() {
+                observed_clone.borrow_mut().push(c.get());
+            }
+        });
+        let tripled = Computed::from_observable(&src, |v| v * 3);
+        assert_eq!(tripled.get(), 9);
+        *comp_slot.borrow_mut() = Some(tripled.clone());
+
+        src.set(7);
+        assert_eq!(*observed.borrow(), vec![21]);
+        assert!(!tripled.is_dirty());
+        assert_eq!(tripled.version(), 2);
     }
 }

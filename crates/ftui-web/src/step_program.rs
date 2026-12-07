@@ -545,23 +545,19 @@ impl<M: Model> StepProgram<M> {
             }
         }
 
-        // 2. Handle tick if tick_rate is set and enough time has elapsed.
+        // 2. Handle tick if tick_rate is set (non-zero) and enough time has elapsed.
         if self.running
             && let Some(rate) = self.tick_rate
+            && !rate.is_zero()
         {
             let now = self.backend.clock.now_mono();
             let delta = now.saturating_sub(self.last_tick);
-            let should_tick = if rate.is_zero() { true } else { delta >= rate };
-            if should_tick {
+            if delta >= rate {
                 // Preserve remainder when running on high-refresh displays:
                 // snapping `last_tick` to the nearest boundary avoids drift and under-ticking.
-                if rate.is_zero() {
-                    self.last_tick = now;
-                } else {
-                    let rem_ns = delta.as_nanos() % rate.as_nanos();
-                    let rem = Duration::from_nanos(rem_ns as u64);
-                    self.last_tick = now.saturating_sub(rem);
-                }
+                let rem_ns = delta.as_nanos() % rate.as_nanos();
+                let rem = Duration::from_nanos(rem_ns as u64);
+                self.last_tick = now.saturating_sub(rem);
                 self.tick_count = self.tick_count.wrapping_add(1);
                 let tick_count = self.tick_count;
                 let mut used_screen_dispatch = false;
@@ -1096,7 +1092,9 @@ impl<M: Model> StepProgram<M> {
                 return first;
             }
             Cmd::Tick(duration) => {
-                if self.tick_rate != Some(duration) {
+                if duration.is_zero() {
+                    self.tick_rate = None;
+                } else if self.tick_rate != Some(duration) {
                     self.tick_rate = Some(duration);
                     self.last_tick = self.backend.clock.now_mono();
                 }
@@ -2877,5 +2875,45 @@ mod tests {
         assert_eq!(step_res.events_processed, 0);
         assert_eq!(quit_prog.model().updates_after_shutdown, 0);
         assert_eq!(quit_prog.take_pending_events().len(), 1);
+    }
+
+    #[test]
+    fn zero_duration_cmd_tick_disables_step_program_ticking() {
+        struct ToggleTickModel {
+            ticks: usize,
+        }
+        impl Model for ToggleTickModel {
+            type Message = Event;
+            fn init(&mut self) -> Cmd<Self::Message> {
+                Cmd::tick(Duration::from_millis(50))
+            }
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                match msg {
+                    Event::Tick => {
+                        self.ticks += 1;
+                        Cmd::none()
+                    }
+                    Event::Focus(false) => Cmd::tick(Duration::ZERO),
+                    _ => Cmd::none(),
+                }
+            }
+            fn view(&self, _frame: &mut Frame) {}
+        }
+
+        let mut prog = StepProgram::new(ToggleTickModel { ticks: 0 }, 20, 5);
+        prog.init().unwrap();
+        prog.advance_time(Duration::from_millis(50));
+        prog.step().unwrap();
+        assert_eq!(prog.model().ticks, 1);
+
+        prog.push_event(Event::Focus(false)).unwrap();
+        prog.step().unwrap();
+        prog.advance_time(Duration::from_millis(500));
+        prog.step().unwrap();
+        assert_eq!(
+            prog.model().ticks,
+            1,
+            "Cmd::Tick(Duration::ZERO) must stop ticking in StepProgram"
+        );
     }
 }
