@@ -910,8 +910,10 @@ impl HeightCache {
 
         // If the jump is so large that we'd drain the entire current cache anyway,
         // reset the window to avoid a huge allocation of Nones.
-        if local + 1 >= self.cache.len() + self.capacity {
-            self.base_offset = idx.saturating_add(1).saturating_sub(self.capacity);
+        if local.saturating_add(1) >= self.cache.len().saturating_add(self.capacity)
+            || local == usize::MAX
+        {
+            self.base_offset = idx.saturating_sub(self.capacity.saturating_sub(1));
             self.cache.clear();
             local = idx - self.base_offset;
         }
@@ -1344,6 +1346,7 @@ impl VariableHeightsFenwick {
             self.resize(idx.checked_add(1).expect("height index exceeds usize"));
         }
         let cat_u16 = u16::try_from(category).unwrap_or(u16::MAX);
+        let cat = usize::from(cat_u16);
         self.categories[idx] = cat_u16;
         let was_measured = self.is_measured(idx);
         let old_height = self.get(idx);
@@ -1353,19 +1356,18 @@ impl VariableHeightsFenwick {
             self.last_violation = true;
         }
         if let Some(predictor) = self.predictor.as_mut() {
-            let within_bounds = predictor.observe(category, height);
+            let within_bounds = predictor.observe(cat, height);
             if !within_bounds {
                 self.last_violation = true;
             }
-            let next = predictor.predict(category).predicted.max(1);
-            if self.cat_fill_heights.len() <= category {
-                self.cat_fill_heights.resize(category + 1, self.fill_height);
+            let next = predictor.predict(cat).predicted.max(1);
+            if self.cat_fill_heights.len() <= cat {
+                self.cat_fill_heights.resize(cat + 1, self.fill_height);
             }
-            if category == 0 {
+            if cat == 0 {
                 self.fill_height = next;
             }
-            if self.categories_synced_len == 0 && category == 0 && self.cat_fill_heights[0] != next
-            {
+            if self.categories_synced_len == 0 && cat == 0 && self.cat_fill_heights[0] != next {
                 self.cat_fill_heights[0] = next;
                 self.refill_unmeasured();
             }
@@ -6255,5 +6257,14 @@ mod tests {
             0..5,
             "unpopulated Fenwick capacity slots must not hide populated items"
         );
+
+        // Extreme index/category boundaries must not overflow.
+        let mut hc = HeightCache::new(1, 16);
+        hc.set(usize::MAX, 2);
+        assert_eq!(hc.get(usize::MAX), 2);
+
+        let mut fh = VariableHeightsFenwick::new(4, 1).with_predictor(PredictorConfig::default());
+        fh.set_in_category(0, 3, usize::MAX);
+        assert_eq!(fh.get(0), 3);
     }
 }

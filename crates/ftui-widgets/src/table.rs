@@ -1441,7 +1441,7 @@ fn effective_row_height(
                     let wrapped = line.wrap(col_w, ftui_text::WrapMode::WordChar);
                     cell_lines = cell_lines.saturating_add(wrapped.len().max(1));
                 }
-                h = h.max(cell_lines as u16);
+                h = h.max(u16::try_from(cell_lines).unwrap_or(u16::MAX));
             }
         }
     }
@@ -1886,12 +1886,17 @@ impl MeasurableWidget for Table<'_> {
 
         let total_width = content_width.saturating_add(block_width);
         let total_height = content_height.saturating_add(block_height);
+        let min_width = u16::try_from(col_count)
+            .unwrap_or(u16::MAX)
+            .saturating_add(block_width)
+            .min(total_width);
+        let min_height = header_height
+            .max(1)
+            .saturating_add(block_height)
+            .min(total_height);
 
         SizeConstraints {
-            min: Size::new(
-                (col_count as u16).saturating_add(block_width),
-                header_height.max(1).saturating_add(block_height),
-            ),
+            min: Size::new(min_width, min_height),
             preferred: Size::new(total_width, total_height),
             max: Some(Size::new(total_width, total_height)), // Fixed content size
         }
@@ -4349,5 +4354,17 @@ mod tests {
             a_x > b_x,
             "RTL table must place column 0 ('AAA') to the right of column 1 ('BBB'): a_x={a_x}, b_x={b_x}"
         );
+    }
+
+    #[test]
+    fn measure_preserves_min_le_preferred_le_max_for_empty_cells() {
+        let t = Table::new([Row::new(["", "", ""])], [Constraint::Fixed(5); 3]);
+        let c = t.measure(Size::new(80, 24));
+        assert!(c.min.width <= c.preferred.width);
+        assert!(c.min.height <= c.preferred.height);
+        if let Some(max) = c.max {
+            assert!(c.preferred.width <= max.width);
+            assert!(c.preferred.height <= max.height);
+        }
     }
 }

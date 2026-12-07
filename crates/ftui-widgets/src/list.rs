@@ -797,7 +797,7 @@ impl ListState {
             return;
         }
         let next = match self.selected {
-            Some(i) => (i + 1).min(item_count.saturating_sub(1)),
+            Some(i) => i.saturating_add(1).min(item_count.saturating_sub(1)),
             None => 0,
         };
         self.selected = Some(next);
@@ -3088,5 +3088,11 @@ mod tests {
             empty_frame.buffer.get(11, 0).unwrap().content.as_char(),
             Some('s')
         );
+
+        // select_next at usize::MAX must saturate cleanly without panicking.
+        let mut max_state = ListState::default();
+        max_state.select(Some(usize::MAX));
+        max_state.select_next(10);
+        assert_eq!(max_state.selected(), Some(9));
     }
 }

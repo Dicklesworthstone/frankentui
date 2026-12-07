@@ -422,6 +422,7 @@ impl LogViewer {
             // Incremental search check: test new line against active search query.
             // Only add to search matches if (a) there is no filter or (b) the
             // line passed the filter, because search results respect the filter.
+            let mut search_matched_new = false;
             if let Some(ref mut search) = self.search {
                 let should_check = self.filter.is_none() || filter_matched;
                 if should_check {
@@ -439,6 +440,7 @@ impl LogViewer {
                         search.matches.push(idx);
                         search.highlight_ranges.push(ranges);
                         self.filter_stats.incremental_search_matches += 1;
+                        search_matched_new = true;
                     }
                 }
             }
@@ -523,6 +525,21 @@ impl LogViewer {
                             self.virt.len(),
                         ));
                     }
+                }
+            } else if let Some(ref mut search) = self.search
+                && search.config.context_lines > 0
+            {
+                let new_idx = self.virt.len().saturating_sub(1);
+                let extends_trailing_context = search
+                    .matches
+                    .last()
+                    .is_some_and(|&m| new_idx.saturating_sub(m) <= search.config.context_lines);
+                if search_matched_new || extends_trailing_context {
+                    search.context_expanded = Some(expand_context(
+                        &search.matches,
+                        search.config.context_lines,
+                        self.virt.len(),
+                    ));
                 }
             }
 
@@ -1660,7 +1677,10 @@ fn expand_context(matches: &[usize], context_lines: usize, total_lines: usize) -
     let mut expanded = Vec::new();
     for &idx in matches {
         let start = idx.saturating_sub(context_lines);
-        let end = (idx + context_lines + 1).min(total_lines);
+        let end = idx
+            .saturating_add(context_lines)
+            .saturating_add(1)
+            .min(total_lines);
         for i in start..end {
             expanded.push(i);
         }
@@ -3138,5 +3158,36 @@ mod tests {
             rendered.contains("abc") && rendered.contains("def"),
             "indented wrapped line must allocate enough rows to render both wrapped parts, got:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn context_lines_saturates_usize_max_and_updates_on_non_evicting_push() {
+        let mut lv = LogViewer::new(100);
+        lv.push("line 0");
+        lv.push("ERROR 1");
+        lv.search_with_config(
+            "ERROR",
+            SearchConfig {
+                context_lines: usize::MAX,
+                ..Default::default()
+            },
+        );
+        assert_eq!(lv.context_line_indices(), Some(&[0, 1][..]));
+
+        let mut lv2 = LogViewer::new(100);
+        lv2.push("line 0");
+        lv2.push("ERROR 1");
+        lv2.search_with_config(
+            "ERROR",
+            SearchConfig {
+                context_lines: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(lv2.context_line_indices(), Some(&[0, 1][..]));
+        lv2.push("trailing context 2");
+        assert_eq!(lv2.context_line_indices(), Some(&[0, 1, 2][..]));
+        lv2.push("ERROR 3");
+        assert_eq!(lv2.context_line_indices(), Some(&[0, 1, 2, 3][..]));
     }
 }

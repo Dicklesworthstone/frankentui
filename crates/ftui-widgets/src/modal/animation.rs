@@ -114,8 +114,8 @@ impl ModalEntranceAnimation {
     /// Get the initial Y offset in cells for this animation.
     pub fn initial_y_offset(self, modal_height: u16) -> i16 {
         match self {
-            Self::SlideDown => -(modal_height as i16).min(8),
-            Self::SlideUp => (modal_height as i16).min(8),
+            Self::SlideDown => -(modal_height.min(8) as i16),
+            Self::SlideUp => modal_height.min(8) as i16,
             Self::ScaleIn | Self::FadeIn | Self::None => 0,
         }
     }
@@ -183,8 +183,8 @@ impl ModalExitAnimation {
     /// Get the final Y offset in cells for this animation.
     pub fn final_y_offset(self, modal_height: u16) -> i16 {
         match self {
-            Self::SlideUp => -(modal_height as i16).min(8),
-            Self::SlideDown => (modal_height as i16).min(8),
+            Self::SlideUp => -(modal_height.min(8) as i16),
+            Self::SlideDown => modal_height.min(8) as i16,
             Self::ScaleOut | Self::FadeOut | Self::None => 0,
         }
     }
@@ -1658,5 +1658,15 @@ mod tests {
         assert_eq!(cloned.phase(), state.phase());
         assert_eq!(cloned.progress(), state.progress());
         let _ = format!("{state:?}");
+    }
+
+    #[test]
+    fn large_modal_heights_do_not_overflow_or_flip_slide_direction() {
+        for h in [32_768u16, u16::MAX] {
+            assert_eq!(ModalEntranceAnimation::SlideDown.initial_y_offset(h), -8);
+            assert_eq!(ModalEntranceAnimation::SlideUp.initial_y_offset(h), 8);
+            assert_eq!(ModalExitAnimation::SlideUp.final_y_offset(h), -8);
+            assert_eq!(ModalExitAnimation::SlideDown.final_y_offset(h), 8);
+        }
     }
 }

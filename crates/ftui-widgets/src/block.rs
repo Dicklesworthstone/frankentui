@@ -175,8 +175,8 @@ impl<'a> Block<'a> {
         let border_v = self.borders.contains(Borders::TOP) as u16
             + self.borders.contains(Borders::BOTTOM) as u16;
 
-        let padding_h = self.padding.left + self.padding.right;
-        let padding_v = self.padding.top + self.padding.bottom;
+        let padding_h = self.padding.left.saturating_add(self.padding.right);
+        let padding_v = self.padding.top.saturating_add(self.padding.bottom);
 
         (
             border_h.saturating_add(padding_h),
@@ -1417,6 +1417,12 @@ mod tests {
         assert_eq!(frame.buffer.get(1, 1).unwrap().fg, red);
         // Border cell still has sheet border_style (blue)
         assert_eq!(frame.buffer.get(0, 0).unwrap().fg, blue);
+    }
+
+    #[test]
+    fn chrome_size_saturates_at_u16_max() {
+        let block = Block::new().padding(Sides::all(u16::MAX));
+        assert_eq!(block.chrome_size(), (u16::MAX, u16::MAX));
     }
 
     use proptest::prelude::*;

@@ -754,16 +754,16 @@ impl Dialog {
                 &self.message,
                 self.config.message_style,
             );
-            y += 1;
+            y = y.saturating_add(1);
         }
 
         // Spacing
-        y += 1;
+        y = y.saturating_add(1);
 
         // Input field (for Prompt)
         if self.config.kind == DialogKind::Prompt && y < inner.bottom() {
             self.render_input(frame, inner.x, y, inner.width, state, a11y_parent);
-            y += 2; // Input + spacing
+            y = y.saturating_add(2); // Input + spacing
         }
 
         // Buttons
@@ -846,7 +846,9 @@ impl Dialog {
         // Draw cursor if focused
         if state.input_focused {
             let input_width = display_width(state.input_value.as_str());
-            let cursor_x = input_area.x + input_width.min(input_area.width as usize) as u16;
+            let cursor_x = input_area
+                .x
+                .saturating_add(input_width.min(input_area.width as usize) as u16);
             if cursor_x < input_area.right() {
                 frame.cursor_position = Some((cursor_x, y));
                 frame.cursor_visible = true;
