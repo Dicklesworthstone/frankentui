@@ -3101,6 +3101,9 @@ pub struct AppModel {
     gesture_count: u64,
     /// Most recent semantic gesture delivered via `Model::on_gesture`.
     last_gesture: Option<ftui_core::semantic_event::SemanticEvent>,
+    /// One-shot guard suppressing a trailing Swipe gesture emitted on mouse-up
+    /// right after a Dashboard splitter drag or app-level drag completes.
+    suppress_next_swipe: bool,
     /// Central keyboard shortcut dispatcher (bd-g00-root-epic-ewths.20.3).
     key_dispatcher: KeyDispatcher<AppAction>,
     /// Context ID active when focused widget consumes text input.
@@ -3194,6 +3197,7 @@ impl AppModel {
             mouse_dispatcher: MouseDispatcher::default(),
             gesture_count: 0,
             last_gesture: None,
+            suppress_next_swipe: false,
             key_dispatcher: KeyDispatcher::new(keymap),
             text_input_context,
             screen_owns_key_context,
@@ -4845,7 +4849,11 @@ impl AppModel {
                     // Fallback for modifier-wildcard bindings (F12/F6/BackTab/?/Ctrl+Z)
                     if mapped_action.is_none() {
                         mapped_action = match (*code, *modifiers) {
-                            (KeyCode::Char('?'), _) if !text_input_active && !screen_owns_key => {
+                            (KeyCode::Char('?'), m)
+                                if !text_input_active
+                                    && !screen_owns_key
+                                    && (m.is_empty() || m == Modifiers::SHIFT) =>
+                            {
                                 Some(AppAction::ToggleHelp)
                             }
                             (KeyCode::F(12), _) => Some(AppAction::ToggleDebug),
@@ -5036,8 +5044,14 @@ impl Model for AppModel {
             "Received runtime semantic gesture"
         );
 
+        let suppress_swipe = matches!(gesture, SemanticEvent::Swipe { .. })
+            && std::mem::take(&mut self.suppress_next_swipe);
         let screen = self.display_screen();
-        let can_navigate = !self.command_palette.is_visible()
+        let dashboard_dragging =
+            screen == ScreenId::Dashboard && self.screens.dashboard.is_splitter_drag_active();
+        let can_navigate = !suppress_swipe
+            && !dashboard_dragging
+            && !self.command_palette.is_visible()
             && !self.help_visible
             && !self.a11y_panel_visible
             && !self.tour.is_active()
@@ -5694,6 +5708,11 @@ impl AppModel {
         // Handle drag state machine transitions.
         match mouse.kind {
             MouseEventKind::Down(button) => {
+                // Any fresh pointer press starts a new gesture sequence; never
+                // let a previous drag that did not emit a Swipe suppress a
+                // future gesture.
+                self.suppress_next_swipe = false;
+
                 // Chrome targets and Dashboard pane-links should remain clickable
                 // even when the terminal only reports press events (observed on
                 // some Ghostty configurations). Activate on Down and suppress the
@@ -5772,9 +5791,14 @@ impl AppModel {
                 let was_dragging = self.mouse_dispatcher.is_dragging();
                 let drag_hit = self.mouse_dispatcher.drag_hit_id();
 
+                if dashboard_splitter_active {
+                    self.suppress_next_swipe = true;
+                }
+
                 if was_dragging {
                     // End drag.
                     self.mouse_dispatcher.cancel_drag();
+                    self.suppress_next_swipe = true;
                     emit_mouse_jsonl(mouse, drag_hit, "drag_end", None, current);
                     return MouseDispatchResult::Consumed;
                 }
@@ -12351,6 +12375,104 @@ mod tests {
         app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('/')))));
         app.update(AppMsg::from(Event::Paste(PasteEvent::bracketed("alpha\n"))));
         assert_eq!(app.screens.virtualized_search.current_query(), "alpha");
+    }
+
+    #[test]
+    fn ctrl_alt_question_mark_not_hijacked_and_splitter_drag_suppresses_trailing_swipe() {
+        use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ftui_core::semantic_event::{SemanticEvent, SwipeDirection};
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let mut app = AppModel::new();
+        app.current_screen = ScreenId::Dashboard;
+        assert!(!app.help_visible);
+
+        // Ctrl+? and Alt+? must not hijack into ToggleHelp when help is closed.
+        for mods in [Modifiers::CTRL, Modifiers::ALT] {
+            app.update(AppMsg::from(Event::Key(
+                KeyEvent::new(KeyCode::Char('?')).with_modifiers(mods),
+            )));
+            assert!(
+                !app.help_visible,
+                "modified '?' ({mods:?}) must not toggle global help"
+            );
+        }
+        // Shift+? and plain ? still toggle help cleanly.
+        app.update(AppMsg::from(Event::Key(
+            KeyEvent::new(KeyCode::Char('?')).with_modifiers(Modifiers::SHIFT),
+        )));
+        assert!(app.help_visible);
+        app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('?')))));
+        assert!(!app.help_visible);
+
+        // Render Dashboard so the primary splitter handle has real hit geometry.
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(120, 40, &mut pool);
+        app.view(&mut frame);
+        let (sx, sy) = app
+            .screens
+            .dashboard
+            .primary_splitter_center()
+            .expect("Dashboard primary splitter should be laid out at 120x40");
+
+        // Drag the Dashboard splitter and release; the immediate trailing Swipe
+        // emitted on mouse-up must be suppressed without leaving Dashboard.
+        app.update(AppMsg::from(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            sx,
+            sy,
+        ))));
+        assert!(app.screens.dashboard.is_splitter_drag_active());
+        app.update(AppMsg::from(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Drag(MouseButton::Left),
+            sx.saturating_add(8),
+            sy,
+        ))));
+        app.update(AppMsg::from(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Up(MouseButton::Left),
+            sx.saturating_add(8),
+            sy,
+        ))));
+        assert!(!app.screens.dashboard.is_splitter_drag_active());
+
+        let swipe_left = SemanticEvent::Swipe {
+            direction: SwipeDirection::Left,
+            distance: 8,
+            velocity: 40.0,
+        };
+        app.on_gesture(swipe_left.clone());
+        assert_eq!(
+            app.current_screen,
+            ScreenId::Dashboard,
+            "trailing Swipe immediately after Dashboard splitter drag must be suppressed"
+        );
+
+        // A subsequent real Swipe navigates normally.
+        app.on_gesture(swipe_left.clone());
+        assert_eq!(app.current_screen, ScreenId::Dashboard.next());
+
+        // A short splitter drag that emits NO Swipe must not poison a future swipe
+        // once a fresh MouseEventKind::Down begins.
+        app.current_screen = ScreenId::Dashboard;
+        app.view(&mut frame);
+        let (sx2, sy2) = app.screens.dashboard.primary_splitter_center().unwrap();
+        app.update(AppMsg::from(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            sx2,
+            sy2,
+        ))));
+        app.update(AppMsg::from(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Up(MouseButton::Left),
+            sx2,
+            sy2,
+        ))));
+        app.update(AppMsg::from(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            2,
+            2,
+        ))));
+        app.on_gesture(swipe_left);
+        assert_eq!(app.current_screen, ScreenId::Dashboard.next());
     }
 }
 

@@ -1397,6 +1397,10 @@ impl RenderItem for LogLineRenderItem<'_> {
         self.line_idx
     }
 
+    fn hit_data(&self, _default_idx: usize) -> u64 {
+        self.line_idx as u64
+    }
+
     fn is_accessible_selected(&self, _list_selected: bool) -> bool {
         self.is_selected
     }

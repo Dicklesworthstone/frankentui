@@ -143,8 +143,8 @@ impl<T: Clone> VebTree<T> {
             }
         }
 
-        // Apply vEB recursive layout.
-        let veb_order = veb_layout_order(&dfs_order, &node_map);
+        // Apply vEB recursive layout using the exact spanning tree in `parent_map`.
+        let veb_order = veb_layout_order(&dfs_order, &node_map, &parent_map);
 
         // Build the flat array.
         let mut id_to_pos: HashMap<u32, u32> = HashMap::with_capacity(veb_order.len());
@@ -257,12 +257,18 @@ impl<T: Clone> VebTree<T> {
 /// 1. Assign each node a DFS rank.
 /// 2. Recursively split the tree at the median depth.
 /// 3. Place the top half, then each bottom subtree.
-fn veb_layout_order<T>(dfs_order: &[u32], node_map: &HashMap<u32, &TreeNode<T>>) -> Vec<u32> {
+fn veb_layout_order<T>(
+    dfs_order: &[u32],
+    node_map: &HashMap<u32, &TreeNode<T>>,
+    parent_map: &HashMap<u32, u32>,
+) -> Vec<u32> {
     if dfs_order.len() <= 1 {
         return dfs_order.to_vec();
     }
 
-    // Compute depth for each node in this subtree (guarded against cycles).
+    // Compute depth for each node in this subtree following only spanning-tree
+    // edges (`parent_map.get(&cid) == Some(&nid)`) so DAG cross-edges cannot
+    // steal nodes from their canonical parent or leave unreachable orphans.
     let root = dfs_order[0];
     let mut depths: HashMap<u32, u16> = HashMap::new();
     let mut queue = std::collections::VecDeque::new();
@@ -273,7 +279,10 @@ fn veb_layout_order<T>(dfs_order: &[u32], node_map: &HashMap<u32, &TreeNode<T>>)
         if let Some(node) = node_map.get(&nid) {
             let next_d = d.saturating_add(1);
             for &cid in &node.children {
-                if subtree_set.contains(&cid) && !depths.contains_key(&cid) {
+                if parent_map.get(&cid) == Some(&nid)
+                    && subtree_set.contains(&cid)
+                    && !depths.contains_key(&cid)
+                {
                     depths.insert(cid, next_d);
                     queue.push_back((cid, next_d));
                 }
@@ -299,10 +308,10 @@ fn veb_layout_order<T>(dfs_order: &[u32], node_map: &HashMap<u32, &TreeNode<T>>)
         let d = depths.get(&nid).copied().unwrap_or(0);
         if d <= mid_depth {
             top.push(nid);
-            // Check if any child is in the bottom half.
+            // Check if any spanning-tree child is in the bottom half.
             if let Some(node) = node_map.get(&nid) {
                 for &cid in &node.children {
-                    if subtree_set.contains(&cid) {
+                    if parent_map.get(&cid) == Some(&nid) && subtree_set.contains(&cid) {
                         let cd = depths.get(&cid).copied().unwrap_or(0);
                         if cd > mid_depth && seen_bottom_roots.insert(cid) {
                             bottom_roots.push(cid);
@@ -323,7 +332,8 @@ fn veb_layout_order<T>(dfs_order: &[u32], node_map: &HashMap<u32, &TreeNode<T>>)
                 subtree.push(nid);
                 if let Some(node) = node_map.get(&nid) {
                     for &cid in node.children.iter().rev() {
-                        if subtree_set.contains(&cid)
+                        if parent_map.get(&cid) == Some(&nid)
+                            && subtree_set.contains(&cid)
                             && depths.get(&cid).copied().unwrap_or(0) > mid_depth
                             && !claimed_bottom.contains(&cid)
                         {
@@ -337,10 +347,10 @@ fn veb_layout_order<T>(dfs_order: &[u32], node_map: &HashMap<u32, &TreeNode<T>>)
     }
 
     // Recursively layout top and each bottom subtree.
-    let mut result = veb_layout_order(&top, node_map);
+    let mut result = veb_layout_order(&top, node_map, parent_map);
     for &br in &bottom_roots {
         if let Some(subtree) = bottom_subtrees.get(&br) {
-            result.extend(veb_layout_order(subtree, node_map));
+            result.extend(veb_layout_order(subtree, node_map, parent_map));
         }
     }
     result
@@ -609,5 +619,40 @@ mod tests {
         ]);
         assert_eq!(with_unreachable.len(), 2);
         assert_eq!(with_unreachable.get(1).unwrap().parent_index, 0);
+    }
+
+    #[test]
+    fn build_handles_diamond_dag_spanning_tree_without_losing_or_duplicating_nodes() {
+        // Diamond DAG with cross-edge (4 -> 1) and shared child (1 -> 3 and 2 -> 3):
+        // spanning tree owns 3 under 1 (or first visitor) and must not traverse
+        // non-owning edges during vEB recursion.
+        let dag = VebTree::build(vec![
+            TreeNode::new(0, "root", vec![1, 2]),
+            TreeNode::new(1, "left", vec![3]),
+            TreeNode::new(2, "right", vec![3, 4]),
+            TreeNode::new(3, "shared", vec![5]),
+            TreeNode::new(4, "right_leaf", vec![1]),
+            TreeNode::new(5, "deep", vec![]),
+        ]);
+        assert_eq!(dag.len(), 6);
+        let veb_ids: std::collections::HashSet<u32> = dag.iter().map(|e| e.id).collect();
+        let dfs_ids: Vec<u32> = dag.iter_dfs().into_iter().map(|e| e.id).collect();
+        let expected: std::collections::HashSet<u32> = (0..=5).collect();
+        assert_eq!(veb_ids, expected);
+        assert_eq!(dfs_ids.len(), 6);
+        assert_eq!(
+            dfs_ids
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<u32>>(),
+            expected
+        );
+        for (pos, entry) in dag.iter().enumerate() {
+            if pos == 0 {
+                assert_eq!(entry.parent_index, u32::MAX);
+            } else {
+                assert!((entry.parent_index as usize) < dag.len());
+            }
+        }
     }
 }

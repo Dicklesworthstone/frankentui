@@ -522,8 +522,9 @@ pub struct FormState {
     unfocused: bool,
     /// Last rendered form area for mouse wheel / hit-testing.
     last_area: Rect,
-    /// Rendered `(field_index, row_rect, value_rect)` entries for mouse click dispatch.
-    field_rects: Vec<(usize, Rect, Rect)>,
+    /// Rendered `(field_index, visible_row_rect, visible_value_rect, unclipped_value_x)`
+    /// entries for scissor-clipped mouse click dispatch.
+    field_rects: Vec<(usize, Rect, Rect, u16)>,
 }
 
 impl FormState {
@@ -823,9 +824,9 @@ impl FormState {
                 let hit = self
                     .field_rects
                     .iter()
-                    .find(|(_, row_rect, _)| row_rect.contains(mouse.x, mouse.y))
+                    .find(|(_, row_rect, _, _)| row_rect.contains(mouse.x, mouse.y))
                     .copied();
-                let Some((field_idx, _, value_rect)) = hit else {
+                let Some((field_idx, _, value_rect, unclipped_value_x)) = hit else {
                     return false;
                 };
                 if field_idx >= form.fields.len() || form.is_disabled(field_idx) {
@@ -855,7 +856,8 @@ impl FormState {
                         }
                         FormField::Text { value, .. } => {
                             if value_rect.contains(mouse.x, mouse.y) {
-                                let target_col = usize::from(mouse.x - value_rect.x);
+                                let target_col =
+                                    usize::from(mouse.x.saturating_sub(unclipped_value_x));
                                 let mut col = 0usize;
                                 let mut g_idx = 0usize;
                                 for g in unicode_segmentation::UnicodeSegmentation::graphemes(
@@ -1254,7 +1256,8 @@ impl StatefulWidget for Form {
         }
         let apply_styling = deg.apply_styling();
 
-        state.last_area = area;
+        let scissor = frame.buffer.current_scissor();
+        state.last_area = area.intersection(&scissor);
         state.field_rects.clear();
 
         // Apply base style
@@ -1482,8 +1485,13 @@ impl StatefulWidget for Form {
                 );
 
                 let row_rect = Rect::new(area.x, y, area.width, 1);
-                let value_rect = Rect::new(value_x, y, value_width, 1);
-                state.field_rects.push((i, row_rect, value_rect));
+                let visible_row = row_rect.intersection(&scissor);
+                let value_rect = Rect::new(value_x, y, value_width, 1).intersection(&scissor);
+                if !visible_row.is_empty() {
+                    state
+                        .field_rects
+                        .push((i, visible_row, value_rect, value_x));
+                }
                 if let Some(id) = self.hit_id {
                     frame.register_hit(row_rect, id, HitRegion::Content, i as u64);
                 }
@@ -1633,12 +1641,13 @@ impl Form {
                 } else {
                     draw_str(frame, x, y, value, style, width);
                 }
-                // Draw cursor if focused
+                // Draw cursor if focused (respecting active buffer scissor)
                 if is_focused {
                     let buf = &mut frame.buffer;
                     let cursor_col = grapheme_display_width(value, state.text_cursor);
                     let cursor_x = x.saturating_add(cursor_col.min(width as usize) as u16);
                     if cursor_x < x.saturating_add(width)
+                        && buf.current_scissor().contains(cursor_x, y)
                         && let Some(cell) = buf.get_mut(cursor_x, y)
                     {
                         use ftui_render::cell::StyleFlags;
@@ -2041,13 +2050,14 @@ fn apply_style(cell: &mut Cell, style: Style) {
     }
 }
 
-/// Apply a style to all cells in a rectangular area.
+/// Apply a style to all cells in a rectangular area (clipped to active scissor).
 fn set_style_area(buf: &mut Buffer, area: Rect, style: Style) {
     if style.is_empty() {
         return;
     }
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
+    let clipped = area.intersection(&buf.current_scissor());
+    for y in clipped.y..clipped.bottom() {
+        for x in clipped.x..clipped.right() {
             if let Some(cell) = buf.get_mut(x, y) {
                 apply_style(cell, style);
             }
@@ -4243,5 +4253,61 @@ mod tests {
         let mut fstate = FormState::default();
         StatefulWidget::render(&form, area, &mut skel_frame, &mut fstate);
         assert!(skel_frame.buffer.get(0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn form_scissor_clips_style_cursor_and_preserves_left_clipped_click_offset() {
+        use ftui_render::cell::{PackedRgba, StyleFlags};
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let bg = PackedRgba::rgb(25, 35, 45);
+        let mut form = Form::new(vec![
+            FormField::text_with_value("Name", "abcdef"),
+            FormField::checkbox("Agree", false),
+        ])
+        .label_width(6)
+        .style(Style::new().bg(bg));
+        let mut state = FormState::default(); // text_cursor starts at 0 (unclipped value_x = 6)
+
+        let area = Rect::new(0, 0, 20, 3);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(20, 3, &mut pool);
+        // Clip out left side through x=8 (so cursor at x=6 is clipped) and row 1 (checkbox).
+        frame.buffer.push_scissor(Rect::new(9, 0, 11, 1));
+        StatefulWidget::render(&form, area, &mut frame, &mut state);
+        frame.buffer.pop_scissor();
+
+        // Out-of-scissor cells must remain unstyled and cursor must not invert outside scissor.
+        assert_ne!(frame.buffer.get(0, 0).unwrap().bg, bg);
+        assert_ne!(frame.buffer.get(0, 1).unwrap().bg, bg);
+        assert!(
+            !frame
+                .buffer
+                .get(6, 0)
+                .unwrap()
+                .attrs
+                .has_flag(StyleFlags::REVERSE),
+            "focused cursor outside scissor must not invert clipped cell"
+        );
+        // In-scissor cell gets style.
+        assert_eq!(frame.buffer.get(9, 0).unwrap().bg, bg);
+
+        // Clicking clipped-out row 1 must be ignored.
+        let click_row1 = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            10,
+            1,
+        ));
+        assert!(!state.handle_event(&mut form, &click_row1));
+        assert_eq!(state.focused, 0);
+
+        // Clicking x=10 on left-clipped value (unclipped_value_x == 6) targets char index 4 ('e').
+        let click_char_e = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            10,
+            0,
+        ));
+        assert!(state.handle_event(&mut form, &click_char_e));
+        assert_eq!(state.text_cursor, 4);
     }
 }

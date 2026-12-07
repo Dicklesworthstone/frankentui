@@ -332,20 +332,30 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
                 .copy_from(&cache.buffer, src_rect, area.x, area.y);
             let clip = area.intersection(&frame.buffer.current_scissor());
             if !cache.links.is_empty() && frame.links.is_some() && !clip.is_empty() {
-                let remapped: Vec<(u32, u32)> = cache
-                    .links
-                    .iter()
-                    .map(|(local_id, url)| (*local_id, frame.register_link(url)))
-                    .collect();
+                // Lazily register each local link ID only if an unclipped cell
+                // actually references it, avoiding leaking clipped-out URLs.
+                let mut remapped: Vec<(u32, u32)> = Vec::new();
                 for y in clip.y..clip.bottom() {
                     for x in clip.x..clip.right() {
-                        if let Some(cell) = frame.buffer.get_mut(x, y) {
-                            let local_id = cell.attrs.link_id();
-                            if local_id != 0
-                                && let Some((_, mapped_id)) =
-                                    remapped.iter().find(|(id, _)| *id == local_id)
+                        let local_id = frame.buffer.get(x, y).map_or(0, |c| c.attrs.link_id());
+                        if local_id != 0 {
+                            let mapped_id = if let Some(&(_, id)) =
+                                remapped.iter().find(|(id, _)| *id == local_id)
                             {
-                                cell.attrs = cell.attrs.with_link(*mapped_id);
+                                Some(id)
+                            } else if let Some((_, url)) =
+                                cache.links.iter().find(|(id, _)| *id == local_id)
+                            {
+                                let new_id = frame.register_link(url);
+                                remapped.push((local_id, new_id));
+                                Some(new_id)
+                            } else {
+                                None
+                            };
+                            if let Some(mapped_id) = mapped_id
+                                && let Some(cell) = frame.buffer.get_mut(x, y)
+                            {
+                                cell.attrs = cell.attrs.with_link(mapped_id);
                             }
                         }
                     }
@@ -861,6 +871,61 @@ mod tests {
             empty_clip_frame.buffer.push_scissor(Rect::new(0, 0, 0, 0));
             cached.render(area, &mut empty_clip_frame, &mut state);
             assert!(empty_links.is_empty());
+        }
+    }
+
+    #[test]
+    fn cached_widget_partial_clip_only_registers_visible_links() {
+        struct TwoLinkWidget;
+        impl Widget for TwoLinkWidget {
+            fn render(&self, area: Rect, frame: &mut Frame) {
+                if area.width < 4 || area.height < 1 {
+                    return;
+                }
+                let visible_id = frame.register_link("https://visible.example");
+                let clipped_id = frame.register_link("https://clipped.example");
+                let mut left = Cell::from_char('V');
+                left.attrs = left.attrs.with_link(visible_id);
+                let mut right = Cell::from_char('C');
+                right.attrs = right.attrs.with_link(clipped_id);
+                frame.buffer.set(area.x, area.y, left);
+                frame.buffer.set(area.x + 3, area.y, right);
+            }
+        }
+
+        let cached = CachedWidget::new(TwoLinkWidget);
+        let mut state = CachedWidgetState::new();
+        let mut pool = GraphemePool::new();
+        let area = Rect::new(0, 0, 4, 1);
+
+        // Prime cache with unclipped render.
+        {
+            let mut links = LinkRegistry::new();
+            let mut frame = Frame::new(4, 1, &mut pool);
+            frame.set_links(&mut links);
+            cached.render(area, &mut frame, &mut state);
+            assert_eq!(links.len(), 2);
+        }
+
+        // Cache hit under partial scissor covering only columns 0..2 must only
+        // register the visible URL and must not leak the clipped-out URL.
+        {
+            let mut links = LinkRegistry::new();
+            let mut frame = Frame::new(4, 1, &mut pool);
+            frame.set_links(&mut links);
+            frame.buffer.push_scissor(Rect::new(0, 0, 2, 1));
+            cached.render(area, &mut frame, &mut state);
+            frame.buffer.pop_scissor();
+
+            let visible_cell_link = frame.buffer.get(0, 0).unwrap().attrs.link_id();
+            assert!(frame.buffer.get(3, 0).unwrap().is_empty());
+            drop(frame);
+
+            assert_eq!(links.len(), 1);
+            assert_eq!(
+                links.get(visible_cell_link),
+                Some("https://visible.example")
+            );
         }
     }
 }

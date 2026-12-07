@@ -22,7 +22,7 @@
 use ftui_core::geometry::Rect;
 // Measure as the buffer draws: see the note on the same import in charts.rs.
 use ftui_core::text_width::{display_width, grapheme_width};
-use ftui_render::cell::{Cell, CellAttrs, CellContent, PackedRgba};
+use ftui_render::cell::{Cell, PackedRgba};
 use ftui_render::frame::Frame;
 use ftui_style::Style;
 use ftui_widgets::Widget;
@@ -375,13 +375,14 @@ impl Spotlight {
         (clamped_x.max(0) as u16, clamped_y.max(0) as u16, pos)
     }
 
-    /// Render the dimmed overlay (excluding target area).
+    /// Render the dimmed overlay (excluding target area, clipped to active scissor).
     fn render_overlay(&self, frame: &mut Frame, area: Rect) {
         let target = self.padded_target();
         let overlay_color = self.config.overlay_color;
+        let clipped = area.intersection(&frame.buffer.current_scissor());
 
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
+        for y in clipped.y..clipped.bottom() {
+            for x in clipped.x..clipped.right() {
                 // Skip the target cutout area
                 if let Some(t) = target
                     && x >= t.x
@@ -415,20 +416,20 @@ impl Spotlight {
         }
 
         let apply_styling = frame.buffer.degradation.apply_styling();
+        let scissor = frame.buffer.current_scissor();
+        let fill_rect = panel_rect.intersection(&scissor);
 
-        // Fill panel background
-        for y in panel_rect.y..panel_rect.bottom() {
-            for x in panel_rect.x..panel_rect.right() {
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    if apply_styling {
-                        cell.bg = self.config.panel_bg;
-                        cell.fg = self.config.panel_fg;
-                        cell.attrs = CellAttrs::default();
-                        cell.content = CellContent::from_char(' ');
-                    } else {
-                        *cell = Cell::from_char(' ');
-                    }
-                }
+        // Fill panel background using set_raw so wide-char cleanup and scissor stay intact.
+        let fill_cell = if apply_styling {
+            Cell::from_char(' ')
+                .with_fg(self.config.panel_fg)
+                .with_bg(self.config.panel_bg)
+        } else {
+            Cell::from_char(' ')
+        };
+        for y in fill_rect.y..fill_rect.bottom() {
+            for x in fill_rect.x..fill_rect.right() {
+                frame.buffer.set_raw(x, y, fill_cell);
             }
         }
 
@@ -451,73 +452,47 @@ impl Spotlight {
 
         let padding = self.config.panel_padding;
         let inner_width = (width as usize).saturating_sub(padding as usize * 2);
-        let mut row = panel_rect.y + padding;
+        let mut row = panel_rect.y.saturating_add(padding);
+        let text_x = panel_rect.x.saturating_add(padding);
+        let max_row = panel_rect.bottom().saturating_sub(padding);
 
         // Render title
         let title_lines = self.wrap_text(&self.title, inner_width);
         for line in &title_lines {
-            if row >= panel_rect.bottom().saturating_sub(padding) {
+            if row >= max_row {
                 break;
             }
-            self.render_line(
-                frame,
-                panel_rect.x + padding,
-                row,
-                line,
-                title_style,
-                inner_width,
-            );
-            row += 1;
+            self.render_line(frame, text_x, row, line, title_style, inner_width);
+            row = row.saturating_add(1);
         }
 
         // Render content
         let content_lines = self.wrap_text(&self.content, inner_width);
         if !content_lines.is_empty() {
-            row += 1; // Spacing
+            row = row.saturating_add(1); // Spacing
             for line in &content_lines {
-                if row >= panel_rect.bottom().saturating_sub(padding) {
+                if row >= max_row {
                     break;
                 }
-                self.render_line(
-                    frame,
-                    panel_rect.x + padding,
-                    row,
-                    line,
-                    content_style,
-                    inner_width,
-                );
-                row += 1;
+                self.render_line(frame, text_x, row, line, content_style, inner_width);
+                row = row.saturating_add(1);
             }
         }
 
         // Render progress
         if let Some(ref progress) = self.progress
-            && row < panel_rect.bottom().saturating_sub(padding)
+            && row < max_row
         {
-            self.render_line(
-                frame,
-                panel_rect.x + padding,
-                row,
-                progress,
-                hint_style,
-                inner_width,
-            );
-            row += 1;
+            self.render_line(frame, text_x, row, progress, hint_style, inner_width);
+            row = row.saturating_add(1);
         }
 
         // Render hints
         if self.config.show_hints
             && let Some(ref hints) = self.hints
-            && row < panel_rect.bottom().saturating_sub(padding)
+            && row < max_row
         {
-            self.render_line(
-                frame,
-                panel_rect.x + padding,
-                row,
-                hints,
-                hint_style,
-                inner_width,
-            );
+            self.render_line(frame, text_x, row, hints, hint_style, inner_width);
         }
 
         if frame.a11y_enabled() {
@@ -565,7 +540,7 @@ impl Spotlight {
         }
     }
 
-    /// Render a single line of text.
+    /// Render a single line of text (scissor-clipped, honoring `style.attrs`).
     fn render_line(
         &self,
         frame: &mut Frame,
@@ -575,6 +550,10 @@ impl Spotlight {
         style: &Style,
         max_width: usize,
     ) {
+        let scissor = frame.buffer.current_scissor();
+        if y < scissor.y || y >= scissor.bottom() {
+            return;
+        }
         let mut x = start_x;
         let mut width_used = 0usize;
 
@@ -583,13 +562,14 @@ impl Spotlight {
             if w == 0 {
                 continue;
             }
-            if width_used + w > max_width {
+            if width_used.saturating_add(w) > max_width {
                 break;
             }
 
-            // The whole grapheme, not just its first scalar.
-            let content = grapheme_content(frame, grapheme, w);
-            if let Some(cell) = frame.buffer.get_mut(x, y) {
+            let end_x = x.saturating_add(w as u16);
+            if x >= scissor.x && end_x <= scissor.right() {
+                let content = grapheme_content(frame, grapheme, w);
+                let mut cell = frame.buffer.get(x, y).copied().unwrap_or_default();
                 cell.content = content;
                 if let Some(fg) = style.fg {
                     cell.fg = fg;
@@ -597,17 +577,15 @@ impl Spotlight {
                 if let Some(bg) = style.bg {
                     cell.bg = bg;
                 }
-            }
-
-            // Mark continuation cells for wide chars
-            for offset in 1..w {
-                if let Some(cell) = frame.buffer.get_mut(x + offset as u16, y) {
-                    cell.content = CellContent::CONTINUATION;
+                if let Some(attrs) = style.attrs {
+                    let flags: ftui_render::cell::StyleFlags = attrs.into();
+                    cell.attrs = cell.attrs.merged_flags(flags);
                 }
+                frame.buffer.set(x, y, cell);
             }
 
-            x += w as u16;
-            width_used += w;
+            x = end_x;
+            width_used = width_used.saturating_add(w);
         }
     }
 
@@ -1186,6 +1164,7 @@ mod tests {
     #[test]
     fn spotlight_respects_degradation_levels() {
         use ftui_render::budget::DegradationLevel;
+        use ftui_render::cell::CellAttrs;
 
         let spotlight = Spotlight::new()
             .target(Rect::new(10, 5, 4, 1))
@@ -1216,5 +1195,56 @@ mod tests {
         skel.buffer.degradation = DegradationLevel::Skeleton;
         spotlight.render(area, &mut skel);
         assert!(skel.buffer.get(panel.x, panel.y).unwrap().is_empty());
+    }
+
+    #[test]
+    fn spotlight_respects_scissor_and_preserves_title_style_attrs() {
+        use ftui_render::cell::StyleFlags;
+
+        let config = SpotlightConfig::default()
+            .overlay_color(PackedRgba::rgba(0, 0, 0, 255))
+            .title_style(Style::new().fg(PackedRgba::rgb(255, 220, 0)).bold());
+        let spotlight = Spotlight::new()
+            .target(Rect::new(4, 2, 6, 2))
+            .title("BoldTitle")
+            .content("Body text")
+            .config(config);
+
+        let area = Rect::new(0, 0, 50, 18);
+        let panel = spotlight.panel_bounds(area);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(50, 18, &mut pool);
+
+        // Sentinel outside the scissor must not be touched by overlay or panel.
+        let sentinel_bg = PackedRgba::rgb(12, 34, 56);
+        let mut sentinel = Cell::from_char('Z');
+        sentinel.bg = sentinel_bg;
+        frame.buffer.set(0, 0, sentinel);
+
+        // Restrict scissor strictly to the panel's title row + top border.
+        let scissor = Rect::new(panel.x, panel.y, panel.width, 2);
+        frame.buffer.push_scissor(scissor);
+        spotlight.render(area, &mut frame);
+        frame.buffer.pop_scissor();
+
+        let after_sentinel = frame.buffer.get(0, 0).unwrap();
+        assert_eq!(after_sentinel.content.as_char(), Some('Z'));
+        assert_eq!(after_sentinel.bg, sentinel_bg);
+        // Bottom border of panel outside scissor must remain empty.
+        assert!(
+            frame
+                .buffer
+                .get(panel.x, panel.bottom().saturating_sub(1))
+                .unwrap()
+                .is_empty()
+        );
+
+        // In-scissor title text must preserve BOLD flag from title_style.
+        let title_y = panel.y + 1;
+        let has_bold_title = (panel.x..panel.right()).any(|x| {
+            let c = frame.buffer.get(x, title_y).unwrap();
+            c.content.as_char() == Some('B') && c.attrs.has_flag(StyleFlags::BOLD)
+        });
+        assert!(has_bold_title, "title cell must preserve StyleFlags::BOLD");
     }
 }

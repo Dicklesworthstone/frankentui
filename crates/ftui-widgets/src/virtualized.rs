@@ -1596,6 +1596,16 @@ pub trait RenderItem {
         default_idx
     }
 
+    /// Hit-grid data payload registered for this row inside [`VirtualizedList`].
+    ///
+    /// Defaults to `default_idx as u64` (the slice index matching
+    /// [`VirtualizedListState::handle_mouse`]). Wrapper widgets that interpret
+    /// hit data in a custom coordinate space (such as [`crate::log_viewer::LogViewer`]
+    /// mapping visible slice rows back to logical line numbers) can override this.
+    fn hit_data(&self, default_idx: usize) -> u64 {
+        default_idx as u64
+    }
+
     /// Whether this item should be marked selected in the accessibility tree.
     ///
     /// Defaults to `list_selected` (the selection tracked by
@@ -2080,6 +2090,15 @@ impl VirtualizedListState {
         viewport_height: u16,
         fixed_item_height: u16,
     ) -> crate::mouse::MouseResult {
+        if matches!(
+            event.kind,
+            ftui_core::event::MouseEventKind::ScrollUp
+                | ftui_core::event::MouseEventKind::ScrollDown
+        ) && matches!(hit, Some((id, _, _)) if id != scrollbar_hit_id)
+        {
+            return crate::mouse::MouseResult::Ignored;
+        }
+
         if matches!(
             event.kind,
             ftui_core::event::MouseEventKind::Down(ftui_core::event::MouseButton::Left)
@@ -2597,12 +2616,13 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
             clear_text_area(frame, row_area, row_style);
 
             let logical_idx = self.items[idx].accessible_index(idx);
+            let row_hit_data = self.items[idx].hit_data(idx);
             if let Some(id) = self.hit_id {
                 frame.register_hit(
                     row_area,
                     id,
                     ftui_render::frame::HitRegion::Content,
-                    logical_idx as u64,
+                    row_hit_data,
                 );
             }
 
@@ -2885,12 +2905,13 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
             };
             clear_text_area(frame, row_area, row_style);
             let logical_idx = self.items[idx].accessible_index(idx);
+            let row_hit_data = self.items[idx].hit_data(idx);
             if let Some(id) = self.hit_id {
                 frame.register_hit(
                     row_area,
                     id,
                     ftui_render::frame::HitRegion::Content,
-                    logical_idx as u64,
+                    row_hit_data,
                 );
             }
             self.items[idx].render(row_area, frame, is_selected, 0);
@@ -6519,6 +6540,83 @@ mod tests {
         assert_eq!(
             inner_frame.hit_test(4, 0),
             Some((hit_id, HitRegion::Content, 0))
+        );
+
+        // Same inner hit preservation in variable-height mode.
+        let mut var_inner_frame = Frame::with_hit_grid(12, 2, &mut pool);
+        let mut var_inner_state = VirtualizedListState::variable(1);
+        let var_inner_list = VirtualizedList::new(&custom_items)
+            .variable_heights()
+            .hit_id(hit_id);
+        StatefulWidget::render(
+            &var_inner_list,
+            Rect::new(0, 0, 12, 2),
+            &mut var_inner_frame,
+            &mut var_inner_state,
+        );
+        assert_eq!(
+            var_inner_frame.hit_test(0, 0),
+            Some((btn_id, HitRegion::Button, 77))
+        );
+        assert_eq!(
+            var_inner_frame.hit_test(4, 0),
+            Some((hit_id, HitRegion::Content, 0))
+        );
+
+        // ScrollUp/ScrollDown over a foreign HitId must be ignored without scrolling.
+        let foreign_id = HitId::new(999);
+        let scroll_down = MouseEvent::new(MouseEventKind::ScrollDown, 2, 2);
+        let before_offset = state.scroll_offset();
+        assert_eq!(
+            state.handle_mouse(
+                &scroll_down,
+                Some((foreign_id, HitRegion::Content, 0)),
+                hit_id,
+                items.len(),
+                4,
+                1,
+            ),
+            crate::mouse::MouseResult::Ignored
+        );
+        assert_eq!(state.scroll_offset(), before_offset);
+
+        // Custom RenderItem overriding accessible_index without overriding hit_data
+        // must still emit slice index as hit_data so handle_mouse selects the right item.
+        struct OffsetA11yItem;
+        impl RenderItem for OffsetA11yItem {
+            fn render(&self, area: Rect, frame: &mut Frame, _selected: bool, _skip_rows: u16) {
+                if !area.is_empty() {
+                    frame.buffer.set(area.x, area.y, Cell::from_char('X'));
+                }
+            }
+            fn accessible_index(&self, default_idx: usize) -> usize {
+                100 + default_idx
+            }
+        }
+        let offset_items = [OffsetA11yItem, OffsetA11yItem, OffsetA11yItem];
+        let mut off_frame = Frame::with_hit_grid(10, 3, &mut pool);
+        let mut off_state = VirtualizedListState::new();
+        let off_list = VirtualizedList::new(&offset_items)
+            .fixed_height(1)
+            .hit_id(hit_id);
+        StatefulWidget::render(
+            &off_list,
+            Rect::new(0, 0, 10, 3),
+            &mut off_frame,
+            &mut off_state,
+        );
+        let row1_hit = off_frame.hit_test(2, 1);
+        assert_eq!(row1_hit, Some((hit_id, HitRegion::Content, 1)));
+        assert_eq!(
+            off_state.handle_mouse(
+                &MouseEvent::new(MouseEventKind::Down(MouseButton::Left), 2, 1),
+                row1_hit,
+                hit_id,
+                offset_items.len(),
+                3,
+                1,
+            ),
+            crate::mouse::MouseResult::Selected(1)
         );
     }
 }

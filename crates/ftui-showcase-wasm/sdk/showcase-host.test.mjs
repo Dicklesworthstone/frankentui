@@ -691,3 +691,88 @@ test("host_drains_a11y_updates_and_wires_locale_gestures_and_screen_navigation",
   errHost.destroy();
 });
 
+test("host_cleans_up_on_mount_failure_and_trims_locale_and_selector", async () => {
+  const dom = createFakeDom({ clientWidth: 800, clientHeight: 480, cellW: 10, cellH: 20 });
+  dom.doc.documentElement = { lang: "  ar-EG  " };
+  dom.win.navigator = { language: "  fr-FR  " };
+  const mqlListeners = new Set();
+  dom.win.matchMedia = () => ({
+    matches: false,
+    addEventListener(type, fn) {
+      if (type === "change") mqlListeners.add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type === "change") mqlListeners.delete(fn);
+    },
+  });
+  const langListeners = new Set();
+  const origAdd = dom.win.addEventListener.bind(dom.win);
+  const origRemove = dom.win.removeEventListener.bind(dom.win);
+  dom.win.addEventListener = (type, fn) => {
+    if (type === "languagechange") langListeners.add(fn);
+    return origAdd(type, fn);
+  };
+  dom.win.removeEventListener = (type, fn) => {
+    if (type === "languagechange") langListeners.delete(fn);
+    return origRemove(type, fn);
+  };
+
+  let destroyedCount = 0;
+  class FailingA11yRunner extends ContractMockRunner {
+    setLocale() {}
+    setAccessibilityPreferences() {}
+    takeAccessibilityUpdateJson() {
+      return JSON.stringify({ seq: 1 });
+    }
+    destroy() {
+      destroyedCount += 1;
+      super.destroy();
+    }
+  }
+
+  await assert.rejects(
+    mountShowcase({
+      container: dom.container,
+      RunnerClass: FailingA11yRunner,
+      onAccessibilityUpdate: () => {
+        throw new Error("init-a11y-boom");
+      },
+    }),
+    /init-a11y-boom/,
+  );
+  assert.equal(destroyedCount, 1, "failed mount must destroy runner");
+  assert.equal(mqlListeners.size, 0, "failed mount must detach matchMedia listeners");
+  assert.equal(langListeners.size, 0, "failed mount must detach languagechange listener");
+
+  const seenLocales = [];
+  const seenSelectors = [];
+  class TrimmingRunner extends ContractMockRunner {
+    setLocale(tag) {
+      seenLocales.push(tag);
+      this._locale = tag;
+    }
+    locale() {
+      return this._locale;
+    }
+    gotoScreenSelector(sel) {
+      seenSelectors.push(sel);
+      return sel === "notifications";
+    }
+  }
+  const host = await mountShowcase({
+    container: dom.container,
+    RunnerClass: TrimmingRunner,
+  });
+  assert.equal(host.locale(), "ar-EG");
+  dom.win.dispatchEvent({ type: "languagechange" });
+  assert.equal(host.locale(), "fr-FR");
+  assert.deepEqual(seenLocales, ["ar-EG", "fr-FR"]);
+
+  assert.equal(host.gotoScreenSelector(null), false);
+  assert.equal(host.gotoScreenSelector(undefined), false);
+  assert.equal(host.gotoScreenSelector("   "), false);
+  assert.equal(host.gotoScreenSelector(" notifications "), true);
+  assert.deepEqual(seenSelectors, ["notifications"]);
+  host.destroy();
+});
+

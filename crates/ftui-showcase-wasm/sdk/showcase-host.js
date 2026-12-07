@@ -475,19 +475,23 @@ export async function mountShowcase({
   }
 
   const normalizedInitialLocale = locale != null ? String(locale).trim() : "";
+  const normalizedDocLang = doc?.documentElement?.lang != null ? String(doc.documentElement.lang).trim() : "";
+  const normalizedNavLang = win.navigator?.language != null ? String(win.navigator.language).trim() : "";
   let explicitLocale = Boolean(normalizedInitialLocale);
   const resolvedInitialLocale =
-    normalizedInitialLocale || doc?.documentElement?.lang || win.navigator?.language || null;
+    normalizedInitialLocale || normalizedDocLang || normalizedNavLang || null;
   if (resolvedInitialLocale && typeof runner.setLocale === "function") {
-    runner.setLocale(String(resolvedInitialLocale));
+    runner.setLocale(resolvedInitialLocale);
   }
   const onLanguageChange = () => {
     if (destroyed || explicitLocale || typeof runner.setLocale !== "function") return;
     // The browser's languagechange event updates navigator.language without
     // rewriting <html lang="...">, so prefer navigator.language here.
-    const nextLocale = win.navigator?.language || doc?.documentElement?.lang;
+    const nextNav = win.navigator?.language != null ? String(win.navigator.language).trim() : "";
+    const nextDoc = doc?.documentElement?.lang != null ? String(doc.documentElement.lang).trim() : "";
+    const nextLocale = nextNav || nextDoc;
     if (nextLocale) {
-      runner.setLocale(String(nextLocale));
+      runner.setLocale(nextLocale);
     }
   };
 
@@ -496,51 +500,58 @@ export async function mountShowcase({
   }
 
   const mediaCleanups = [];
-  if (
-    typeof runner.setAccessibilityPreferences === "function" &&
-    typeof win.matchMedia === "function"
-  ) {
-    const reducedMotion = win.matchMedia("(prefers-reduced-motion: reduce)");
-    const highContrast = win.matchMedia("(prefers-contrast: more)");
-    const forcedColors = win.matchMedia("(forced-colors: active)");
-    const syncPrefs = () => {
-      if (destroyed) return;
-      runner.setAccessibilityPreferences(
-        Boolean(reducedMotion?.matches),
-        Boolean(highContrast?.matches),
-        Boolean(forcedColors?.matches),
-      );
-    };
-    for (const mql of [reducedMotion, highContrast, forcedColors]) {
-      if (!mql) continue;
-      if (typeof mql.addEventListener === "function") {
-        mql.addEventListener("change", syncPrefs);
-        mediaCleanups.push(() => mql.removeEventListener("change", syncPrefs));
-      } else if (typeof mql.addListener === "function") {
-        mql.addListener(syncPrefs);
-        mediaCleanups.push(() => mql.removeListener(syncPrefs));
-      }
-    }
-    syncPrefs();
-  }
-
+  let languageListenerAttached = false;
   try {
+    if (
+      typeof runner.setAccessibilityPreferences === "function" &&
+      typeof win.matchMedia === "function"
+    ) {
+      const reducedMotion = win.matchMedia("(prefers-reduced-motion: reduce)");
+      const highContrast = win.matchMedia("(prefers-contrast: more)");
+      const forcedColors = win.matchMedia("(forced-colors: active)");
+      const syncPrefs = () => {
+        if (destroyed) return;
+        runner.setAccessibilityPreferences(
+          Boolean(reducedMotion?.matches),
+          Boolean(highContrast?.matches),
+          Boolean(forcedColors?.matches),
+        );
+      };
+      for (const mql of [reducedMotion, highContrast, forcedColors]) {
+        if (!mql) continue;
+        if (typeof mql.addEventListener === "function") {
+          mql.addEventListener("change", syncPrefs);
+          mediaCleanups.push(() => mql.removeEventListener("change", syncPrefs));
+        } else if (typeof mql.addListener === "function") {
+          mql.addListener(syncPrefs);
+          mediaCleanups.push(() => mql.removeListener(syncPrefs));
+        }
+      }
+      syncPrefs();
+    }
+
     runner.init();
+    if (
+      !explicitLocale &&
+      typeof runner.setLocale === "function" &&
+      typeof win.addEventListener === "function"
+    ) {
+      win.addEventListener("languagechange", onLanguageChange);
+      languageListenerAttached = true;
+    }
+    applyPatchesToGrid(gridState, runner.takeFlatPatches());
+    drainAccessibilityUpdate();
   } catch (err) {
+    destroyed = true;
     for (const cleanup of mediaCleanups.splice(0)) {
       cleanup();
     }
+    if (languageListenerAttached && typeof win.removeEventListener === "function") {
+      win.removeEventListener("languagechange", onLanguageChange);
+    }
+    runner.destroy?.();
     throw err;
   }
-  if (
-    !explicitLocale &&
-    typeof runner.setLocale === "function" &&
-    typeof win.addEventListener === "function"
-  ) {
-    win.addEventListener("languagechange", onLanguageChange);
-  }
-  applyPatchesToGrid(gridState, runner.takeFlatPatches());
-  drainAccessibilityUpdate();
 
   const events = [];
   function recordDprZoom(geo) {
@@ -779,10 +790,14 @@ export async function mountShowcase({
       index <= 0xffff_ffff
         ? Boolean(runner.gotoScreen(index))
         : false,
-    gotoScreenSelector: (selector) =>
-      !destroyed && typeof runner.gotoScreenSelector === "function"
-        ? Boolean(runner.gotoScreenSelector(String(selector)))
-        : false,
+    gotoScreenSelector: (selector) => {
+      if (destroyed || selector == null || typeof runner.gotoScreenSelector !== "function") {
+        return false;
+      }
+      const trimmed = String(selector).trim();
+      if (!trimmed) return false;
+      return Boolean(runner.gotoScreenSelector(trimmed));
+    },
     screenSlugs: () =>
       typeof runner.screenSlugs === "function" ? Array.from(runner.screenSlugs()) : [],
     recomputeMetrics,
