@@ -317,6 +317,38 @@ impl TextArea {
         }
     }
 
+    /// Compute the maximum valid top `(line, vrow)` anchor so the final
+    /// `vp_height` visual rows remain visible without trailing blank space.
+    fn max_scroll_anchor(&self, vp_height: usize, text_area_w: usize) -> (usize, usize) {
+        let line_count = self.editor.line_count();
+        if line_count == 0 {
+            return (0, 0);
+        }
+        let vp_height = vp_height.max(1);
+        if !self.soft_wrap {
+            return (line_count.saturating_sub(vp_height), 0);
+        }
+        let rope = self.editor.rope();
+        let mut max_line = line_count - 1;
+        let mut needed = vp_height;
+        let max_vrow = loop {
+            let line_text = rope
+                .line(max_line)
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
+            let line_text = line_text.trim_end_matches(['\n', '\r']);
+            let wc = Self::measure_wrap_count(line_text, text_area_w).max(1);
+            if wc >= needed {
+                break wc - needed;
+            }
+            needed -= wc;
+            if max_line == 0 {
+                break 0;
+            }
+            max_line -= 1;
+        };
+        (max_line, max_vrow)
+    }
+
     /// Scroll the viewport vertically by `delta_rows` visual rows (negative = up,
     /// positive = down) without moving the cursor. Returns `true` if the anchor moved.
     fn scroll_viewport_by(&self, delta_rows: isize) -> bool {
@@ -334,7 +366,7 @@ impl TextArea {
         let (cur_line, cur_vrow) = self.scroll_anchor.get();
 
         if !self.soft_wrap {
-            let max_top = line_count.saturating_sub(vp_height);
+            let max_top = self.max_scroll_anchor(vp_height, 0).0;
             let next_line = if delta_rows < 0 {
                 cur_line.saturating_sub(delta_rows.unsigned_abs())
             } else {
@@ -348,7 +380,7 @@ impl TextArea {
             return true;
         }
 
-        let vp_width = self.last_viewport_width.get().max(1);
+        let vp_width = self.last_viewport_width.get();
         let rope = self.editor.rope();
         let wrap_count_of = |line_idx: usize| -> usize {
             let line_text = rope
@@ -377,20 +409,7 @@ impl TextArea {
             }
             (line, vrow)
         } else {
-            // Find max top anchor so the final `vp_height` visual rows stay visible.
-            let mut max_line = line_count - 1;
-            let mut needed = vp_height;
-            let max_vrow = loop {
-                let wc = wrap_count_of(max_line);
-                if wc >= needed {
-                    break wc - needed;
-                }
-                needed -= wc;
-                if max_line == 0 {
-                    break 0;
-                }
-                max_line -= 1;
-            };
+            let (max_line, max_vrow) = self.max_scroll_anchor(vp_height, vp_width);
 
             let mut rem = delta_rows as usize;
             let mut line = cur_line.min(line_count - 1);
@@ -2186,13 +2205,12 @@ impl Widget for TextArea {
             self.scroll_anchor.set((0, 0));
         } else {
             let max_line = self.editor.line_count().saturating_sub(1);
-            let (anchor_line, anchor_vrow) = self.scroll_anchor.get();
+            let (mut anchor_line, mut anchor_vrow) = self.scroll_anchor.get();
             if anchor_line > max_line {
-                self.scroll_anchor.set((max_line, 0));
+                anchor_line = max_line;
+                anchor_vrow = 0;
             } else if !self.soft_wrap {
-                if anchor_vrow != 0 {
-                    self.scroll_anchor.set((anchor_line, 0));
-                }
+                anchor_vrow = 0;
             } else {
                 let line_text = self
                     .editor
@@ -2200,12 +2218,16 @@ impl Widget for TextArea {
                     .line(anchor_line)
                     .unwrap_or(std::borrow::Cow::Borrowed(""));
                 let line_text = line_text.trim_end_matches(['\n', '\r']);
-                let max_vrow =
-                    Self::measure_wrap_count(line_text, text_area_w.max(1)).saturating_sub(1);
+                let max_vrow = Self::measure_wrap_count(line_text, text_area_w).saturating_sub(1);
                 if anchor_vrow > max_vrow {
-                    self.scroll_anchor.set((anchor_line, max_vrow));
+                    anchor_vrow = max_vrow;
                 }
             }
+            let max_anchor = self.max_scroll_anchor(vp_height, text_area_w);
+            if (anchor_line, anchor_vrow) > max_anchor {
+                (anchor_line, anchor_vrow) = max_anchor;
+            }
+            self.scroll_anchor.set((anchor_line, anchor_vrow));
         }
 
         // Re-fetch potentially updated anchor
@@ -4426,5 +4448,34 @@ mod tests {
         assert!(wrapped.manual_scroll.get());
         wrapped.select_all();
         assert!(!wrapped.manual_scroll.get());
+
+        // Vertical growth clamps manual_scroll anchor back to max_scroll_anchor so
+        // lines are never stranded above blank rows.
+        drop(wframe2);
+        let mut grow = TextArea::new().with_text("l0\nl1\nl2\nl3\nl4");
+        let mut small = Frame::new(20, 2, &mut pool);
+        Widget::render(&grow, Rect::new(0, 0, 20, 2), &mut small);
+        assert!(grow.handle_event(&down));
+        assert_eq!(grow.scroll_anchor.get(), (3, 0));
+        drop(small);
+        let mut tall = Frame::new(20, 20, &mut pool);
+        Widget::render(&grow, Rect::new(0, 0, 20, 20), &mut tall);
+        assert_eq!(grow.scroll_anchor.get(), (0, 0));
+
+        // Zero text_area_w (gutter fills area) clamps soft-wrap anchor_vrow to 0
+        // matching wrap_line_slices(_, 0).
+        drop(tall);
+        let mut guttered = TextArea::new()
+            .with_text("aaaa bbbb cccc dddd eeee ffff")
+            .with_soft_wrap(true)
+            .with_line_numbers(true);
+        let mut normal = Frame::new(14, 2, &mut pool);
+        Widget::render(&guttered, Rect::new(0, 0, 14, 2), &mut normal);
+        assert!(guttered.handle_event(&down));
+        assert!(guttered.scroll_anchor.get().1 > 0);
+        drop(normal);
+        let mut tiny = Frame::new(3, 2, &mut pool);
+        Widget::render(&guttered, Rect::new(0, 0, 3, 2), &mut tiny);
+        assert_eq!(guttered.scroll_anchor.get(), (0, 0));
     }
 }

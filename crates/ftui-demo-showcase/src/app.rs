@@ -3258,6 +3258,9 @@ impl AppModel {
         if screen_owns_key {
             contexts.push(self.screen_owns_key_context);
         }
+        if !self.help_visible && self.screens.consumes_key(self.display_screen(), '?') {
+            contexts.push(self.screen_owns_help_context);
+        }
         contexts
     }
 
@@ -4721,7 +4724,12 @@ impl AppModel {
                         || matches!(code, KeyCode::Char(ch)
                             if self.screens.consumes_key(self.display_screen(), *ch));
 
-                    if self.help_visible && !text_input_active && matches!(code, KeyCode::Char('?'))
+                    if self.help_visible
+                        && !text_input_active
+                        && matches!(
+                            (*code, *modifiers),
+                            (KeyCode::Char('?'), Modifiers::NONE | Modifiers::SHIFT)
+                        )
                     {
                         return self.handle_msg(AppMsg::ToggleHelp, source);
                     }
@@ -12127,17 +12135,40 @@ mod tests {
 
         #[cfg(feature = "screen-mermaid")]
         {
-            // MermaidShowcase owns '?' to toggle its own help overlay when app help is closed.
+            // MermaidShowcase owns '?' to toggle its own help overlay when app help is closed,
+            // so keybinding hints hide global '?' while help is closed.
             app.current_screen = ScreenId::MermaidShowcase;
             assert!(!app.help_visible);
+            assert!(
+                !app.help_from_keymap()
+                    .entries()
+                    .iter()
+                    .any(|e| e.key == "?"),
+                "MermaidShowcase hints must hide global '?' while app help is closed"
+            );
             app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('?')))));
             assert!(
                 !app.help_visible,
                 "'?' on MermaidShowcase must route to the screen's own help overlay"
             );
 
-            // When the app help overlay is open, '?' still closes it cleanly.
+            // When the app help overlay is open, '?' is shown in help and plain/Shift '?'
+            // dismisses it cleanly, while Ctrl+? is not hijacked by the early-intercept.
             app.help_visible = true;
+            assert!(
+                app.help_from_keymap()
+                    .entries()
+                    .iter()
+                    .any(|e| e.key == "?"),
+                "open global help overlay must retain '?' dismissal hint"
+            );
+            app.update(AppMsg::from(Event::Key(
+                KeyEvent::new(KeyCode::Char('?')).with_modifiers(Modifiers::CTRL),
+            )));
+            assert!(
+                app.help_visible,
+                "Ctrl+? must not be hijacked by help_visible early-intercept"
+            );
             app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('?')))));
             assert!(
                 !app.help_visible,

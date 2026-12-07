@@ -233,23 +233,31 @@ impl Spring {
     pub fn advance(&mut self, dt: Duration) {
         /// Cap sub-steps per single `advance` call (~16.4s at 4ms steps) so a huge
         /// `dt` (e.g., OS sleep resume or `Duration::MAX`) cannot freeze or loop
-        /// forever due to IEEE-754 rounding (`remaining - MAX_STEP_SECS == remaining`).
+        /// forever due to IEEE-754 rounding.
         const MAX_SUBSTEPS: usize = 4096;
+        const MAX_STEP_NANOS: u128 = 4_000_000;
 
         if self.at_rest {
             return;
         }
 
-        let total_secs = dt.as_secs_f64();
-        if !total_secs.is_finite() || total_secs <= 0.0 {
+        // Track remaining time in exact integer nanoseconds so an exact
+        // `MAX_SUBSTEPS * 4ms = 16_384ms` advance never leaves a tiny IEEE-754
+        // residual that would falsely trigger the truncation snap-to-rest.
+        let mut remaining_nanos = dt.as_nanos();
+        if remaining_nanos == 0 {
             return;
         }
 
         // Subdivide large dt for numerical stability, breaking early once settled.
-        let mut remaining = total_secs;
         let mut steps = 0usize;
-        while remaining > 0.0 {
-            let step_dt = remaining.min(MAX_STEP_SECS);
+        while remaining_nanos > 0 {
+            let step_nanos = remaining_nanos.min(MAX_STEP_NANOS);
+            let step_dt = if step_nanos == MAX_STEP_NANOS {
+                MAX_STEP_SECS
+            } else {
+                (step_nanos as f64) * 1e-9
+            };
             self.step(step_dt);
             steps += 1;
 
@@ -269,11 +277,11 @@ impl Spring {
                 return;
             }
 
-            let next_remaining = remaining - step_dt;
-            if next_remaining <= 0.0 {
+            remaining_nanos -= step_nanos;
+            if remaining_nanos == 0 {
                 break;
             }
-            if next_remaining >= remaining || steps >= MAX_SUBSTEPS {
+            if steps >= MAX_SUBSTEPS {
                 if self.damping > 0.0 && self.stiffness > 0.0 {
                     self.position = self.target;
                     self.velocity = 0.0;
@@ -281,7 +289,6 @@ impl Spring {
                 }
                 break;
             }
-            remaining = next_remaining;
         }
     }
 }
@@ -1160,15 +1167,18 @@ mod tests {
 
     #[test]
     fn spring_advance_exact_max_substeps_does_not_force_snap_to_rest() {
-        // Lightly damped spring is still oscillating after 4096 * 4ms = 16.384s.
-        let mut spring = Spring::new(0.0, 1.0)
-            .with_stiffness(100.0)
-            .with_damping(0.05);
-        spring.advance(Duration::from_millis(16_382));
-        assert!(
-            !spring.is_at_rest(),
-            "exact MAX_SUBSTEPS advance with zero truncated time must not spuriously snap to rest"
-        );
+        // Lightly damped spring is still oscillating at both 16_382ms and the exact
+        // 4096 * 4ms = 16_384ms boundary (where repeated f64 subtraction used to drift).
+        for ms in [16_382u64, 16_384u64] {
+            let mut spring = Spring::new(0.0, 1.0)
+                .with_stiffness(100.0)
+                .with_damping(0.05);
+            spring.advance(Duration::from_millis(ms));
+            assert!(
+                !spring.is_at_rest(),
+                "exact MAX_SUBSTEPS advance ({ms}ms) with zero truncated time must not spuriously snap to rest"
+            );
+        }
     }
 }
 

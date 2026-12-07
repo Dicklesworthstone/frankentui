@@ -397,7 +397,11 @@ impl TextInput {
         let visible_w = total_w
             .saturating_sub(effective_scroll)
             .min(area.width as usize);
-        let base_x = area.right().saturating_sub(visible_w as u16);
+        let base_x = if effective_scroll > 0 {
+            area.x
+        } else {
+            area.right().saturating_sub(visible_w as u16)
+        };
         (visible_w, base_x)
     }
 
@@ -586,7 +590,7 @@ impl TextInput {
         let rel_x = cursor_visual.saturating_sub(effective_scroll);
         if self.last_rtl.get() {
             let (content_visible_w, rtl_base_x) = self.rtl_content_metrics(area, effective_scroll);
-            let x = if content_visible_w == 0 {
+            let x = if effective_scroll == 0 && content_visible_w == 0 {
                 area.right().saturating_sub(1).max(area.x)
             } else {
                 rtl_base_x
@@ -1875,7 +1879,11 @@ impl Widget for TextInput {
                     .map(|(g, _, _)| self.grapheme_width(g))
                     .sum();
                 content_visible_w = total_w.saturating_sub(effective_scroll).min(viewport_width);
-                rtl_base_x = area.right().saturating_sub(content_visible_w as u16);
+                rtl_base_x = if effective_scroll > 0 {
+                    area.x
+                } else {
+                    area.right().saturating_sub(content_visible_w as u16)
+                };
             }
 
             let draw_base_x = if is_rtl { rtl_base_x } else { area.x };
@@ -1936,7 +1944,7 @@ impl Widget for TextInput {
             // Set cursor style at cursor position
             let cursor_rel_x = cursor_visual_pos.saturating_sub(effective_scroll);
             if is_rtl {
-                let cursor_screen_x = if content_visible_w == 0 {
+                let cursor_screen_x = if effective_scroll == 0 && content_visible_w == 0 {
                     area.right().saturating_sub(1).max(area.x)
                 } else {
                     rtl_base_x
@@ -3835,5 +3843,28 @@ mod scroll_edge_tests {
         ));
         assert!(input.handle_event_at(&drag_to_end, 10));
         assert_eq!(input.selected_text(), Some("llo"));
+
+        // Horizontally scrolled RTL input stays anchored at area.x so the left edge
+        // has no phantom gap and EOF cursor / Left movement remain visually distinct.
+        let mut scrolled = TextInput::new().with_value("abcdef").with_focused(true);
+        let narrow = Rect::new(0, 0, 5, 1);
+        drop(frame);
+        let mut sframe = Frame::new(5, 1, &mut pool);
+        sframe.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        scrolled.render(narrow, &mut sframe);
+        let srow: String = (0..5)
+            .map(|x| {
+                sframe
+                    .buffer
+                    .get(x, 0)
+                    .and_then(|c| c.content.as_char())
+                    .unwrap_or(' ')
+            })
+            .collect();
+        assert_eq!(srow, "cdef ");
+        assert_eq!(scrolled.cursor_position(narrow), (4, 0));
+        scrolled.handle_event(&Event::Key(KeyEvent::new(KeyCode::Left)));
+        assert_eq!(scrolled.cursor(), 5);
+        assert_eq!(scrolled.cursor_position(narrow), (3, 0));
     }
 }
