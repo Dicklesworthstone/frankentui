@@ -890,12 +890,16 @@ impl InputParser {
         let (mods, kind) = self.parse_modifier_param(params);
 
         let code = match num {
-            1 => KeyCode::Home,
+            1 | 7 => KeyCode::Home,
             2 => KeyCode::Insert,
             3 => KeyCode::Delete,
-            4 => KeyCode::End,
+            4 | 8 => KeyCode::End,
             5 => KeyCode::PageUp,
             6 => KeyCode::PageDown,
+            11 => KeyCode::F(1),
+            12 => KeyCode::F(2),
+            13 => KeyCode::F(3),
+            14 => KeyCode::F(4),
             15 => KeyCode::F(5),
             17 => KeyCode::F(6),
             18 => KeyCode::F(7),
@@ -4595,5 +4599,64 @@ mod proptest_fuzz {
             events_8bit,
             vec![Event::Paste(PasteEvent::bracketed("\u{041B}".to_string()))]
         );
+    }
+
+    #[test]
+    fn csi_tilde_parses_vt220_f1_f4_kitty_f3_and_rxvt_home_end() {
+        let mut parser = InputParser::new();
+        let cases: &[(&[u8], KeyCode, Modifiers, KeyEventKind)] = &[
+            (
+                b"\x1b[7~",
+                KeyCode::Home,
+                Modifiers::NONE,
+                KeyEventKind::Press,
+            ),
+            (
+                b"\x1b[8~",
+                KeyCode::End,
+                Modifiers::NONE,
+                KeyEventKind::Press,
+            ),
+            (
+                b"\x1b[11~",
+                KeyCode::F(1),
+                Modifiers::NONE,
+                KeyEventKind::Press,
+            ),
+            (
+                b"\x1b[12~",
+                KeyCode::F(2),
+                Modifiers::NONE,
+                KeyEventKind::Press,
+            ),
+            (
+                b"\x1b[13~",
+                KeyCode::F(3),
+                Modifiers::NONE,
+                KeyEventKind::Press,
+            ),
+            (
+                b"\x1b[14~",
+                KeyCode::F(4),
+                Modifiers::NONE,
+                KeyEventKind::Press,
+            ),
+            // Kitty F3 with Ctrl modifier and Release event type: CSI 13;5:3 ~
+            (
+                b"\x1b[13;5:3~",
+                KeyCode::F(3),
+                Modifiers::CTRL,
+                KeyEventKind::Release,
+            ),
+        ];
+        for &(seq, code, mods, kind) in cases {
+            assert_eq!(
+                parser.parse(seq),
+                vec![Event::Key(
+                    KeyEvent::new(code).with_modifiers(mods).with_kind(kind)
+                )],
+                "failed to parse CSI tilde sequence {seq:?}"
+            );
+        }
     }
 }

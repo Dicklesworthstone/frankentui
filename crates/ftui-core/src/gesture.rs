@@ -416,6 +416,19 @@ impl GestureRecognizer {
         now: GestureTime,
         out: &mut Vec<SemanticEvent>,
     ) {
+        // Ignore releases from unrelated buttons while another button owns the
+        // active drag or press so a stray release cannot end a drag or cancel a
+        // pending press/long-press.
+        if let Some(ref drag) = self.drag {
+            if drag.button != button {
+                return;
+            }
+        } else if let Some((_, down_button, _)) = self.mouse_down
+            && down_button != button
+        {
+            return;
+        }
+
         self.long_press_pos = None;
         self.long_press_fired = false;
 
@@ -480,7 +493,15 @@ impl GestureRecognizer {
         now: GestureTime,
         out: &mut Vec<SemanticEvent>,
     ) {
-        // Cancel long press on any movement
+        // Ignore drag events from unrelated buttons so they cannot hijack the
+        // active drag tracker or cancel the active button's long-press.
+        if let Some(ref drag) = self.drag
+            && drag.button != button
+        {
+            return;
+        }
+
+        // Cancel long press on movement for the active button
         self.long_press_pos = None;
 
         let Some(ref mut drag) = self.drag else {
@@ -2507,5 +2528,66 @@ mod tests {
         let mut gr = GestureRecognizer::new(GestureConfig::default());
         let events = flick(&mut gr, (0, 0), (u16::MAX, 0), (u16::MAX, 0), MS_50, MS_100);
         assert_eq!(swipe_of(&events).map(|s| s.1), Some(u16::MAX));
+    }
+
+    #[test]
+    fn unrelated_button_up_or_drag_does_not_corrupt_active_drag_or_long_press() {
+        let mut gr = GestureRecognizer::new(GestureConfig::default());
+        let t = now();
+
+        // Start a left-button drag.
+        gr.process(&mouse_down(5, 5, MouseButton::Left), t);
+        let started = gr.process(&mouse_drag(12, 5, MouseButton::Left), t + MS_50);
+        assert!(started.iter().any(|e| matches!(
+            e,
+            SemanticEvent::DragStart {
+                button: MouseButton::Left,
+                ..
+            }
+        )));
+
+        // Stray right-button drag and release must be ignored without ending the left drag.
+        assert!(
+            gr.process(&mouse_drag(40, 40, MouseButton::Right), t + MS_100)
+                .is_empty()
+        );
+        assert!(
+            gr.process(&mouse_up(40, 40, MouseButton::Right), t + MS_100)
+                .is_empty()
+        );
+        assert!(gr.is_dragging());
+
+        // Subsequent left-button drag delta is measured from (12, 5), not corrupted to (40, 40).
+        let moved = gr.process(&mouse_drag(15, 5, MouseButton::Left), t + MS_100);
+        assert_eq!(
+            moved,
+            vec![SemanticEvent::DragMove {
+                start: Position::new(5, 5),
+                current: Position::new(15, 5),
+                delta: (3, 0),
+            }]
+        );
+        let ended = gr.process(
+            &mouse_up(15, 5, MouseButton::Left),
+            t + Duration::from_secs(1),
+        );
+        assert_eq!(
+            ended,
+            vec![SemanticEvent::DragEnd {
+                start: Position::new(5, 5),
+                end: Position::new(15, 5),
+            }]
+        );
+
+        // Stray right-button release must not cancel a pending left-button long-press.
+        let mut gr2 = GestureRecognizer::new(GestureConfig::default());
+        gr2.process(&mouse_down(3, 3, MouseButton::Left), t);
+        assert!(
+            gr2.process(&mouse_up(3, 3, MouseButton::Right), t + MS_50)
+                .is_empty()
+        );
+        assert!(gr2.long_press_deadline().is_some());
+        let lp = gr2.check_long_press(t + Duration::from_millis(600));
+        assert!(matches!(lp, Some(SemanticEvent::LongPress { .. })));
     }
 }
