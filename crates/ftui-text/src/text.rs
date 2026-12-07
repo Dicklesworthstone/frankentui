@@ -1044,13 +1044,20 @@ fn wrap_line_words<'a>(line: &Line<'a>, width: usize, char_fallback: bool) -> Ve
         }
 
         if !current.is_empty() {
-            lines.push(trim_line_trailing(current));
-            current = Line::new();
-            current_width = 0;
-            first_line = false;
+            if current.spans.iter().all(span_is_whitespace) {
+                // A line holding only leading whitespace would become a phantom
+                // blank line once trimmed; drop it and start the word at column 0.
+                current = Line::new();
+                current_width = 0;
+            } else {
+                lines.push(trim_line_trailing(current));
+                current = Line::new();
+                current_width = 0;
+                first_line = false;
+            }
         }
 
-        if run.is_ws && !first_line {
+        if run.is_ws && (!first_line || run.width > width) {
             continue;
         }
 
@@ -2126,5 +2133,29 @@ mod proptests {
             .map(|l| l.to_plain_text())
             .collect();
         assert_eq!(wrapped, vec!["hello", "world"]);
+
+        // Indented text whose first word does not fit alongside the indent must not
+        // emit a phantom blank leading line (matching wrap.rs).
+        let indented: Vec<String> = Line::raw("  hello")
+            .wrap(5, WrapMode::Word)
+            .into_iter()
+            .map(|l| l.to_plain_text())
+            .collect();
+        assert_eq!(indented, vec!["hello"]);
+
+        let over_indented: Vec<String> = Line::raw("      hello")
+            .wrap(5, WrapMode::WordChar)
+            .into_iter()
+            .map(|l| l.to_plain_text())
+            .collect();
+        assert_eq!(over_indented, vec!["hello"]);
+
+        // Indentation that fits alongside the first word is still preserved.
+        let fits: Vec<String> = Line::raw("  hi")
+            .wrap(5, WrapMode::Word)
+            .into_iter()
+            .map(|l| l.to_plain_text())
+            .collect();
+        assert_eq!(fits, vec!["  hi"]);
     }
 }

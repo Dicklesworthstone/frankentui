@@ -94,9 +94,16 @@ pub fn compile_pattern(pattern: &str) -> Option<HyphenationPattern> {
         if ch.is_ascii_digit() {
             pending_digit = Some(ch as u8 - b'0');
         } else if ch.is_alphabetic() || ch == '.' {
-            levels.push(pending_digit.unwrap_or(0));
-            pending_digit = None;
-            chars.push(ch.to_ascii_lowercase());
+            let mut first = true;
+            for lc in ch.to_lowercase() {
+                levels.push(if first {
+                    pending_digit.take().unwrap_or(0)
+                } else {
+                    0
+                });
+                first = false;
+                chars.push(lc);
+            }
         }
     }
     // Trailing level after last character.
@@ -158,7 +165,16 @@ impl PatternTrie {
             };
             node_idx = next_idx;
         }
-        self.nodes[node_idx].levels = Some(pattern.levels.clone());
+        match &mut self.nodes[node_idx].levels {
+            Some(existing) => {
+                for (dst, &src) in existing.iter_mut().zip(pattern.levels.iter()) {
+                    *dst = (*dst).max(src);
+                }
+            }
+            slot @ None => {
+                *slot = Some(pattern.levels.clone());
+            }
+        }
     }
 
     /// Look up all patterns matching substrings starting at position `start`
@@ -328,8 +344,10 @@ fn parse_exception(exc: &str) -> (String, Vec<usize>) {
         if ch == '-' {
             breaks.push(char_count);
         } else {
-            word.push(ch.to_ascii_lowercase());
-            char_count += 1;
+            for lc in ch.to_lowercase() {
+                word.push(lc);
+                char_count += 1;
+            }
         }
     }
 
@@ -741,5 +759,42 @@ mod tests {
         assert!(offsets.contains(&1)); // a|b
         assert!(!offsets.contains(&2)); // b|c (even level)
         assert!(offsets.contains(&3)); // c|d
+    }
+
+    #[test]
+    fn duplicate_pattern_keys_merge_elementwise_max_and_unicode_patterns_lowercase() {
+        // Duplicate pattern keys in either order must merge via element-wise max,
+        // never clobbering a higher level from an earlier pattern.
+        let dict_ab = HyphenationDict::new("test", &["4ment.", "3me1nt."], &[]).with_margins(1, 1);
+        let dict_ba = HyphenationDict::new("test", &["3me1nt.", "4ment."], &[]).with_margins(1, 1);
+        assert_eq!(dict_ab.hyphenate("cement"), dict_ba.hyphenate("cement"));
+        // Leading level 4 (even) inhibits break before 'm' (offset 2), while level 1 allows break at 'me|nt' (offset 4).
+        let offsets: Vec<usize> = dict_ab
+            .hyphenate("cement")
+            .iter()
+            .map(|b| b.offset)
+            .collect();
+        assert!(!offsets.contains(&2), "level 4 must inhibit break before m");
+        assert!(offsets.contains(&4), "level 1 must permit break at me|nt");
+
+        // Non-ASCII uppercase patterns and exceptions must lowercase via Unicode to_lowercase().
+        let de = HyphenationDict::new("de", &["Ü1ber"], &["Äp-fel"]).with_margins(1, 1);
+        let uber_offsets: Vec<usize> = de.hyphenate("über").iter().map(|b| b.offset).collect();
+        assert!(
+            uber_offsets.contains(&1),
+            "Unicode pattern Ü1ber must match über"
+        );
+        let apfel_offsets: Vec<usize> = de.hyphenate("äpfel").iter().map(|b| b.offset).collect();
+        assert_eq!(
+            apfel_offsets,
+            vec![2],
+            "Unicode exception Äp-fel must match äpfel"
+        );
+
+        // Multi-char Unicode lowercase expansion ('İ' -> 'i' + '\u{0307}') must preserve levels.len() == chars.len() + 1.
+        let pat = compile_pattern("1İ2a").expect("compile İ pattern");
+        assert_eq!(pat.levels.len(), pat.chars.len() + 1);
+        assert_eq!(pat.levels[0], 1);
+        assert_eq!(pat.levels[pat.chars.len() - 1], 2);
     }
 }

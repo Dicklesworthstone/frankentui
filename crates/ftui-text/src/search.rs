@@ -225,18 +225,25 @@ pub fn search_case_insensitive(haystack: &str, needle: &str) -> Vec<SearchResult
                 .unwrap_or(haystack.len())
         };
 
-        // Avoid duplicate ranges when a single grapheme expands into multiple
-        // normalized bytes (e.g., fullwidth "Ａ" -> "a" under NFKC).
+        // Avoid duplicate or overlapping ranges when a single grapheme expands into
+        // multiple normalized bytes (e.g. "Ⅲ" -> "iii" under NFKC).
         if results
             .last()
-            .is_some_and(|r: &SearchResult| r.range.start == orig_start && r.range.end == orig_end)
+            .is_some_and(|r: &SearchResult| orig_start < r.range.end)
         {
-            start = norm_end;
+            let prev_end = results.last().expect("non-empty").range.end;
+            start = norm_start + 1;
+            while start < norm_start_map.len() && norm_start_map[start] < prev_end {
+                start += 1;
+            }
             continue;
         }
 
         results.push(SearchResult::new(orig_start, orig_end));
         start = norm_end;
+        while start < norm_start_map.len() && norm_start_map[start] < orig_end {
+            start += 1;
+        }
     }
     results
 }
@@ -306,14 +313,21 @@ pub fn search_normalized(
 
         if results
             .last()
-            .is_some_and(|r: &SearchResult| r.range.start == orig_start && r.range.end == orig_end)
+            .is_some_and(|r: &SearchResult| orig_start < r.range.end)
         {
-            start = norm_end;
+            let prev_end = results.last().expect("non-empty").range.end;
+            start = norm_start + 1;
+            while start < norm_start_map.len() && norm_start_map[start] < prev_end {
+                start += 1;
+            }
             continue;
         }
 
         results.push(SearchResult::new(orig_start, orig_end));
         start = norm_end;
+        while start < norm_start_map.len() && norm_start_map[start] < orig_end {
+            start += 1;
+        }
     }
     results
 }
@@ -491,11 +505,17 @@ pub fn search_with_policy(
                 .unwrap_or(haystack.len())
         };
 
-        // Deduplicate when a grapheme expansion produces duplicate ranges.
-        if results.last().is_some_and(|r: &PolicySearchResult| {
-            r.range.start == orig_start && r.range.end == orig_end
-        }) {
-            start = norm_end;
+        // Deduplicate / skip overlapping ranges when a grapheme expansion spans
+        // multiple normalized bytes (e.g. "Ⅲ" -> "iii" under NFKC).
+        if results
+            .last()
+            .is_some_and(|r: &PolicySearchResult| orig_start < r.range.end)
+        {
+            let prev_end = results.last().expect("non-empty").range.end;
+            start = norm_start + 1;
+            while start < norm_start_map.len() && norm_start_map[start] < prev_end {
+                start += 1;
+            }
             continue;
         }
 
@@ -513,6 +533,9 @@ pub fn search_with_policy(
             col_end,
         });
         start = norm_end;
+        while start < norm_start_map.len() && norm_start_map[start] < orig_end {
+            start += 1;
+        }
     }
     results
 }
@@ -1278,5 +1301,34 @@ mod policy_tests {
         for (o, n) in old.iter().zip(new.iter()) {
             assert_eq!(o.range, n.range);
         }
+    }
+
+    #[test]
+    fn expanding_graphemes_never_produce_overlapping_matches_and_preserve_following_matches() {
+        // U+2162 ("Ⅲ") expands under NFKC to "III" (3 bytes orig -> "iii" normalized).
+        // Searching "Ⅲi" for "ii" must produce a single match [0..3], not overlapping [0..3, 0..4].
+        let ci = search_case_insensitive("\u{2162}i", "ii");
+        assert_eq!(ci.len(), 1);
+        assert_eq!(ci[0].range, 0..3);
+
+        let norm = search_normalized("\u{2162}I", "II", NormForm::Nfkc);
+        assert_eq!(norm.len(), 1);
+        assert_eq!(norm[0].range, 0..3);
+
+        let pol = search_with_policy("\u{2162}i", "ii", &SearchPolicy::STANDARD);
+        assert_eq!(pol.len(), 1);
+        assert_eq!(pol[0].range, 0..3);
+
+        // Searching "Ⅲii" for "ii" must find BOTH non-overlapping matches: "Ⅲ" (0..3) and "ii" (3..5).
+        let ci2 = search_case_insensitive("\u{2162}ii", "ii");
+        assert_eq!(ci2.len(), 2);
+        assert_eq!(ci2[0].range, 0..3);
+        assert_eq!(ci2[1].range, 3..5);
+
+        let pol2 = search_with_policy("\u{2162}ii", "ii", &SearchPolicy::STANDARD);
+        assert_eq!(pol2.len(), 2);
+        assert_eq!(pol2[0].range, 0..3);
+        assert_eq!(pol2[1].range, 3..5);
+        assert!(pol2[0].col_end <= pol2[1].col_start);
     }
 }
