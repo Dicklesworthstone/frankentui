@@ -499,8 +499,10 @@ impl QuakeEngine {
         }
 
         // Draw player position (clamp to minimap bounds)
-        let px = ox + 2 + ((self.player.pos[0] - min_x) * scale).max(0.0) as u32;
-        let py = oy + 2 + ((self.player.pos[1] - min_y) * scale).max(0.0) as u32;
+        let px = (ox + 2 + ((self.player.pos[0] - min_x) * scale).max(0.0) as u32)
+            .min(ox + map_size.saturating_sub(2));
+        let py = (oy + 2 + ((self.player.pos[1] - min_y) * scale).max(0.0) as u32)
+            .min(oy + map_size.saturating_sub(2));
         let player_color = PackedRgba::rgb(255, 255, 0);
         for dy in -1i32..=1 {
             for dx in -1i32..=1 {

@@ -1003,16 +1003,16 @@ fn wrap_line_words<'a>(line: &Line<'a>, width: usize, char_fallback: bool) -> Ve
         is_ws: bool,
     }
 
-    // Group adjacent non-whitespace pieces across styled span boundaries into
-    // atomic word runs so partial-word styling never introduces mid-word breaks.
+    // Group adjacent same-class pieces (word or whitespace) across styled span
+    // boundaries into atomic runs so partial-word styling never introduces
+    // mid-word breaks and multi-span leading indentation is dropped atomically.
     let mut runs: Vec<WordRun<'a>> = Vec::new();
     for span in &line.spans {
         for piece in split_span_words(span) {
             let piece_width = piece.width();
             let is_ws = span_is_whitespace(&piece);
-            if !is_ws
-                && let Some(last) = runs.last_mut()
-                && !last.is_ws
+            if let Some(last) = runs.last_mut()
+                && last.is_ws == is_ws
             {
                 last.width += piece_width;
                 last.spans.push(piece);
@@ -2157,5 +2157,17 @@ mod proptests {
             .map(|l| l.to_plain_text())
             .collect();
         assert_eq!(fits, vec!["  hi"]);
+
+        // Multi-span leading whitespace exceeding width is dropped atomically.
+        let multi_ws: Vec<String> = Line::from_spans([
+            Span::styled("   ", Style::new().bold()),
+            Span::styled("   ", Style::new().italic()),
+            Span::raw("hi"),
+        ])
+        .wrap(5, WrapMode::Word)
+        .into_iter()
+        .map(|l| l.to_plain_text())
+        .collect();
+        assert_eq!(multi_ws, vec!["hi"]);
     }
 }

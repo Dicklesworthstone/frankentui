@@ -1275,6 +1275,9 @@ impl Widget for CommandPalette {
         {
             frame.cursor_position = Some((cursor_x, input_area.y));
             frame.cursor_visible = true;
+        } else {
+            frame.cursor_position = None;
+            frame.cursor_visible = false;
         }
     }
 
@@ -4277,7 +4280,9 @@ mod widget_tests {
         let mut frame = Frame::new(30, 8, &mut pool);
         frame.buffer.set(0, 0, Cell::from_char('K'));
         frame.buffer.set(1, 2, Cell::from_char('M'));
-        // Scissor covers only the right half (x >= 15).
+        // Scissor covers only the right half (x >= 15); prior stale cursor must be cleared.
+        frame.cursor_position = Some((2, 2));
+        frame.cursor_visible = true;
         frame.buffer.push_scissor(Rect::new(15, 0, 15, 8));
         Widget::render(&palette, Rect::new(0, 0, 30, 8), &mut frame);
         frame.buffer.pop_scissor();
@@ -4286,8 +4291,9 @@ mod widget_tests {
         assert_eq!(frame.buffer.get(1, 2).unwrap().content.as_char(), Some('M'));
         assert_eq!(
             frame.cursor_position, None,
-            "cursor at x=3 must not be set when clipped by scissor x>=15"
+            "cursor at x=3 must clear stale cursor when clipped by scissor x>=15"
         );
+        assert!(!frame.cursor_visible);
     }
 }
 mod property_tests;

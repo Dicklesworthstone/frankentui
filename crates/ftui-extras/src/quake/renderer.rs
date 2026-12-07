@@ -117,6 +117,9 @@ impl QuakeRenderer {
         if self.width != fb.width || self.height != fb.height {
             self.resize(fb.width, fb.height);
         }
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
 
         self.stats = RenderStats::default();
         fb.clear_depth();
@@ -718,7 +721,7 @@ fn sample_quake_surface(
             let ix = wx.floor() as i32;
             let iy = wy.floor() as i32;
             let w1 = ((ix + time_phase) ^ (iy - (time_phase >> 1))).rem_euclid(64);
-            let w2 = ((ix * 2 - time_phase) + (iy + time_phase)).rem_euclid(48);
+            let w2 = ((ix * 2 - time_phase) + (iy + (time_phase >> 1))).rem_euclid(48);
             let wave1 = if w1 < 32 { w1 } else { 63 - w1 };
             let wave2 = if w2 < 24 { w2 } else { 47 - w2 };
             let heat = (wave1 * 4 + wave2 * 5 + (tex_hash(ix >> 3, iy >> 3) >> 2)).clamp(0, 255);

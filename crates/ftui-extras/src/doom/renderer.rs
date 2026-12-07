@@ -500,7 +500,7 @@ impl DoomRenderer {
                         continue;
                     }
                     let depth = 1.0 / inv_z;
-                    if depth <= 0.1 {
+                    if depth < 0.05 {
                         continue;
                     }
 

@@ -121,6 +121,10 @@ impl<'a> StatefulWidget for Spinner<'a> {
         )
         .entered();
 
+        if area.is_empty() {
+            return;
+        }
+
         let deg = frame.buffer.degradation;
 
         // Skeleton+: skip entirely (spinner is decorative)

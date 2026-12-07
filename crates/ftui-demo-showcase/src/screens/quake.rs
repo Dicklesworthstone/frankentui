@@ -176,12 +176,14 @@ fn point_segment_distance_sq(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f3
     dx * dx + dy * dy
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 struct ClippedTriangle {
     verts: [Vec3; 4],
     len: usize,
 }
 
+#[cfg(test)]
 impl ClippedTriangle {
     fn new() -> Self {
         Self {
@@ -207,6 +209,7 @@ impl ClippedTriangle {
     }
 }
 
+#[cfg(test)]
 fn clip_triangle_near(poly: [Vec3; 3], near: f32) -> ClippedTriangle {
     let mut out = ClippedTriangle::new();
     let mut prev = poly[2];
@@ -424,7 +427,7 @@ fn sample_e1m1_material(
         SurfaceKind::Hazard => {
             // Animated Quake slipgate slime/magma pit at lowest map floor
             let w1 = ((qx + time_phase) ^ (qy - (time_phase >> 1))).rem_euclid(64);
-            let w2 = ((qx * 2 - time_phase) + (qy + time_phase)).rem_euclid(48);
+            let w2 = ((qx * 2 - time_phase) + (qy + (time_phase >> 1))).rem_euclid(48);
             let wave =
                 (if w1 < 32 { w1 } else { 63 - w1 }) * 4 + (if w2 < 24 { w2 } else { 47 - w2 }) * 5;
             let heat = wave.clamp(0, 255);
@@ -1922,7 +1925,9 @@ impl Screen for QuakeEasterEggScreen {
                     _ => {}
                 },
                 KeyEventKind::Release => {
-                    self.seen_key_release = true;
+                    if !self.explicit_key_release {
+                        self.seen_key_release = true;
+                    }
                     match key.code {
                         KeyCode::Char('w' | 'W' | 's' | 'S') | KeyCode::Up | KeyCode::Down => {
                             self.quake.borrow_mut().set_move_fwd(0.0);

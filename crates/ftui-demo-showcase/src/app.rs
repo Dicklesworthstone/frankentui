@@ -3739,11 +3739,25 @@ impl AppModel {
     /// key down. The screens answer a key release with `Cmd::None`; there is
     /// nothing to sequence here, only state to put back.
     fn release_tour_keys(&mut self, screen: ScreenId) {
-        for input in self.tour.release_held() {
+        let held = self.tour.release_held();
+        if held.is_empty() {
+            return;
+        }
+        // Synthetic tour releases must not poison Quake's non-Kitty key-release detector.
+        let suppress_quake_release = screen == ScreenId::QuakeEasterEgg;
+        if suppress_quake_release {
+            self.screens.quake_easter_egg.set_explicit_key_release(true);
+        }
+        for input in held {
             let action = crate::tour::TourAction::released(0, input);
             if let Some(event) = tour_action_event(action, self.last_content_area.get(), None) {
                 let _ = self.screens.update(screen, &event);
             }
+        }
+        if suppress_quake_release {
+            self.screens.quake_easter_egg.set_explicit_key_release(
+                self.tour.is_active() && !self.tour.is_paused() && self.tour.is_holding(),
+            );
         }
     }
 
@@ -4094,7 +4108,17 @@ impl AppModel {
 
             AppMsg::TourInput(event) => {
                 // Deliberately not handle_msg: see the variant's documentation.
-                self.screens.update(self.display_screen(), &event)
+                let screen = self.display_screen();
+                if screen == ScreenId::QuakeEasterEgg {
+                    self.screens.quake_easter_egg.set_explicit_key_release(true);
+                }
+                let cmd = self.screens.update(screen, &event);
+                if screen == ScreenId::QuakeEasterEgg {
+                    self.screens.quake_easter_egg.set_explicit_key_release(
+                        self.tour.is_active() && !self.tour.is_paused() && self.tour.is_holding(),
+                    );
+                }
+                cmd
             }
 
             AppMsg::SwitchScreen(id) => {
@@ -4398,9 +4422,11 @@ impl AppModel {
                 if !self.a11y.reduced_motion {
                     if self.display_screen() == ScreenId::QuakeEasterEgg {
                         self.screens.quake_easter_egg.set_tick_interval_ms(tick_ms);
-                        self.screens
-                            .quake_easter_egg
-                            .set_explicit_key_release(self.tour.is_active());
+                        self.screens.quake_easter_egg.set_explicit_key_release(
+                            self.tour.is_active()
+                                && !self.tour.is_paused()
+                                && self.tour.is_holding(),
+                        );
                     }
                     self.screens.tick(self.display_screen(), self.tick_count);
                     if self.sinkhorn_morph_enabled {

@@ -1964,6 +1964,9 @@ impl Widget for TextInput {
                     }
                     frame.set_cursor(Some((cursor_screen_x, y)));
                     frame.set_cursor_visible(true);
+                } else {
+                    frame.set_cursor(None);
+                    frame.set_cursor_visible(false);
                 }
             } else {
                 if cursor_rel_x < viewport_width {
@@ -1993,6 +1996,9 @@ impl Widget for TextInput {
                 if scissor.contains(cursor_pos.0, cursor_pos.1) {
                     frame.set_cursor(Some(cursor_pos));
                     frame.set_cursor_visible(true);
+                } else {
+                    frame.set_cursor(None);
+                    frame.set_cursor_visible(false);
                 }
             }
         }

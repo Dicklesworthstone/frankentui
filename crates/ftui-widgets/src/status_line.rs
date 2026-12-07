@@ -267,12 +267,12 @@ impl<'a> StatusLine<'a> {
                 let text_w = display_width(&text).min(usize::from(u16::MAX)) as u16;
                 let avail = cursor_right.saturating_sub(x);
                 let item_x = cursor_right.saturating_sub(text_w).max(x);
-                draw_text_span(frame, item_x, y, &text, style, cursor_right);
+                let end_x = draw_text_span(frame, item_x, y, &text, style, cursor_right);
                 if let Some(id) = self.hit_id
-                    && cursor_right > item_x
+                    && end_x > item_x
                 {
                     frame.register_hit(
-                        Rect::new(item_x, y, cursor_right.saturating_sub(item_x), 1),
+                        Rect::new(item_x, y, end_x.saturating_sub(item_x), 1),
                         id,
                         HitRegion::Content,
                         (base_hit_index + idx) as u64,

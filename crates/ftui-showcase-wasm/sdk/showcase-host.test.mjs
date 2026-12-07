@@ -774,5 +774,21 @@ test("host_cleans_up_on_mount_failure_and_trims_locale_and_selector", async () =
   assert.equal(host.gotoScreenSelector(" notifications "), true);
   assert.deepEqual(seenSelectors, ["notifications"]);
   host.destroy();
+
+  // Pre-init setter throw must still destroy the constructed WASM runner.
+  let preInitDestroyed = false;
+  class PreInitFailingRunner extends ContractMockRunner {
+    setLocale() {
+      throw new Error("setLocale boom");
+    }
+    destroy() {
+      preInitDestroyed = true;
+    }
+  }
+  await assert.rejects(
+    mountShowcase({ container: dom.container, RunnerClass: PreInitFailingRunner }),
+    /setLocale boom/,
+  );
+  assert.equal(preInitDestroyed, true, "pre-init setter failure must destroy runner");
 });
 

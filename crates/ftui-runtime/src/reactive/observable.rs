@@ -26,7 +26,7 @@
 //!   without being dropped, callbacks accumulate. Dead weak references are
 //!   cleaned lazily during `notify()`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use tracing::{info, info_span};
 use web_time::Instant;
@@ -39,9 +39,15 @@ type CallbackWeak<T> = Weak<dyn Fn(&T)>;
 /// Shared interior for [`Observable<T>`].
 struct ObservableInner<T> {
     value: T,
-    version: u64,
     /// Subscribers stored as weak references. Dead entries are pruned on notify.
     subscribers: Vec<CallbackWeak<T>>,
+}
+
+/// Shared allocation holding the lock-free version counter beside the `RefCell`
+/// so [`Observable::version`] never collides with an active `update()` borrow.
+struct ObservableState<T> {
+    version: Cell<u64>,
+    inner: RefCell<ObservableInner<T>>,
 }
 
 /// A shared, version-tracked value with change notification.
@@ -56,24 +62,24 @@ struct ObservableInner<T> {
 /// 3. Subscribers are notified in registration order.
 /// 4. Dead subscribers (dropped [`Subscription`] guards) are pruned lazily.
 pub struct Observable<T> {
-    inner: Rc<RefCell<ObservableInner<T>>>,
+    state: Rc<ObservableState<T>>,
 }
 
 // Manual Clone: shares the same Rc.
 impl<T> Clone for Observable<T> {
     fn clone(&self) -> Self {
         Self {
-            inner: Rc::clone(&self.inner),
+            state: Rc::clone(&self.state),
         }
     }
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for Observable<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let inner = self.inner.borrow();
+        let inner = self.state.inner.borrow();
         f.debug_struct("Observable")
             .field("value", &inner.value)
-            .field("version", &inner.version)
+            .field("version", &self.state.version.get())
             .field("subscriber_count", &inner.subscribers.len())
             .finish()
     }
@@ -86,25 +92,27 @@ impl<T: Clone + PartialEq + 'static> Observable<T> {
     #[must_use]
     pub fn new(value: T) -> Self {
         Self {
-            inner: Rc::new(RefCell::new(ObservableInner {
-                value,
-                version: 0,
-                subscribers: Vec::new(),
-            })),
+            state: Rc::new(ObservableState {
+                version: Cell::new(0),
+                inner: RefCell::new(ObservableInner {
+                    value,
+                    subscribers: Vec::new(),
+                }),
+            }),
         }
     }
 
     /// Get a clone of the current value.
     #[must_use]
     pub fn get(&self) -> T {
-        self.inner.borrow().value.clone()
+        self.state.inner.borrow().value.clone()
     }
 
     /// Access the current value by reference without cloning.
     ///
     /// The closure `f` receives an immutable reference to the value.
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        f(&self.inner.borrow().value)
+        f(&self.state.inner.borrow().value)
     }
 
     /// Set a new value. If the new value differs from the current value
@@ -114,12 +122,12 @@ impl<T: Clone + PartialEq + 'static> Observable<T> {
     /// This method is safe to call re-entrantly from within subscriber callbacks.
     pub fn set(&self, value: T) {
         let changed = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.state.inner.borrow_mut();
             if inner.value == value {
                 return;
             }
             inner.value = value;
-            inner.version += 1;
+            self.state.version.set(self.state.version.get() + 1);
             true
         };
         if changed {
@@ -134,11 +142,11 @@ impl<T: Clone + PartialEq + 'static> Observable<T> {
     /// This method is safe to call re-entrantly from within subscriber callbacks.
     pub fn update(&self, f: impl FnOnce(&mut T)) {
         let changed = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.state.inner.borrow_mut();
             let old = inner.value.clone();
             f(&mut inner.value);
             if inner.value != old {
-                inner.version += 1;
+                self.state.version.set(self.state.version.get() + 1);
                 true
             } else {
                 false
@@ -158,7 +166,7 @@ impl<T: Clone + PartialEq + 'static> Observable<T> {
     pub fn subscribe(&self, callback: impl Fn(&T) + 'static) -> Subscription {
         let strong: CallbackRc<T> = Rc::new(callback);
         let weak = Rc::downgrade(&strong);
-        self.inner.borrow_mut().subscribers.push(weak);
+        self.state.inner.borrow_mut().subscribers.push(weak);
         // Wrap in a holder struct that can be type-erased as `dyn Any`,
         // since `Rc<dyn Fn(&T)>` itself cannot directly coerce to `Rc<dyn Any>`.
         Subscription {
@@ -170,14 +178,14 @@ impl<T: Clone + PartialEq + 'static> Observable<T> {
     /// mutation. Useful for dirty-checking in render loops.
     #[must_use]
     pub fn version(&self) -> u64 {
-        self.inner.borrow().version
+        self.state.version.get()
     }
 
     /// Number of currently registered subscribers (including dead ones
     /// not yet pruned).
     #[must_use]
     pub fn subscriber_count(&self) -> usize {
-        self.inner.borrow().subscribers.len()
+        self.state.inner.borrow().subscribers.len()
     }
 
     /// Notify live subscribers and prune dead ones.
@@ -187,7 +195,7 @@ impl<T: Clone + PartialEq + 'static> Observable<T> {
     fn notify(&self) {
         // Collect live callbacks first (to avoid holding the borrow during calls).
         let callbacks: Vec<CallbackRc<T>> = {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.state.inner.borrow_mut();
             // Prune dead weak refs and collect live ones.
             inner.subscribers.retain(|w| w.strong_count() > 0);
             inner
@@ -222,7 +230,7 @@ impl<T: Clone + PartialEq + 'static> Observable<T> {
         }
 
         // Borrow the value during callbacks to prevent re-entrant mutations.
-        let inner = self.inner.borrow();
+        let inner = self.state.inner.borrow();
         let propagation_start = Instant::now();
         let _span = info_span!(
             "bloodstream.delta",

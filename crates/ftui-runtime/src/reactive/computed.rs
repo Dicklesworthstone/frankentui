@@ -752,4 +752,26 @@ mod tests {
         assert!(!tripled.is_dirty());
         assert_eq!(tripled.version(), 2);
     }
+
+    #[test]
+    fn computed_does_not_panic_during_observable_update() {
+        let s1 = Observable::new(1);
+        let s2 = Observable::new(10);
+        let sum = Computed::from2(&s1, &s2, |a, b| a + b);
+        assert_eq!(sum.get(), 11);
+
+        // Mutating s2 inside s1.update triggers sum's s2 subscriber which checks
+        // s1.version(); version must not borrow s1's RefCell.
+        let mut observed_clean = 0;
+        let mut observed_dirty = true;
+        s1.update(|v1| {
+            observed_clean = sum.get();
+            observed_dirty = sum.is_dirty();
+            *v1 = 2;
+            s2.set(20);
+        });
+        assert_eq!(observed_clean, 11);
+        assert!(!observed_dirty);
+        assert_eq!(sum.get(), 22);
+    }
 }

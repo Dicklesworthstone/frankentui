@@ -48,12 +48,6 @@ use serde_json::Value;
 use super::{HelpEntry, Screen};
 use crate::theme;
 
-mod three_d_data {
-    include!("3d_data.rs");
-}
-
-use three_d_data::{FREEDOOM_E1M1_LINES, FREEDOOM_E1M1_PLAYER_START};
-
 const MARKDOWN_OVERLAY: &str = r#"# FrankenTUI Visual FX
 
 This panel is **real markdown** rendered on top of animated backdrops.
@@ -3049,178 +3043,10 @@ impl SpinLatticeState {
 // Doom E1M1 - First-person braille raycaster
 // =============================================================================
 
-const DOOM_FOV: f32 = 1.2;
-const DOOM_WALL_HEIGHT: f32 = 128.0;
-const DOOM_GRAVITY: f32 = -4.2;
-const DOOM_JUMP_VELOCITY: f32 = 28.0;
-const DOOM_COLLISION_RADIUS: f32 = 20.0;
-const DOOM_COLLISION_PAD: f32 = 2.0;
 const DOOM_MOVE_STEP: f32 = 0.95;
 const DOOM_STRAFE_STEP: f32 = 0.85;
 const DOOM_TURN_RATE: f32 = 0.065;
 const DOOM_PITCH_RATE: f32 = 0.045;
-const DOOM_SUBSTEP: f32 = 1.2;
-const DOOM_GRID_CELL: f32 = 64.0;
-
-#[derive(Debug, Clone, Copy)]
-struct DoomLine {
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-    vx: f32,
-    vy: f32,
-    len_sq: f32,
-}
-
-impl DoomLine {
-    fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
-        let vx = x2 - x1;
-        let vy = y2 - y1;
-        let len_sq = vx * vx + vy * vy;
-        Self {
-            x1,
-            y1,
-            x2,
-            y2,
-            vx,
-            vy,
-            len_sq,
-        }
-    }
-
-    fn distance_sq(self, px: f32, py: f32) -> f32 {
-        if self.len_sq <= 1e-6 {
-            let dx = px - self.x1;
-            let dy = py - self.y1;
-            return dx * dx + dy * dy;
-        }
-        let wx = px - self.x1;
-        let wy = py - self.y1;
-        let t = ((wx * self.vx) + (wy * self.vy)) / self.len_sq;
-        let t = t.clamp(0.0, 1.0);
-        let proj_x = self.x1 + t * self.vx;
-        let proj_y = self.y1 + t * self.vy;
-        let dx = px - proj_x;
-        let dy = py - proj_y;
-        dx * dx + dy * dy
-    }
-}
-
-#[derive(Debug, Clone)]
-struct DoomGrid {
-    origin_x: f32,
-    origin_y: f32,
-    cols: i32,
-    rows: i32,
-    cell_size: f32,
-    cells: Vec<Vec<usize>>,
-}
-
-impl DoomGrid {
-    fn new(lines: &[DoomLine], cell_size: f32) -> Self {
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for line in lines {
-            min_x = min_x.min(line.x1.min(line.x2));
-            min_y = min_y.min(line.y1.min(line.y2));
-            max_x = max_x.max(line.x1.max(line.x2));
-            max_y = max_y.max(line.y1.max(line.y2));
-        }
-        if !min_x.is_finite() || !min_y.is_finite() {
-            return Self {
-                origin_x: 0.0,
-                origin_y: 0.0,
-                cols: 0,
-                rows: 0,
-                cell_size,
-                cells: Vec::new(),
-            };
-        }
-
-        let span_x = (max_x - min_x).max(1.0);
-        let span_y = (max_y - min_y).max(1.0);
-        let cols = ((span_x / cell_size).ceil() as i32).max(1) + 1;
-        let rows = ((span_y / cell_size).ceil() as i32).max(1) + 1;
-        let mut cells = vec![Vec::new(); (cols * rows) as usize];
-
-        for (idx, line) in lines.iter().enumerate() {
-            let min_lx = line.x1.min(line.x2);
-            let max_lx = line.x1.max(line.x2);
-            let min_ly = line.y1.min(line.y2);
-            let max_ly = line.y1.max(line.y2);
-
-            let min_cx = ((min_lx - min_x) / cell_size).floor() as i32;
-            let max_cx = ((max_lx - min_x) / cell_size).floor() as i32;
-            let min_cy = ((min_ly - min_y) / cell_size).floor() as i32;
-            let max_cy = ((max_ly - min_y) / cell_size).floor() as i32;
-
-            let min_cx = min_cx.clamp(0, cols - 1);
-            let max_cx = max_cx.clamp(0, cols - 1);
-            let min_cy = min_cy.clamp(0, rows - 1);
-            let max_cy = max_cy.clamp(0, rows - 1);
-
-            for cy in min_cy..=max_cy {
-                for cx in min_cx..=max_cx {
-                    let idx_cell = (cy * cols + cx) as usize;
-                    cells[idx_cell].push(idx);
-                }
-            }
-        }
-
-        Self {
-            origin_x: min_x,
-            origin_y: min_y,
-            cols,
-            rows,
-            cell_size,
-            cells,
-        }
-    }
-
-    fn in_bounds(&self, cx: i32, cy: i32) -> bool {
-        cx >= 0 && cy >= 0 && cx < self.cols && cy < self.rows
-    }
-
-    fn cell_indices(&self, cx: i32, cy: i32) -> &[usize] {
-        let idx = (cy * self.cols + cx) as usize;
-        &self.cells[idx]
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DoomRay {
-    sin_t: f32,
-    cos_t: f32,
-}
-
-#[derive(Debug, Clone)]
-struct DoomPlayer {
-    x: f32,
-    y: f32,
-    yaw: f32,
-    pitch: f32,
-    jump_z: f32,
-    vel_z: f32,
-    grounded: bool,
-}
-
-impl Default for DoomPlayer {
-    fn default() -> Self {
-        let (px, py) = FREEDOOM_E1M1_PLAYER_START;
-        Self {
-            x: px as f32,
-            y: py as f32,
-            yaw: 0.0,
-            pitch: 0.0,
-            jump_z: 0.0,
-            vel_z: 0.0,
-            grounded: true,
-        }
-    }
-}
 
 /// Scale internal FPS framebuffer resolution smoothly by quality tier while
 /// always blitting at `stride = 1` so HalfBlock/Block/Braille render solidly
@@ -4010,16 +3836,6 @@ impl ThreeJsModelState {
 // Helper functions
 // =============================================================================
 
-fn build_doom_lines() -> Vec<DoomLine> {
-    let mut lines = Vec::with_capacity(FREEDOOM_E1M1_LINES.len());
-    for (x1, y1, x2, y2) in FREEDOOM_E1M1_LINES {
-        lines.push(DoomLine::new(
-            *x1 as f32, *y1 as f32, *x2 as f32, *y2 as f32,
-        ));
-    }
-    lines
-}
-
 const RAND_SEED: u64 = 12345;
 static RAND_STATE: AtomicU64 = AtomicU64::new(RAND_SEED);
 
@@ -4517,16 +4333,7 @@ impl VisualEffectsScreen {
 
     fn handle_fps_mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
         match kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.fps_last_mouse = Some((x, y));
-                self.fps_mouse_dragged = false;
-                match self.effect {
-                    EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
-                    EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
-                    _ => {}
-                }
-            }
-            MouseEventKind::Down(MouseButton::Right) => {
+            MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => {
                 self.fps_last_mouse = Some((x, y));
                 self.fps_mouse_dragged = false;
             }
@@ -4553,7 +4360,14 @@ impl VisualEffectsScreen {
                 }
                 self.fps_last_mouse = Some((x, y));
             }
-            MouseEventKind::Up(_) => {
+            MouseEventKind::Up(btn) => {
+                if btn == MouseButton::Left && !self.fps_mouse_dragged {
+                    match self.effect {
+                        EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
+                        EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
+                        _ => {}
+                    }
+                }
                 self.fps_last_mouse = None;
                 self.fps_mouse_dragged = false;
             }
@@ -5218,7 +5032,6 @@ impl Screen for VisualEffectsScreen {
             let mut quality = FxQuality::from_degradation_with_area(frame.degradation, area_cells);
             if self.is_fps_effect() {
                 quality = match quality {
-                    FxQuality::Off => FxQuality::Minimal,
                     FxQuality::Minimal => FxQuality::Reduced,
                     other => other,
                 };
@@ -5439,14 +5252,14 @@ impl Screen for VisualEffectsScreen {
 
         self.frame += 1;
         self.time += 0.1;
-        if matches!(self.demo_mode, DemoMode::Canvas) && self.is_fps_effect() {
-            self.apply_fps_movement();
-        }
 
         let quality = self.last_quality.get();
         let update_stride = fx_stride(quality) as u64;
         let update_this_frame =
             update_stride != 0 && (self.frame == 1 || self.frame.is_multiple_of(update_stride));
+        if update_this_frame && matches!(self.demo_mode, DemoMode::Canvas) && self.is_fps_effect() {
+            self.apply_fps_movement();
+        }
         let spin_update_stride = if update_stride == 0 {
             0
         } else {
@@ -6001,20 +5814,6 @@ mod tests {
 
     fn rgb_tuple(color: PackedRgba) -> (u8, u8, u8) {
         (color.r(), color.g(), color.b())
-    }
-
-    fn pick_doom_line(lines: &[DoomLine]) -> DoomLine {
-        for line in lines {
-            let dx = line.x2 - line.x1;
-            let dy = line.y2 - line.y1;
-            let len = (dx * dx + dy * dy).sqrt();
-            let mx = (line.x1 + line.x2) * 0.5;
-            let my = (line.y1 + line.y2) * 0.5;
-            if len > 48.0 && mx > 128.0 && mx < 1920.0 && my > 128.0 && my < 1920.0 {
-                return *line;
-            }
-        }
-        lines[0]
     }
 
     /// Quake jump should return to ground.

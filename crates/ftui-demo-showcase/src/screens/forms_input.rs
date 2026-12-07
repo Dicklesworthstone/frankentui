@@ -957,14 +957,12 @@ impl Screen for FormsInput {
                     changed = true;
                 }
             }
-            if (self.focus == FocusPanel::SearchInput || search.contains(mouse.x, mouse.y))
-                && self.search_input.handle_event(event)
-            {
+            // Forward mouse clicks/scrolls/drags to all inputs unconditionally so
+            // outside clicks/releases always clear drag-selection state cleanly.
+            if self.search_input.handle_event(event) {
                 changed = true;
             }
-            if (self.focus == FocusPanel::PasswordInput || password_rect.contains(mouse.x, mouse.y))
-                && self.password_input.handle_event(event)
-            {
+            if self.password_input.handle_event(event) {
                 changed = true;
             }
             // Click to place the cursor, double/triple-click, drag to select.

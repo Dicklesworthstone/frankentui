@@ -149,14 +149,61 @@ impl Player {
         // Update sector
         self.sector = map.point_in_subsector(self.x, self.y);
 
-        // Get floor and ceiling heights at new position
+        // Get supporting floor and ceiling heights across the player's bounding circle
+        // (Doom's support rule: a player straddling a ledge stays supported by the
+        // higher sector until their collision circle clears the linedef, preventing
+        // tall drops from turning the ledge solid on top of the player).
+        let current_foot_z = (self.view_z - PLAYER_VIEW_HEIGHT).max(self.floor_z);
         let mut ceil_z = f32::MAX;
+        let mut target_floor = None;
         if let Some(sector) = map.point_sector(self.x, self.y) {
-            let target_floor = sector.floor_height;
+            target_floor = Some(sector.floor_height);
             ceil_z = sector.ceiling_height;
-            if target_floor <= self.floor_z + PLAYER_STEP_HEIGHT {
-                self.floor_z = target_floor;
+        }
+        for linedef in &map.linedefs {
+            if linedef.is_blocking()
+                || !linedef.is_two_sided()
+                || linedef.v1 >= map.vertices.len()
+                || linedef.v2 >= map.vertices.len()
+            {
+                continue;
             }
+            let v1 = map.vertices[linedef.v1];
+            let v2 = map.vertices[linedef.v2];
+            if !geometry::circle_intersects_segment(
+                self.x,
+                self.y,
+                PLAYER_RADIUS,
+                v1.x,
+                v1.y,
+                v2.x,
+                v2.y,
+            ) {
+                continue;
+            }
+            if let (Some(front), Some(back)) = (
+                linedef.front_sector(&map.sidedefs),
+                linedef.back_sector(&map.sidedefs),
+            ) && let (Some(front_s), Some(back_s)) =
+                (map.sectors.get(front), map.sectors.get(back))
+            {
+                let hi_floor = front_s.floor_height.max(back_s.floor_height);
+                let lo_ceil = front_s.ceiling_height.min(back_s.ceiling_height);
+                if hi_floor <= current_foot_z + PLAYER_STEP_HEIGHT
+                    && (lo_ceil - hi_floor) >= PLAYER_HEIGHT
+                {
+                    target_floor = Some(match target_floor {
+                        Some(f) => f.max(hi_floor),
+                        None => hi_floor,
+                    });
+                    ceil_z = ceil_z.min(lo_ceil);
+                }
+            }
+        }
+        if let Some(tf) = target_floor
+            && tf <= current_foot_z + PLAYER_STEP_HEIGHT
+        {
+            self.floor_z = tf;
         }
 
         // Gravity
@@ -194,6 +241,7 @@ impl Player {
 
     /// Check whether a candidate (x, y) position collides with any blocking linedef.
     fn collides_at(&self, map: &DoomMap, cx: f32, cy: f32) -> bool {
+        let support_z = (self.view_z - PLAYER_VIEW_HEIGHT).max(self.floor_z);
         for linedef in &map.linedefs {
             if linedef.v1 >= map.vertices.len() || linedef.v2 >= map.vertices.len() {
                 continue;
@@ -204,17 +252,19 @@ impl Player {
                 if let (Some(front), Some(back)) = (
                     linedef.front_sector(&map.sidedefs),
                     linedef.back_sector(&map.sidedefs),
-                ) {
-                    let front_floor = map.sectors[front].floor_height;
-                    let back_floor = map.sectors[back].floor_height;
-                    let front_ceil = map.sectors[front].ceiling_height;
-                    let back_ceil = map.sectors[back].ceiling_height;
+                ) && let (Some(front_s), Some(back_s)) =
+                    (map.sectors.get(front), map.sectors.get(back))
+                {
+                    let front_floor = front_s.floor_height;
+                    let back_floor = back_s.floor_height;
+                    let front_ceil = front_s.ceiling_height;
+                    let back_ceil = back_s.ceiling_height;
 
                     // Allow dropping off tall ledges, but block stepping up > PLAYER_STEP_HEIGHT
                     // and block portals whose vertical opening is shorter than PLAYER_HEIGHT.
                     let highest_floor = front_floor.max(back_floor);
                     let lowest_ceil = front_ceil.min(back_ceil);
-                    let step_up_too_high = highest_floor > self.floor_z + PLAYER_STEP_HEIGHT;
+                    let step_up_too_high = highest_floor > support_z + PLAYER_STEP_HEIGHT;
                     let opening_too_low = (lowest_ceil - highest_floor) < PLAYER_HEIGHT;
                     step_up_too_high || opening_too_low
                 } else {
@@ -1529,6 +1579,32 @@ mod tests {
         assert!(
             (run_speed / walk_speed - PLAYER_RUN_MULT).abs() < 0.01,
             "running strafe should differ by run multiplier"
+        );
+    }
+
+    #[test]
+    fn stepping_off_tall_ledge_does_not_freeze_player() {
+        let map = crate::doom::generate_e1m1_map();
+        // Sector 5 (floor=32) borders Sector 6 (floor=-16) across y=160 — a 48-unit drop.
+        let mut p = Player::default();
+        p.spawn(400.0, 140.0, std::f32::consts::FRAC_PI_2);
+        p.floor_z = 32.0;
+        p.view_z = 32.0 + PLAYER_VIEW_HEIGHT;
+
+        // Walk north across the ledge at y=160 into Sector 6.
+        for _ in 0..40 {
+            p.move_forward(1.0);
+            p.tick(&map);
+        }
+        assert!(
+            p.y > 180.0,
+            "player must walk cleanly off the 48-unit ledge without freezing (y={})",
+            p.y
+        );
+        assert!(
+            (p.floor_z - (-16.0)).abs() < 0.1,
+            "player floor_z should settle at lower sector (-16), got {}",
+            p.floor_z
         );
     }
 }

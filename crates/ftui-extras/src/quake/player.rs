@@ -197,7 +197,7 @@ impl Player {
             self.bob_phase += ground_speed * dt * 0.015;
             self.bob_amount = (self.bob_amount + dt * 4.0).min(1.0);
         } else {
-            self.bob_amount *= 1.0 - dt * 6.0;
+            self.bob_amount *= (1.0 - dt * 6.0).max(0.0);
             if self.bob_amount < 0.01 {
                 self.bob_amount = 0.0;
             }

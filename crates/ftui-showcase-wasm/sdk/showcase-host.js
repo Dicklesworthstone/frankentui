@@ -450,10 +450,6 @@ export async function mountShowcase({
   let destroyed = false;
   const runner = new ShowcaseRunner(geometry.cols, geometry.rows);
 
-  if (typeof runner.setAccessibilityEnabled === "function") {
-    runner.setAccessibilityEnabled(Boolean(accessibility));
-  }
-
   let latestAccessibilityUpdate = null;
   function drainAccessibilityUpdate() {
     if (!accessibility || typeof runner.takeAccessibilityUpdateJson !== "function") {
@@ -480,9 +476,6 @@ export async function mountShowcase({
   let explicitLocale = Boolean(normalizedInitialLocale);
   const resolvedInitialLocale =
     normalizedInitialLocale || normalizedDocLang || normalizedNavLang || null;
-  if (resolvedInitialLocale && typeof runner.setLocale === "function") {
-    runner.setLocale(resolvedInitialLocale);
-  }
   const onLanguageChange = () => {
     if (destroyed || explicitLocale || typeof runner.setLocale !== "function") return;
     // The browser's languagechange event updates navigator.language without
@@ -495,13 +488,18 @@ export async function mountShowcase({
     }
   };
 
-  if (gestures && typeof runner.setGesturesEnabled === "function") {
-    runner.setGesturesEnabled(true);
-  }
-
   const mediaCleanups = [];
   let languageListenerAttached = false;
   try {
+    if (typeof runner.setAccessibilityEnabled === "function") {
+      runner.setAccessibilityEnabled(Boolean(accessibility));
+    }
+    if (resolvedInitialLocale && typeof runner.setLocale === "function") {
+      runner.setLocale(resolvedInitialLocale);
+    }
+    if (gestures && typeof runner.setGesturesEnabled === "function") {
+      runner.setGesturesEnabled(true);
+    }
     if (
       typeof runner.setAccessibilityPreferences === "function" &&
       typeof win.matchMedia === "function"

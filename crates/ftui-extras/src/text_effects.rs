@@ -4443,9 +4443,9 @@ impl StyledText {
                         let glow_x = (run.base_px as i32).saturating_add(i32::from(*dx));
                         let glow_y = (y as i32).saturating_add(i32::from(*dy));
 
-                        // Bounds check and render
+                        // Bounds check and render (include full grapheme width so wide cells never spill)
                         if glow_x >= i32::from(bounds.x)
-                            && glow_x < i32::from(bounds.right())
+                            && glow_x.saturating_add(run.width as i32) <= i32::from(bounds.right())
                             && glow_y >= i32::from(bounds.y)
                             && glow_y < i32::from(bounds.bottom())
                         {
@@ -4477,7 +4477,8 @@ impl StyledText {
                     if let Some((shadow_x, shadow_y)) =
                         shadow.apply_offset(run.base_px, y, frame_width, frame_height)
                         && shadow_x >= bounds.x
-                        && shadow_x < bounds.right()
+                        && usize::from(shadow_x).saturating_add(run.width)
+                            <= usize::from(bounds.right())
                         && shadow_y >= bounds.y
                         && shadow_y < bounds.bottom()
                     {
@@ -4541,9 +4542,14 @@ impl StyledText {
                         let outline_x = (run.base_px as i32).saturating_add(i32::from(*dx));
                         let outline_y = (y as i32).saturating_add(i32::from(*dy));
 
-                        // Bounds check and render
+                        // Bounds check and render (include grapheme width when using text char)
+                        let outline_w = if outline.use_text_char {
+                            run.width as i32
+                        } else {
+                            1
+                        };
                         if outline_x >= i32::from(bounds.x)
-                            && outline_x < i32::from(bounds.right())
+                            && outline_x.saturating_add(outline_w) <= i32::from(bounds.right())
                             && outline_y >= i32::from(bounds.y)
                             && outline_y < i32::from(bounds.bottom())
                         {
@@ -4589,10 +4595,12 @@ impl StyledText {
                 let offset = self.char_offset(run.idx, total);
                 let clamped = offset.clamp_for_position(run.base_px, y, frame_width, frame_height);
 
-                let fx = (run.base_px as i32 + clamped.dx as i32).clamp(
-                    i32::from(bounds.x),
-                    i32::from(bounds.right().saturating_sub(1)),
-                ) as u16;
+                let max_fx = bounds
+                    .right()
+                    .saturating_sub(run.width as u16)
+                    .max(bounds.x);
+                let fx = (run.base_px as i32 + clamped.dx as i32)
+                    .clamp(i32::from(bounds.x), i32::from(max_fx)) as u16;
                 let fy = (y as i32 + clamped.dy as i32).clamp(
                     i32::from(bounds.y),
                     i32::from(bounds.bottom().saturating_sub(1)),

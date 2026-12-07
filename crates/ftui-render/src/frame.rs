@@ -524,8 +524,10 @@ pub struct Frame<'a> {
     /// one (see [`Frame::push_a11y`]). `None` makes every a11y call a no-op.
     pub a11y: Option<&'a mut A11yTreeBuilder>,
 
-    /// Container ids opened by [`Frame::with_a11y_scope`].
-    a11y_scope_stack: Vec<u64>,
+    /// Container ids opened by [`Frame::with_a11y_scope`]; `None` marks a
+    /// container clipped out by the active scissor so synthetic children cannot
+    /// escape to an enclosing scope.
+    a11y_scope_stack: Vec<Option<u64>>,
 
     /// Node ids in push (document) order.
     a11y_order: Vec<u64>,
@@ -941,12 +943,17 @@ impl<'a> Frame<'a> {
 
     /// [`Frame::push_a11y`], returning the id the node was stored under.
     fn push_a11y_node(&mut self, mut node: A11yNodeInfo) -> Option<u64> {
+        if self.a11y.is_none() {
+            return None;
+        }
         let had_area = !node.bounds.is_empty();
         if had_area {
             node.bounds = node.bounds.intersection(&self.buffer.current_scissor());
             if node.bounds.is_empty() {
                 return None;
             }
+        } else if matches!(self.a11y_scope_stack.last(), Some(None)) {
+            return None;
         }
         let builder = self.a11y.as_deref_mut()?;
         if let Some(parent) = node.parent
@@ -955,7 +962,7 @@ impl<'a> Frame<'a> {
             node.parent = Some(assigned);
         }
         if node.parent.is_none()
-            && let Some(&parent) = self.a11y_scope_stack.last()
+            && let Some(parent) = self.a11y_scope_stack.iter().rev().flatten().next().copied()
         {
             node.parent = Some(parent);
         }
@@ -993,10 +1000,11 @@ impl<'a> Frame<'a> {
         container: A11yNodeInfo,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let Some(id) = self.push_a11y_node(container) else {
+        if self.a11y.is_none() {
             return f(self);
-        };
-        self.a11y_scope_stack.push(id);
+        }
+        let scope = self.push_a11y_node(container);
+        self.a11y_scope_stack.push(scope);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.a11y_scope_stack.pop();
         match result {
@@ -2737,9 +2745,19 @@ mod tests {
             frame.push_a11y(
                 A11yNodeInfo::new(2, A11yRole::Button, Rect::new(0, 0, 4, 2)).with_name("Hidden"),
             );
-            // Explicit empty-rect synthetic node: preserved.
+            // Explicit empty-rect synthetic node outside clipped scope: preserved.
             frame.push_a11y(
                 A11yNodeInfo::new(3, A11yRole::Group, Rect::default()).with_name("Synthetic"),
+            );
+            // Synthetic child inside a scissor-clipped container scope: dropped, not leaked.
+            frame.with_a11y_scope(
+                A11yNodeInfo::new(4, A11yRole::Group, Rect::new(0, 0, 4, 2)).with_name("Clipped"),
+                |frame| {
+                    frame.push_a11y(
+                        A11yNodeInfo::new(5, A11yRole::Label, Rect::default())
+                            .with_name("LeakedChild"),
+                    );
+                },
             );
             frame.buffer.pop_scissor();
             frame.finish_a11y();
@@ -2748,5 +2766,7 @@ mod tests {
         assert_eq!(tree.node(1).unwrap().bounds, Rect::new(5, 2, 5, 3));
         assert!(tree.node(2).is_none());
         assert!(tree.node(3).is_some());
+        assert!(tree.node(4).is_none());
+        assert!(tree.node(5).is_none());
     }
 }

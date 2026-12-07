@@ -439,17 +439,18 @@ pub fn generate_e1m1() -> QuakeMap {
         &mut map, 804.0, -32.0, 28.0, 128.0, -32.0, 16.0, 256.0, 0.82, 3,
     );
     // - South elevated room (+48) from south corridor (-32): 4 steps (-16, 0, +16, +32)
+    //   spanning y = -320..-236 so step 4 meets Room 8 flush at y = -320 with zero trench.
     add_step_pad(
-        &mut map, 544.0, -236.0, 128.0, 21.0, -32.0, -16.0, 128.0, 0.66, 3,
+        &mut map, 544.0, -257.0, 128.0, 21.0, -32.0, -16.0, 128.0, 0.66, 3,
     );
     add_step_pad(
-        &mut map, 544.0, -257.0, 128.0, 21.0, -32.0, 0.0, 128.0, 0.70, 3,
+        &mut map, 544.0, -278.0, 128.0, 21.0, -32.0, 0.0, 128.0, 0.70, 3,
     );
     add_step_pad(
-        &mut map, 544.0, -278.0, 128.0, 21.0, -32.0, 16.0, 128.0, 0.74, 3,
+        &mut map, 544.0, -299.0, 128.0, 21.0, -32.0, 16.0, 128.0, 0.74, 3,
     );
     add_step_pad(
-        &mut map, 544.0, -299.0, 128.0, 21.0, -32.0, 32.0, 128.0, 0.78, 3,
+        &mut map, 544.0, -320.0, 128.0, 21.0, -32.0, 32.0, 128.0, 0.78, 3,
     );
     // - Metal bridge spanning the East lava chamber so players can cross above the magma!
     add_step_pad(
@@ -579,8 +580,10 @@ fn add_step_pad(
     map.vertices.push([x + w, y, z_top]);
     map.vertices.push([x + w, y + h, z_top]);
     map.vertices.push([x, y + h, z_top]);
+    // Top face wound clockwise from above (geometric normal -Z) so the renderer's
+    // left-handed view-space backface check keeps it visible from above and culls it from below.
     map.faces.push(Face {
-        vertex_indices: vec![base, base + 1, base + 2, base + 3],
+        vertex_indices: vec![base + 3, base + 2, base + 1, base],
         normal: [0.0, 0.0, 1.0],
         dist: z_top,
         color_index: color_idx,
@@ -600,6 +603,26 @@ fn add_step_pad(
         color_idx,
         TexType::Metal,
     );
+    // Block walking into the sheer lower sides of tall step pads/bridges while
+    // keeping the top STEPSIZE step-able from adjacent stairs/corridors.
+    if z_top - z_bot > STEPSIZE {
+        let wall_ceil = z_top - STEPSIZE;
+        for (x1, y1, x2, y2) in [
+            (x, y, x + w, y),
+            (x + w, y, x + w, y + h),
+            (x + w, y + h, x, y + h),
+            (x, y + h, x, y),
+        ] {
+            map.walls.push(WallSeg {
+                x1,
+                y1,
+                x2,
+                y2,
+                floor_z: z_bot,
+                ceil_z: wall_ceil,
+            });
+        }
+    }
     map.rooms.push(Room {
         x,
         y,
@@ -636,7 +659,7 @@ fn add_connected_room_geometry(
     map.vertices.push([x, y + h, cz]);
 
     map.faces.push(Face {
-        vertex_indices: vec![base, base + 1, base + 2, base + 3],
+        vertex_indices: vec![base + 3, base + 2, base + 1, base],
         normal: [0.0, 0.0, 1.0],
         dist: fz,
         color_index: color_idx,
@@ -650,7 +673,7 @@ fn add_connected_room_geometry(
     });
 
     map.faces.push(Face {
-        vertex_indices: vec![base + 7, base + 6, base + 5, base + 4],
+        vertex_indices: vec![base + 4, base + 5, base + 6, base + 7],
         normal: [0.0, 0.0, -1.0],
         dist: -cz,
         color_index: color_idx,
@@ -890,9 +913,9 @@ fn add_room_geometry(
     map.vertices.push([x + w, y + h, cz]); // 6: ceil NE
     map.vertices.push([x, y + h, cz]); // 7: ceil NW
 
-    // Floor
+    // Floor (clockwise from above so visible from above under left-handed culling)
     map.faces.push(Face {
-        vertex_indices: vec![base, base + 1, base + 2, base + 3],
+        vertex_indices: vec![base + 3, base + 2, base + 1, base],
         normal: [0.0, 0.0, 1.0],
         dist: fz,
         color_index: color_idx,
@@ -901,9 +924,9 @@ fn add_room_geometry(
         tex_type: TexType::Floor,
     });
 
-    // Ceiling
+    // Ceiling (visible from below under left-handed culling)
     map.faces.push(Face {
-        vertex_indices: vec![base + 7, base + 6, base + 5, base + 4],
+        vertex_indices: vec![base + 4, base + 5, base + 6, base + 7],
         normal: [0.0, 0.0, -1.0],
         dist: -cz,
         color_index: color_idx,
@@ -1095,9 +1118,9 @@ fn add_platform(
     map.vertices.push([x + w, y + h, height]);
     map.vertices.push([x, y + h, height]);
 
-    // Top face
+    // Top face (clockwise from above so TexType::Metal is visible from above)
     map.faces.push(Face {
-        vertex_indices: vec![base, base + 1, base + 2, base + 3],
+        vertex_indices: vec![base + 3, base + 2, base + 1, base],
         normal: [0.0, 0.0, 1.0],
         dist: height,
         color_index: color_idx,
@@ -1788,5 +1811,38 @@ mod tests {
             !map.point_in_solid(32.0, 256.0, 0.0, PLAYER_RADIUS),
             "secret passage doorway at y=256 must be open"
         );
+    }
+
+    #[test]
+    fn e1m1_south_stairs_flush_bridge_walls_and_metal_floors_visible_from_above() {
+        let map = generate_e1m1();
+        // South stairs step 4 must meet Room 8 (y = -320) with no 21-unit trench.
+        assert!((map.floor_height_at(608.0, -310.0) - 32.0).abs() < 0.01);
+        assert!((map.floor_height_at(608.0, -320.0) - 48.0).abs() < 0.01);
+
+        // Tall lava bridge (z_bot=-64, z_top=32) must block walking into its lower
+        // side at lava level (-64) while staying walkable across its top (z=32).
+        assert!(map.point_in_solid(1100.0, -16.0, -64.0, PLAYER_RADIUS));
+        assert!(!map.point_in_solid(1100.0, 32.0, 32.0, PLAYER_RADIUS));
+
+        // All horizontal TexType::Metal faces (stairs, bridge, metal rooms, hub platform)
+        // must have geometric normal -Z so the left-handed renderer keeps them visible from above.
+        let mut metal_horizontal_count = 0usize;
+        for face in &map.faces {
+            if face.tex_type == TexType::Metal && face.normal[2] > 0.9 {
+                let p0 = map.vertices[face.vertex_indices[0]];
+                let p1 = map.vertices[face.vertex_indices[1]];
+                let p2 = map.vertices[face.vertex_indices[2]];
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let cross_z = e1[0] * e2[1] - e1[1] * e2[0];
+                assert!(
+                    cross_z < 0.0,
+                    "horizontal TexType::Metal face must have cross_z < 0 (got {cross_z})"
+                );
+                metal_horizontal_count += 1;
+            }
+        }
+        assert!(metal_horizontal_count >= 14);
     }
 }

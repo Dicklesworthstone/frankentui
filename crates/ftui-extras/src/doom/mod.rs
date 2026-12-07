@@ -215,8 +215,25 @@ impl DoomEngine {
     }
 
     /// Reset the current map, player position, ammo, and targets.
+    ///
+    /// Preserves an already-loaded WAD or procedural map by respawning the
+    /// player and resetting entities on it; falls back to generating the
+    /// default procedural map only if no map is currently loaded.
     pub fn reset(&mut self) {
-        if self.loaded_e1m1 {
+        if let Some(map) = self.map.take() {
+            let (sx, sy, sa) = map.player_start().unwrap_or((0.0, 0.0, 0.0));
+            self.player.spawn(sx, sy, sa);
+            let floor_z = map.point_sector(sx, sy).map_or(0.0, |s| s.floor_height);
+            self.player.floor_z = floor_z;
+            self.player.view_z = floor_z + PLAYER_VIEW_HEIGHT;
+            self.player.pitch = 0.0;
+            self.player.health = 100;
+            self.player.armor = 50;
+            self.ammo = 50;
+            self.kills = 0;
+            self.spawn_entities_from_map(&map);
+            self.map = Some(map);
+        } else if self.loaded_e1m1 {
             self.load_e1m1_map();
         } else {
             self.load_test_map();

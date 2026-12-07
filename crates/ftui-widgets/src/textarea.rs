@@ -2349,6 +2349,8 @@ impl Widget for TextArea {
                 };
                 if frame.buffer.current_scissor().contains(cx, area.y) {
                     frame.set_cursor(Some((cx, area.y)));
+                } else {
+                    frame.set_cursor(None);
                 }
             }
             return;
@@ -2548,6 +2550,8 @@ impl Widget for TextArea {
                                 .contains(cursor_screen_x, current_y)
                         {
                             frame.set_cursor(Some((cursor_screen_x, current_y)));
+                        } else {
+                            frame.set_cursor(None);
                         }
                     }
 
@@ -2784,6 +2788,8 @@ impl Widget for TextArea {
                     && frame.buffer.current_scissor().contains(cx, cursor_screen_y)
                 {
                     frame.set_cursor(Some((cx, cursor_screen_y)));
+                } else {
+                    frame.set_cursor(None);
                 }
             }
         }

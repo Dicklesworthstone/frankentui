@@ -424,6 +424,7 @@ impl FileBrowser {
 
         block.render_with_children(area, frame, |inner, frame| {
             if inner.is_empty() {
+                self.layout_picker_list.set(Rect::default());
                 return;
             }
             let content_width = inner.width.max(1);

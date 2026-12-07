@@ -181,8 +181,13 @@ impl CommandPaletteEvidenceLab {
         }
         let prev_query = self.palette.query().to_string();
         let action = self.palette.handle_event(event);
-        if action.is_some() || !self.palette.is_visible() {
+        if matches!(
+            action,
+            Some(ftui_widgets::command_palette::PaletteAction::Execute(_))
+        ) {
             self.record_shortcut_used("Enter");
+        }
+        if action.is_some() || !self.palette.is_visible() {
             self.palette.open();
             self.palette.set_query(&prev_query);
         }
@@ -1013,16 +1018,38 @@ mod tests {
         let mut frame = Frame::new(100, 30, &mut pool);
         lab.view(&mut frame, Rect::new(0, 0, 100, 30));
         let area = lab.layout_palette.get();
-        // Clicking inside the rendered palette forwards directly and keeps the embedded lab open.
+        let enter_id = lab
+            .hint_ledger
+            .iter()
+            .find(|e| e.label.starts_with("Enter "))
+            .map(|e| e.id)
+            .expect("Enter hint entry must exist");
+        let before_alpha = lab.hint_ranker.stats(enter_id).unwrap().alpha;
+
+        // 1. Clicking backdrop margin outside the centered modal must NOT record "Enter".
         lab.update(&Event::Mouse(MouseEvent::new(
             MouseEventKind::Down(MouseButton::Left),
-            area.x + 3,
-            area.y + 4,
+            area.x,
+            area.y,
+        )));
+        assert!(lab.palette.is_visible());
+        assert_eq!(lab.hint_ranker.stats(enter_id).unwrap().alpha, before_alpha);
+        assert_eq!(lab.palette.query(), "log");
+
+        // 2. Clicking the first result row inside the centered palette executes & records "Enter".
+        let center_x = area.x + area.width / 2;
+        let palette_y = area.y + area.height / 6;
+        let first_result_y = palette_y + 2;
+        lab.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            center_x,
+            first_result_y,
         )));
         assert!(
             lab.palette.is_visible(),
-            "embedded lab palette must remain visible after mouse click"
+            "embedded lab palette must remain visible after mouse execution"
         );
+        assert!(lab.hint_ranker.stats(enter_id).unwrap().alpha > before_alpha);
         assert_eq!(lab.palette.query(), "log");
     }
 

@@ -574,9 +574,10 @@ impl Spotlight {
                 if let Some(fg) = style.fg {
                     cell.fg = fg;
                 }
-                if let Some(bg) = style.bg {
-                    cell.bg = bg;
-                }
+                // Buffer::set alpha-composites cell.bg over the existing cell bg;
+                // use TRANSPARENT when style.bg is None so translucent panel_bg
+                // is preserved without double-compositing.
+                cell.bg = style.bg.unwrap_or(PackedRgba::TRANSPARENT);
                 if let Some(attrs) = style.attrs {
                     let flags: ftui_render::cell::StyleFlags = attrs.into();
                     cell.attrs = cell.attrs.merged_flags(flags);
@@ -1246,5 +1247,30 @@ mod tests {
             c.content.as_char() == Some('B') && c.attrs.has_flag(StyleFlags::BOLD)
         });
         assert!(has_bold_title, "title cell must preserve StyleFlags::BOLD");
+
+        // Translucent panel_bg must NOT be double-composited behind text cells.
+        let translucent_bg = PackedRgba::rgba(40, 50, 60, 128);
+        let trans_spot = Spotlight::new()
+            .target(Rect::new(4, 2, 6, 2))
+            .title("Hi")
+            .config(
+                SpotlightConfig::default()
+                    .panel_bg(translucent_bg)
+                    .title_style(Style::new().fg(PackedRgba::rgb(255, 255, 255))),
+            );
+        let mut tframe = Frame::new(50, 18, &mut pool);
+        trans_spot.render(area, &mut tframe);
+        let tpanel = trans_spot.panel_bounds(area);
+        let pad_bg = tframe.buffer.get(tpanel.x + 1, tpanel.y + 1).unwrap().bg;
+        let glyph_bg = (tpanel.x..tpanel.right())
+            .find_map(|x| {
+                let c = tframe.buffer.get(x, tpanel.y + 1).unwrap();
+                (c.content.as_char() == Some('H')).then_some(c.bg)
+            })
+            .expect("title glyph 'H' should render");
+        assert_eq!(
+            glyph_bg, pad_bg,
+            "translucent panel_bg must not be double-composited behind text glyphs"
+        );
     }
 }
