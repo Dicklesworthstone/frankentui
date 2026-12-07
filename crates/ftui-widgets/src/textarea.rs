@@ -88,6 +88,8 @@ pub struct TextArea {
     undo_clock: Instant,
     /// Area of the last render, for mapping mouse positions to text.
     last_area: std::cell::Cell<Rect>,
+    /// Whether the last render used RTL layout, for mouse coordinate inversion.
+    last_rtl: std::cell::Cell<bool>,
     /// Optional hit ID for registering hit-test regions during render.
     hit_id: Option<HitId>,
     /// True after mouse-wheel scrolling so passive renders keep the scrolled
@@ -129,6 +131,7 @@ impl std::fmt::Debug for TextArea {
             .field("last_viewport_width", &self.last_viewport_width)
             .field("highlighter", &self.highlighter.as_ref().map(|_| "<fn>"))
             .field("last_area", &self.last_area)
+            .field("last_rtl", &self.last_rtl)
             .field("hit_id", &self.hit_id)
             .field("manual_scroll", &self.manual_scroll)
             .field("last_click", &self.last_click)
@@ -197,6 +200,7 @@ impl TextArea {
             highlighter: None,
             undo_clock: Instant::now(),
             last_area: std::cell::Cell::new(Rect::default()),
+            last_rtl: std::cell::Cell::new(false),
             hit_id: None,
             manual_scroll: std::cell::Cell::new(false),
             last_click: None,
@@ -456,12 +460,40 @@ impl TextArea {
         (!area.is_empty() && area.contains(x, y)).then(|| self.position_in_area(area, x, y))
     }
 
+    #[inline]
+    fn line_origin_x(
+        rtl: bool,
+        text_area_x: u16,
+        text_area_right: u16,
+        text_area_w: usize,
+        line_width: usize,
+        scroll_left: usize,
+    ) -> u16 {
+        if !rtl || scroll_left > 0 {
+            text_area_x
+        } else {
+            text_area_right.saturating_sub(line_width.min(text_area_w) as u16)
+        }
+    }
+
     /// Invert the render's layout: rows from the scroll anchor (wrapped
     /// slices when soft-wrapping), columns past the gutter plus the
     /// horizontal scroll. Below the text maps to the last line; the gutter
-    /// maps to column 0.
+    /// maps to column 0 (or line end in RTL).
     fn position_in_area(&self, area: Rect, x: u16, y: u16) -> CursorPosition {
-        let col = usize::from(x.saturating_sub(area.x.saturating_add(self.gutter_width())));
+        let rtl = self.last_rtl.get();
+        let gutter_w = self.gutter_width();
+        let text_area_w = area.width.saturating_sub(gutter_w) as usize;
+        let text_area_x = if rtl {
+            area.x
+        } else {
+            area.x.saturating_add(gutter_w)
+        };
+        let text_area_right = if rtl {
+            area.x.saturating_add(text_area_w as u16)
+        } else {
+            area.right()
+        };
         let row = usize::from(y.saturating_sub(area.y));
         let rope = self.editor.rope();
         let nav = self.navigator();
@@ -470,7 +502,26 @@ impl TextArea {
         let line_count = self.editor.line_count();
 
         if !self.soft_wrap {
-            return nav.from_visual_col(top_line + row, self.scroll_left.get() + col);
+            let scroll_left = self.scroll_left.get();
+            let line_idx = top_line + row;
+            let col = if rtl {
+                let line_text = rope
+                    .line(line_idx.min(line_count.saturating_sub(1)))
+                    .unwrap_or(std::borrow::Cow::Borrowed(""));
+                let line_w = display_width(line_text.trim_end_matches(['\n', '\r']));
+                let origin_x = Self::line_origin_x(
+                    true,
+                    text_area_x,
+                    text_area_right,
+                    text_area_w,
+                    line_w,
+                    scroll_left,
+                );
+                usize::from(x.min(text_area_right).saturating_sub(origin_x))
+            } else {
+                usize::from(x.saturating_sub(text_area_x))
+            };
+            return nav.from_visual_col(line_idx, scroll_left + col);
         }
 
         let width = self.last_viewport_width.get();
@@ -486,6 +537,19 @@ impl TextArea {
             if remaining < visible {
                 let index = skip + remaining;
                 let slice = &slices[index];
+                let col = if rtl {
+                    let origin_x = Self::line_origin_x(
+                        true,
+                        text_area_x,
+                        text_area_right,
+                        text_area_w,
+                        slice.width,
+                        0,
+                    );
+                    usize::from(x.min(text_area_right).saturating_sub(origin_x))
+                } else {
+                    usize::from(x.saturating_sub(text_area_x))
+                };
                 // Past the end of a slice that wraps, stay on that row
                 // rather than landing at the start of the next one.
                 let max = if index + 1 < slices.len() {
@@ -2176,8 +2240,10 @@ impl Widget for TextArea {
             frame.push_a11y_nodes(ftui_a11y::Accessible::accessibility_nodes(self, area));
         }
 
+        let rtl = frame.text_direction.is_rtl();
         self.last_viewport_height.set(area.height as usize);
         self.last_area.set(area);
+        self.last_rtl.set(rtl);
         if let Some(id) = self.hit_id {
             frame.register_hit(area, id, HitRegion::Content, 0);
         }
@@ -2191,8 +2257,14 @@ impl Widget for TextArea {
         clear_text_area(frame, area, base_style);
 
         let gutter_w = self.gutter_width();
-        let text_area_x = area.x.saturating_add(gutter_w);
         let text_area_w = area.width.saturating_sub(gutter_w) as usize;
+        let (text_area_x, text_area_right, gutter_x, gutter_right) = if rtl {
+            let right = area.x.saturating_add(text_area_w as u16);
+            (area.x, right, right, area.right())
+        } else {
+            let start = area.x.saturating_add(gutter_w);
+            (start, area.right(), area.x, start.min(area.right()))
+        };
         let vp_height = area.height as usize;
 
         self.last_viewport_width.set(text_area_w);
@@ -2255,16 +2327,27 @@ impl Widget for TextArea {
             } else {
                 Style::default()
             };
+            let ph_x = if rtl {
+                let ph_w = display_width(&self.placeholder).min(text_area_w) as u16;
+                text_area_right.saturating_sub(ph_w)
+            } else {
+                text_area_x
+            };
             draw_text_span(
                 frame,
-                text_area_x,
+                ph_x,
                 area.y,
                 &self.placeholder,
                 style,
-                area.right(),
+                text_area_right,
             );
-            if self.focused && text_area_x < area.right() {
-                frame.set_cursor(Some((text_area_x, area.y)));
+            if self.focused && text_area_x < text_area_right {
+                let cx = if rtl {
+                    text_area_right.saturating_sub(1)
+                } else {
+                    text_area_x
+                };
+                frame.set_cursor(Some((cx, area.y)));
             }
             return;
         }
@@ -2324,16 +2407,12 @@ impl Widget for TextArea {
                         } else {
                             Style::default()
                         };
-                        let num_str =
-                            format!("{:>width$} ", line_idx + 1, width = (gutter_w - 2) as usize);
-                        draw_text_span(
-                            frame,
-                            area.x,
-                            current_y,
-                            &num_str,
-                            style,
-                            text_area_x.min(area.right()),
-                        );
+                        let num_str = if rtl {
+                            format!(" {:>width$}", line_idx + 1, width = (gutter_w - 2) as usize)
+                        } else {
+                            format!("{:>width$} ", line_idx + 1, width = (gutter_w - 2) as usize)
+                        };
+                        draw_text_span(frame, gutter_x, current_y, &num_str, style, gutter_right);
                     }
 
                     // Cursor line highlight
@@ -2342,12 +2421,21 @@ impl Widget for TextArea {
                         && let Some(cl_style) = self.cursor_line_style
                         && deg.apply_styling()
                     {
-                        for cx in text_area_x..area.right() {
+                        for cx in text_area_x..text_area_right {
                             if let Some(cell) = frame.buffer.get_mut(cx, current_y) {
                                 apply_style(cell, cl_style);
                             }
                         }
                     }
+
+                    let row_origin_x = Self::line_origin_x(
+                        rtl,
+                        text_area_x,
+                        text_area_right,
+                        text_area_w,
+                        slice.width,
+                        0,
+                    );
 
                     // Render graphemes inside the wrapped slice
                     #[cfg(feature = "bidi")]
@@ -2374,14 +2462,14 @@ impl Widget for TextArea {
                                 g_style = g_style.patch(&self.selection_style);
                             }
                             if vg.width > 0 {
-                                let px = text_area_x + vg.visual_col as u16;
+                                let px = row_origin_x.saturating_add(vg.visual_col as u16);
                                 draw_text_span(
                                     frame,
                                     px,
                                     current_y,
                                     vg.text,
                                     g_style,
-                                    area.right(),
+                                    text_area_right,
                                 );
                             }
                         }
@@ -2404,7 +2492,7 @@ impl Widget for TextArea {
                                 break;
                             }
 
-                            let px = text_area_x + visual_x as u16;
+                            let px = row_origin_x.saturating_add(visual_x as u16);
 
                             // Syntax highlight first, then selection over it.
                             let mut g_style = base_style;
@@ -2423,7 +2511,7 @@ impl Widget for TextArea {
                             }
 
                             if g_width > 0 {
-                                draw_text_span(frame, px, current_y, g, g_style, area.right());
+                                draw_text_span(frame, px, current_y, g, g_style, text_area_right);
                             }
 
                             visual_x += g_width;
@@ -2432,9 +2520,23 @@ impl Widget for TextArea {
                     }
 
                     // Set cursor position if focused
-                    if self.focused && line_idx == cursor.line && slice_idx == cursor_wrap_idx {
-                        let cursor_screen_x = text_area_x.saturating_add(cursor_col_in_wrap as u16);
-                        if cursor_screen_x < area.right() {
+                    if self.focused
+                        && line_idx == cursor.line
+                        && slice_idx == cursor_wrap_idx
+                        && text_area_x < text_area_right
+                    {
+                        let cursor_screen_x = if rtl {
+                            if slice.width == 0 {
+                                text_area_right.saturating_sub(1)
+                            } else {
+                                row_origin_x
+                                    .saturating_add(cursor_col_in_wrap.min(text_area_w) as u16)
+                                    .min(text_area_right.saturating_sub(1))
+                            }
+                        } else {
+                            text_area_x.saturating_add(cursor_col_in_wrap as u16)
+                        };
+                        if cursor_screen_x < text_area_right {
                             frame.set_cursor(Some((cursor_screen_x, current_y)));
                         }
                     }
@@ -2462,15 +2564,12 @@ impl Widget for TextArea {
                 } else {
                     Style::default()
                 };
-                let num_str = format!("{:>width$} ", line_idx + 1, width = (gutter_w - 2) as usize);
-                draw_text_span(
-                    frame,
-                    area.x,
-                    y,
-                    &num_str,
-                    style,
-                    text_area_x.min(area.right()),
-                );
+                let num_str = if rtl {
+                    format!(" {:>width$}", line_idx + 1, width = (gutter_w - 2) as usize)
+                } else {
+                    format!("{:>width$} ", line_idx + 1, width = (gutter_w - 2) as usize)
+                };
+                draw_text_span(frame, gutter_x, y, &num_str, style, gutter_right);
             }
 
             // Cursor line highlight
@@ -2478,7 +2577,7 @@ impl Widget for TextArea {
                 && let Some(cl_style) = self.cursor_line_style
                 && deg.apply_styling()
             {
-                for cx in text_area_x..area.right() {
+                for cx in text_area_x..text_area_right {
                     if let Some(cell) = frame.buffer.get_mut(cx, y) {
                         apply_style(cell, cl_style);
                     }
@@ -2494,6 +2593,19 @@ impl Widget for TextArea {
             // Calculate line byte offset for selection mapping
             let line_start_byte = nav.to_byte_index(nav.from_line_grapheme(line_idx, 0));
             let hl_spans = self.line_spans(line_idx, line_text, deg.apply_styling());
+            let row_origin_x = if rtl {
+                let line_w = display_width(line_text);
+                Self::line_origin_x(
+                    true,
+                    text_area_x,
+                    text_area_right,
+                    text_area_w,
+                    line_w,
+                    scroll_left,
+                )
+            } else {
+                text_area_x
+            };
 
             // Render each grapheme (UAX#9 visual order when visual_bidi is enabled on RTL lines)
             #[cfg(feature = "bidi")]
@@ -2522,9 +2634,9 @@ impl Widget for TextArea {
                     if visual_x < scroll_left {
                         let visible_width = (visual_x + g_width).saturating_sub(scroll_left);
                         for i in 0..visible_width {
-                            let px = text_area_x + i as u16;
-                            if px < area.right() {
-                                draw_text_span(frame, px, y, " ", g_style, area.right());
+                            let px = row_origin_x.saturating_add(i as u16);
+                            if px < text_area_right {
+                                draw_text_span(frame, px, y, " ", g_style, text_area_right);
                             }
                         }
                         continue;
@@ -2533,9 +2645,9 @@ impl Widget for TextArea {
                     if screen_x >= text_area_w {
                         break;
                     }
-                    let px = text_area_x + screen_x as u16;
+                    let px = row_origin_x.saturating_add(screen_x as u16);
                     if g_width > 0 {
-                        draw_text_span(frame, px, y, vg.text, g_style, area.right());
+                        draw_text_span(frame, px, y, vg.text, g_style, text_area_right);
                     }
                 }
                 true
@@ -2586,9 +2698,9 @@ impl Widget for TextArea {
                         // Render padding spaces for the visible portion to preserve background style
                         for i in 0..visible_width {
                             let screen_x = i; // Starts at 0 relative to text area
-                            let px = text_area_x + screen_x as u16;
-                            if px < area.right() {
-                                draw_text_span(frame, px, y, " ", g_style, area.right());
+                            let px = row_origin_x.saturating_add(screen_x as u16);
+                            if px < text_area_right {
+                                draw_text_span(frame, px, y, " ", g_style, text_area_right);
                             }
                         }
 
@@ -2603,11 +2715,11 @@ impl Widget for TextArea {
                         break;
                     }
 
-                    let px = text_area_x + screen_x as u16;
+                    let px = row_origin_x.saturating_add(screen_x as u16);
 
                     // Write grapheme to buffer
                     if g_width > 0 {
-                        draw_text_span(frame, px, y, g, g_style, area.right());
+                        draw_text_span(frame, px, y, g, g_style, text_area_right);
                     }
 
                     visual_x += g_width;
@@ -2617,13 +2729,40 @@ impl Widget for TextArea {
         }
 
         // Set cursor position if focused and visible in the viewport.
-        if self.focused && cursor.line >= scroll_top_line {
+        if self.focused && cursor.line >= scroll_top_line && text_area_x < text_area_right {
             let cursor_row = cursor.line - scroll_top_line;
             if cursor_row < vp_height {
-                let cursor_screen_x = (cursor.visual_col.saturating_sub(scroll_left) as u16)
-                    .saturating_add(text_area_x);
+                let cursor_screen_x = if rtl {
+                    let cur_line = rope
+                        .line(cursor.line)
+                        .unwrap_or(std::borrow::Cow::Borrowed(""));
+                    let cur_w = display_width(cur_line.trim_end_matches(['\n', '\r']));
+                    if scroll_left == 0 && cur_w == 0 {
+                        text_area_right.saturating_sub(1)
+                    } else {
+                        let cur_origin_x = Self::line_origin_x(
+                            true,
+                            text_area_x,
+                            text_area_right,
+                            text_area_w,
+                            cur_w,
+                            scroll_left,
+                        );
+                        cur_origin_x
+                            .saturating_add(
+                                cursor
+                                    .visual_col
+                                    .saturating_sub(scroll_left)
+                                    .min(text_area_w) as u16,
+                            )
+                            .min(text_area_right.saturating_sub(1))
+                    }
+                } else {
+                    (cursor.visual_col.saturating_sub(scroll_left) as u16)
+                        .saturating_add(text_area_x)
+                };
                 let cursor_screen_y = area.y.saturating_add(cursor_row as u16);
-                if cursor_screen_x < area.right() && cursor_screen_y < area.bottom() {
+                if cursor_screen_x < text_area_right && cursor_screen_y < area.bottom() {
                     frame.set_cursor(Some((cursor_screen_x, cursor_screen_y)));
                 }
             }
@@ -4477,5 +4616,52 @@ mod tests {
         let mut tiny = Frame::new(3, 2, &mut pool);
         Widget::render(&guttered, Rect::new(0, 0, 3, 2), &mut tiny);
         assert_eq!(guttered.scroll_anchor.get(), (0, 0));
+    }
+
+    #[test]
+    fn textarea_rtl_mirrors_gutter_right_aligns_text_and_inverts_mouse_clicks() {
+        use ftui_render::frame::TextDirection;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let mut ta = TextArea::new()
+            .with_text("abc\ndef")
+            .with_line_numbers(true)
+            .with_focus(true);
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(14, 2, &mut pool);
+        frame.text_direction = TextDirection::Rtl;
+        Widget::render(&ta, Rect::new(0, 0, 14, 2), &mut frame);
+
+        // Gutter width is 3 -> right edge cols 11..14, text area cols 0..11.
+        // "abc" (width 3) right-aligns to cols 8..11.
+        assert_eq!(frame.buffer.get(8, 0).unwrap().content.as_char(), Some('a'));
+        assert_eq!(
+            frame.buffer.get(10, 0).unwrap().content.as_char(),
+            Some('c')
+        );
+        assert_eq!(
+            frame.buffer.get(12, 0).unwrap().content.as_char(),
+            Some('1')
+        );
+
+        // Clicking on 'b' at x=9, y=0 places cursor at (line 0, grapheme 1).
+        let click = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            9,
+            0,
+        ));
+        assert!(ta.handle_event(&click));
+        assert_eq!((ta.cursor().line, ta.cursor().grapheme), (0, 1));
+
+        // Placeholder also right-aligns and places cursor on right edge of text area.
+        let empty = TextArea::new().with_placeholder("Type").with_focus(true);
+        let mut empty_frame = Frame::new(10, 1, &mut pool);
+        empty_frame.text_direction = TextDirection::Rtl;
+        Widget::render(&empty, Rect::new(0, 0, 10, 1), &mut empty_frame);
+        assert_eq!(
+            empty_frame.buffer.get(6, 0).unwrap().content.as_char(),
+            Some('T')
+        );
+        assert_eq!(empty_frame.cursor_position, Some((9, 0)));
     }
 }

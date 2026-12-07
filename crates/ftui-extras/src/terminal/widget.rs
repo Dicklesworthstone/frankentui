@@ -19,10 +19,12 @@
 //! | Color mismatch | Unsupported color format | Falls back to default |
 
 use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+use ftui_core::event::{MouseEvent, MouseEventKind};
 use ftui_core::geometry::Rect;
 use ftui_render::cell::{Cell as BufferCell, CellAttrs as BufferCellAttrs, PackedRgba, StyleFlags};
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Color;
+use ftui_widgets::mouse::MouseResult;
 use ftui_widgets::{StatefulWidget, Widget};
 
 use super::state::{Cell as TerminalCell, CellAttrs, Cursor, CursorShape, TerminalState};
@@ -49,6 +51,8 @@ pub struct TerminalEmulator {
     show_cursor: bool,
     /// Cursor blink state (true = visible phase).
     cursor_visible_phase: bool,
+    /// Optional hit ID for registering mouse hit regions during render.
+    hit_id: Option<HitId>,
 }
 
 impl TerminalEmulator {
@@ -58,7 +62,15 @@ impl TerminalEmulator {
         Self {
             show_cursor: true,
             cursor_visible_phase: true,
+            hit_id: None,
         }
+    }
+
+    /// Set a hit ID for mouse hit testing and scrollback routing.
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
     }
 
     /// Set whether to show the cursor.
@@ -76,12 +88,20 @@ impl TerminalEmulator {
     }
 
     /// Convert a terminal cell to a buffer cell.
-    fn convert_cell(&self, term_cell: &TerminalCell) -> BufferCell {
-        self.convert_cell_with_char(term_cell, term_cell.ch)
+    fn convert_cell(&self, term_cell: &TerminalCell, apply_styling: bool) -> BufferCell {
+        self.convert_cell_with_char(term_cell, term_cell.ch, apply_styling)
     }
 
     /// Convert a terminal cell to a buffer cell with an explicit character override.
-    fn convert_cell_with_char(&self, term_cell: &TerminalCell, ch: char) -> BufferCell {
+    fn convert_cell_with_char(
+        &self,
+        term_cell: &TerminalCell,
+        ch: char,
+        apply_styling: bool,
+    ) -> BufferCell {
+        if !apply_styling {
+            return BufferCell::from_char(ch);
+        }
         let fg = term_cell
             .fg
             .map(color_to_packed)
@@ -136,11 +156,12 @@ impl TerminalEmulator {
         term_cell: &super::state::Cell,
         buf_x: u16,
         clip_right: u16,
+        apply_styling: bool,
     ) -> BufferCell {
-        let buf_cell = self.convert_cell(term_cell);
+        let buf_cell = self.convert_cell(term_cell, apply_styling);
         let width = buf_cell.content.width();
         if width > 1 && usize::from(buf_x).saturating_add(width) > usize::from(clip_right) {
-            self.convert_cell_with_char(term_cell, ' ')
+            self.convert_cell_with_char(term_cell, ' ', apply_styling)
         } else {
             buf_cell
         }
@@ -239,6 +260,33 @@ impl TerminalEmulatorState {
         let max_scroll = self.terminal.scrollback().len();
         self.scroll_offset = self.scroll_offset.min(max_scroll);
     }
+
+    /// Handle mouse wheel events for scrollback navigation.
+    ///
+    /// Ignores events whose `hit` targets a different widget `HitId`.
+    pub fn handle_mouse(
+        &mut self,
+        event: &MouseEvent,
+        hit: Option<(HitId, HitRegion, u64)>,
+        expected_id: HitId,
+    ) -> MouseResult {
+        if let Some((id, _, _)) = hit
+            && id != expected_id
+        {
+            return MouseResult::Ignored;
+        }
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_up(3);
+                MouseResult::Scrolled
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_down(3);
+                MouseResult::Scrolled
+            }
+            _ => MouseResult::Ignored,
+        }
+    }
 }
 
 impl StatefulWidget for TerminalEmulator {
@@ -247,6 +295,15 @@ impl StatefulWidget for TerminalEmulator {
     fn render(&self, area: Rect, frame: &mut Frame, state: &mut Self::State) {
         if area.width == 0 || area.height == 0 {
             return;
+        }
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
+        let apply_styling = deg.apply_styling();
+
+        if let Some(id) = self.hit_id {
+            frame.register_hit(area, id, HitRegion::Content, 0);
         }
 
         let clip = area.intersection(&frame.buffer.current_scissor());
@@ -286,12 +343,17 @@ impl StatefulWidget for TerminalEmulator {
                                 if preceded_by_wide {
                                     continue;
                                 }
-                                let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                                let buf_cell =
+                                    self.convert_cell_with_char(term_cell, ' ', apply_styling);
                                 frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                                 continue;
                             }
-                            let buf_cell =
-                                self.convert_cell_clamped(term_cell, buf_x, clip.right());
+                            let buf_cell = self.convert_cell_clamped(
+                                term_cell,
+                                buf_x,
+                                clip.right(),
+                                apply_styling,
+                            );
                             frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                         }
                     }
@@ -323,12 +385,17 @@ impl StatefulWidget for TerminalEmulator {
                                 if preceded_by_wide {
                                     continue;
                                 }
-                                let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                                let buf_cell =
+                                    self.convert_cell_with_char(term_cell, ' ', apply_styling);
                                 frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                                 continue;
                             }
-                            let buf_cell =
-                                self.convert_cell_clamped(term_cell, buf_x, clip.right());
+                            let buf_cell = self.convert_cell_clamped(
+                                term_cell,
+                                buf_x,
+                                clip.right(),
+                                apply_styling,
+                            );
                             frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                         }
                     }
@@ -358,12 +425,17 @@ impl StatefulWidget for TerminalEmulator {
                                 if preceded_by_wide {
                                     continue;
                                 }
-                                let buf_cell = self.convert_cell_with_char(term_cell, ' ');
+                                let buf_cell =
+                                    self.convert_cell_with_char(term_cell, ' ', apply_styling);
                                 frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                                 continue;
                             }
-                            let buf_cell =
-                                self.convert_cell_clamped(term_cell, buf_x, clip.right());
+                            let buf_cell = self.convert_cell_clamped(
+                                term_cell,
+                                buf_x,
+                                clip.right(),
+                                apply_styling,
+                            );
                             frame.buffer.set_fast(buf_x, buf_y, buf_cell);
                         }
                     }
@@ -535,7 +607,7 @@ mod tests {
             bg: Some(Color::rgb(0, 0, 255)),
             attrs: CellAttrs::BOLD.with(CellAttrs::ITALIC),
         };
-        let buf_cell = widget.convert_cell(&term_cell);
+        let buf_cell = widget.convert_cell(&term_cell, true);
         assert_eq!(buf_cell.content.as_char(), Some('X'));
         assert_eq!(buf_cell.fg.r(), 255);
         assert_eq!(buf_cell.bg.b(), 255);
@@ -547,7 +619,7 @@ mod tests {
     fn test_convert_cell_default_colors_transparent() {
         let widget = TerminalEmulator::new();
         let term_cell = TerminalCell::default();
-        let buf_cell = widget.convert_cell(&term_cell);
+        let buf_cell = widget.convert_cell(&term_cell, true);
         assert_eq!(buf_cell.fg, PackedRgba::TRANSPARENT);
         assert_eq!(buf_cell.bg, PackedRgba::TRANSPARENT);
     }
@@ -644,7 +716,7 @@ mod tests {
                 .with(CellAttrs::STRIKETHROUGH)
                 .with(CellAttrs::HIDDEN),
         };
-        let buf_cell = widget.convert_cell(&term_cell);
+        let buf_cell = widget.convert_cell(&term_cell, true);
         let flags = buf_cell.attrs.flags();
         assert!(flags.contains(StyleFlags::DIM));
         assert!(flags.contains(StyleFlags::UNDERLINE));
@@ -1394,5 +1466,61 @@ mod tests {
             Some(' '),
             "wide head at right scissor edge must clear stale cell"
         );
+    }
+
+    #[test]
+    fn terminal_emulator_hit_id_mouse_scrollback_and_degradation() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let hit_id = HitId::new(123);
+        let widget = TerminalEmulator::new().hit_id(hit_id);
+        let mut state = TerminalEmulatorState::new(10, 2);
+        state.terminal_mut().put_char('A');
+        for _ in 0..5 {
+            state.terminal_mut().scroll_up(1);
+        }
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(10, 2, &mut pool);
+        StatefulWidget::render(&widget, Rect::new(0, 0, 10, 2), &mut frame, &mut state);
+        let hit = frame.hit_test(2, 1);
+        assert_eq!(hit, Some((hit_id, HitRegion::Content, 0)));
+
+        // Wheel scroll navigates scrollback and ignores foreign hits.
+        let up = MouseEvent::new(MouseEventKind::ScrollUp, 2, 1);
+        assert_eq!(
+            state.handle_mouse(&up, Some((HitId::new(999), HitRegion::Content, 0)), hit_id),
+            MouseResult::Ignored
+        );
+        assert_eq!(state.handle_mouse(&up, hit, hit_id), MouseResult::Scrolled);
+        assert!(state.scroll_offset > 0);
+        let down = MouseEvent::new(MouseEventKind::ScrollDown, 2, 1);
+        assert_eq!(
+            state.handle_mouse(&down, hit, hit_id),
+            MouseResult::Scrolled
+        );
+        assert_eq!(state.scroll_offset, 0);
+
+        // NoStyling strips fg color; Skeleton suppresses rendering.
+        state.terminal_mut().move_cursor(0, 0);
+        state.terminal_mut().pen_mut().fg = Some(Color::rgb(255, 0, 0));
+        state.terminal_mut().put_char('R');
+        let mut deg_frame = Frame::new(10, 2, &mut pool);
+        deg_frame.buffer.degradation = DegradationLevel::NoStyling;
+        StatefulWidget::render(&widget, Rect::new(0, 0, 10, 2), &mut deg_frame, &mut state);
+        assert_eq!(
+            deg_frame.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('R')
+        );
+        assert_ne!(
+            deg_frame.buffer.get(0, 0).unwrap().fg,
+            PackedRgba::rgb(255, 0, 0)
+        );
+
+        let mut skel_frame = Frame::new(10, 2, &mut pool);
+        skel_frame.buffer.degradation = DegradationLevel::Skeleton;
+        StatefulWidget::render(&widget, Rect::new(0, 0, 10, 2), &mut skel_frame, &mut state);
+        assert!(skel_frame.buffer.get(0, 0).unwrap().is_empty());
     }
 }

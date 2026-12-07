@@ -2055,10 +2055,13 @@ impl VirtualizedListState {
         }
     }
 
-    /// Handle mouse events, including scrollbar interaction.
+    /// Handle mouse events, including row clicks and scrollbar interaction.
     ///
     /// The caller must provide the hit test result and the expected hit ID for
-    /// the scrollbar.
+    /// this list. Clicking a rendered row (`HitRegion::Content`) selects it (or
+    /// returns [`MouseResult::Activated`](crate::mouse::MouseResult::Activated)
+    /// when clicking the already-selected row); scrollbar and wheel events
+    /// scroll the viewport.
     ///
     /// After a [`ListHeightMode::Variable`] render the scrollbar works in
     /// rows, as it was drawn, and `fixed_item_height` is ignored: the thumb
@@ -2077,6 +2080,25 @@ impl VirtualizedListState {
         viewport_height: u16,
         fixed_item_height: u16,
     ) -> crate::mouse::MouseResult {
+        if matches!(
+            event.kind,
+            ftui_core::event::MouseEventKind::Down(ftui_core::event::MouseButton::Left)
+        ) && let Some((id, ftui_render::frame::HitRegion::Content, data)) = hit
+            && id == scrollbar_hit_id
+        {
+            if let Ok(idx) = usize::try_from(data)
+                && idx < total_items
+            {
+                self.scrollbar_drag_anchor = None;
+                if self.selected == Some(idx) {
+                    return crate::mouse::MouseResult::Activated(idx);
+                }
+                self.selected = Some(idx);
+                return crate::mouse::MouseResult::Selected(idx);
+            }
+            return crate::mouse::MouseResult::Ignored;
+        }
+
         if let Some(heights) = self.heights.as_ref()
             && heights.len() == total_items
             && total_items > 0
@@ -2337,12 +2359,25 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
             return;
         }
 
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
+        let base_style = if deg.apply_styling() {
+            self.style
+        } else {
+            Style::default()
+        };
+
         // Clear the full owned viewport so empty renders and shorter rows do
         // not leak prior buffer content.
-        clear_text_area(frame, area, self.style);
+        clear_text_area(frame, area, base_style);
 
         let total_items = self.items.len();
         if total_items == 0 {
+            if let Some(id) = self.hit_id {
+                frame.register_hit(area, id, ftui_render::frame::HitRegion::Content, u64::MAX);
+            }
             if frame.a11y_enabled() {
                 let bounds = area.intersection(&frame.buffer.current_scissor());
                 if !bounds.is_empty() {
@@ -2390,11 +2425,27 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
         let items_per_viewport = area.height.div_ceil(fixed_h) as usize;
         let fully_visible_items = (area.height / fixed_h) as usize;
         let needs_scrollbar = self.show_scrollbar && total_items > fully_visible_items;
+        let rtl = frame.text_direction.is_rtl();
         let content_width = if needs_scrollbar {
             area.width.saturating_sub(1)
         } else {
             area.width
         };
+        let content_x = if needs_scrollbar && rtl {
+            area.x.saturating_add(1)
+        } else {
+            area.x
+        };
+        if let Some(id) = self.hit_id
+            && content_width > 0
+        {
+            frame.register_hit(
+                Rect::new(content_x, area.y, content_width, area.height),
+                id,
+                ftui_render::frame::HitRegion::Content,
+                u64::MAX,
+            );
+        }
 
         // Ensure selection is within bounds
         if let Some(selected) = state.selected
@@ -2524,15 +2575,21 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
                 .saturating_sub(skip_rows)
                 .min(area.bottom().saturating_sub(y));
 
-            if visible_height == 0 {
+            if visible_height == 0 || content_width == 0 {
                 continue;
             }
 
-            let row_area = Rect::new(area.x, y, content_width, visible_height);
+            let row_area = Rect::new(content_x, y, content_width, visible_height);
 
             let is_selected = state.selected == Some(idx);
 
-            let row_style = if is_selected {
+            let row_style = if !deg.apply_styling() {
+                if is_selected && !self.highlight_style.is_empty() {
+                    Style::new().reverse()
+                } else {
+                    Style::default()
+                }
+            } else if is_selected {
                 self.highlight_style.merge(&self.style)
             } else {
                 self.style
@@ -2542,10 +2599,19 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
             // Render the item
             self.items[idx].render(row_area, frame, is_selected, skip_rows);
 
+            let logical_idx = self.items[idx].accessible_index(idx);
+            if let Some(id) = self.hit_id {
+                frame.register_hit(
+                    row_area,
+                    id,
+                    ftui_render::frame::HitRegion::Content,
+                    logical_idx as u64,
+                );
+            }
+
             if let Some(parent_id) = a11y_list_id {
                 let item_bounds = row_area.intersection(&frame.buffer.current_scissor());
                 if !item_bounds.is_empty() {
-                    let logical_idx = self.items[idx].accessible_index(idx);
                     let label = self.items[idx]
                         .accessible_label()
                         .map(|s| s.trim().to_string())
@@ -2566,7 +2632,11 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
 
         // Render scrollbar
         if needs_scrollbar {
-            let scrollbar_area = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
+            let scrollbar_area = if rtl {
+                Rect::new(area.x, area.y, 1, area.height)
+            } else {
+                Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
+            };
 
             let mut scrollbar_state =
                 ScrollbarState::new(total_items, state.scroll_offset, fully_visible_items.max(1));
@@ -2575,7 +2645,12 @@ impl<T: RenderItem> StatefulWidget for VirtualizedList<'_, T> {
             scrollbar_state.drag_anchor = state.scrollbar_drag_anchor;
             scrollbar_state.track_layout = state.scrollbar_track_layout;
 
-            let mut scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
+            let orientation = if rtl {
+                ScrollbarOrientation::VerticalLeft
+            } else {
+                ScrollbarOrientation::VerticalRight
+            };
+            let mut scrollbar = Scrollbar::new(orientation);
             if let Some(id) = self.hit_id {
                 scrollbar = scrollbar.hit_id(id);
             }
@@ -2724,13 +2799,30 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
         heights.refresh_category_predictions();
         state.visible_count = visible;
 
+        let deg = frame.buffer.degradation;
         let total_height = heights.total_height_exact();
         let needs_scrollbar = self.show_scrollbar && total_height > u64::from(viewport);
+        let rtl = frame.text_direction.is_rtl();
         let content_width = if needs_scrollbar {
             area.width.saturating_sub(1)
         } else {
             area.width
         };
+        let content_x = if needs_scrollbar && rtl {
+            area.x.saturating_add(1)
+        } else {
+            area.x
+        };
+        if let Some(id) = self.hit_id
+            && content_width > 0
+        {
+            frame.register_hit(
+                Rect::new(content_x, area.y, content_width, area.height),
+                id,
+                ftui_render::frame::HitRegion::Content,
+                u64::MAX,
+            );
+        }
 
         let a11y_list_id = if frame.a11y_enabled() {
             let bounds = area.intersection(&frame.buffer.current_scissor());
@@ -2773,22 +2865,37 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
                 break;
             }
             let row_h = heights.get(idx).min(viewport - y);
-            if row_h == 0 {
+            if row_h == 0 || content_width == 0 {
+                y = y.saturating_add(row_h);
                 continue;
             }
-            let row_area = Rect::new(area.x, area.y.saturating_add(y), content_width, row_h);
+            let row_area = Rect::new(content_x, area.y.saturating_add(y), content_width, row_h);
             let is_selected = state.selected == Some(idx);
-            let row_style = if is_selected {
+            let row_style = if !deg.apply_styling() {
+                if is_selected && !self.highlight_style.is_empty() {
+                    Style::new().reverse()
+                } else {
+                    Style::default()
+                }
+            } else if is_selected {
                 self.highlight_style.merge(&self.style)
             } else {
                 self.style
             };
             clear_text_area(frame, row_area, row_style);
             self.items[idx].render(row_area, frame, is_selected, 0);
+            let logical_idx = self.items[idx].accessible_index(idx);
+            if let Some(id) = self.hit_id {
+                frame.register_hit(
+                    row_area,
+                    id,
+                    ftui_render::frame::HitRegion::Content,
+                    logical_idx as u64,
+                );
+            }
             if let Some(parent_id) = a11y_list_id {
                 let item_bounds = row_area.intersection(&frame.buffer.current_scissor());
                 if !item_bounds.is_empty() {
-                    let logical_idx = self.items[idx].accessible_index(idx);
                     let label = self.items[idx]
                         .accessible_label()
                         .map(|s| s.trim().to_string())
@@ -2809,7 +2916,11 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
         }
 
         if needs_scrollbar {
-            let scrollbar_area = Rect::new(area.right().saturating_sub(1), area.y, 1, area.height);
+            let scrollbar_area = if rtl {
+                Rect::new(area.x, area.y, 1, area.height)
+            } else {
+                Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
+            };
             let mut scrollbar_state = scrollbar_state_for_rows(
                 total_height,
                 heights.offset_of_item_exact(state.scroll_offset),
@@ -2818,7 +2929,12 @@ impl<T: RenderItem> VirtualizedList<'_, T> {
             );
             scrollbar_state.drag_anchor = state.scrollbar_drag_anchor;
             scrollbar_state.track_layout = state.scrollbar_track_layout;
-            let mut scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
+            let orientation = if rtl {
+                ScrollbarOrientation::VerticalLeft
+            } else {
+                ScrollbarOrientation::VerticalRight
+            };
+            let mut scrollbar = Scrollbar::new(orientation);
             if let Some(id) = self.hit_id {
                 scrollbar = scrollbar.hit_id(id);
             }
@@ -6266,5 +6382,103 @@ mod tests {
         let mut fh = VariableHeightsFenwick::new(4, 1).with_predictor(PredictorConfig::default());
         fh.set_in_category(0, 3, usize::MAX);
         assert_eq!(fh.get(0), 3);
+    }
+
+    #[test]
+    fn virtualized_list_row_click_hit_testing_and_rtl_scrollbar_and_degradation() {
+        use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::frame::{HitId, HitRegion, TextDirection};
+
+        let items: Vec<String> = (0..10).map(|i| format!("Row {i}")).collect();
+        let hit_id = HitId::new(901);
+
+        // Fixed-height row hit registration + click-to-select + click-to-activate.
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(12, 4, &mut pool);
+        let mut state = VirtualizedListState::new();
+        let list = VirtualizedList::new(&items)
+            .fixed_height(1)
+            .hit_id(hit_id)
+            .style(Style::new().fg(PackedRgba::rgb(10, 20, 30)))
+            .highlight_style(Style::new().bg(PackedRgba::rgb(40, 50, 60)));
+        StatefulWidget::render(&list, Rect::new(0, 0, 12, 4), &mut frame, &mut state);
+
+        let hit = frame.hit_test(2, 2);
+        assert_eq!(hit, Some((hit_id, HitRegion::Content, 2)));
+        let click = MouseEvent::new(MouseEventKind::Down(MouseButton::Left), 2, 2);
+        assert_eq!(
+            state.handle_mouse(&click, hit, hit_id, items.len(), 4, 1),
+            crate::mouse::MouseResult::Selected(2)
+        );
+        assert_eq!(state.selected(), Some(2));
+        assert_eq!(
+            state.handle_mouse(&click, hit, hit_id, items.len(), 4, 1),
+            crate::mouse::MouseResult::Activated(2)
+        );
+
+        // Variable-height RTL mirrors scrollbar to x=0 and shifts rows right by 1.
+        let mut rtl_frame = Frame::with_hit_grid(12, 4, &mut pool);
+        rtl_frame.text_direction = TextDirection::Rtl;
+        let mut var_state = VirtualizedListState::variable(1);
+        let var_list = VirtualizedList::new(&items)
+            .variable_heights()
+            .hit_id(hit_id);
+        StatefulWidget::render(
+            &var_list,
+            Rect::new(0, 0, 12, 4),
+            &mut rtl_frame,
+            &mut var_state,
+        );
+        assert_eq!(
+            rtl_frame.hit_test(0, 1).map(|(id, r, _)| (id, r)),
+            Some((hit_id, HitRegion::Scrollbar)),
+            "RTL scrollbar must live on the left edge (x=0)"
+        );
+        assert_eq!(
+            rtl_frame.hit_test(1, 1),
+            Some((hit_id, HitRegion::Content, 1)),
+            "RTL row content must start at x=1 right of the scrollbar"
+        );
+        assert_eq!(
+            rtl_frame.buffer.get(1, 1).unwrap().content.as_char(),
+            Some('R')
+        );
+
+        // DegradationLevel::NoStyling strips custom colors; Skeleton suppresses rendering.
+        let mut deg_frame = Frame::new(12, 4, &mut pool);
+        deg_frame.buffer.degradation = DegradationLevel::NoStyling;
+        let mut deg_state = VirtualizedListState::new();
+        deg_state.select(Some(1));
+        StatefulWidget::render(
+            &list,
+            Rect::new(0, 0, 12, 4),
+            &mut deg_frame,
+            &mut deg_state,
+        );
+        assert_ne!(
+            deg_frame.buffer.get(0, 0).unwrap().fg,
+            PackedRgba::rgb(10, 20, 30)
+        );
+        assert!(
+            deg_frame
+                .buffer
+                .get(0, 1)
+                .unwrap()
+                .attrs
+                .has_flag(ftui_render::cell::StyleFlags::REVERSE),
+            "selected row should retain reverse emphasis under NoStyling"
+        );
+
+        let mut skel_frame = Frame::new(12, 4, &mut pool);
+        skel_frame.buffer.degradation = DegradationLevel::Skeleton;
+        StatefulWidget::render(
+            &list,
+            Rect::new(0, 0, 12, 4),
+            &mut skel_frame,
+            &mut deg_state,
+        );
+        assert!(skel_frame.buffer.get(0, 0).unwrap().is_empty());
     }
 }

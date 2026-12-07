@@ -89,8 +89,10 @@ filepicker = [
   "dep:ftui-render",
   "dep:ftui-style",
   "dep:ftui-text",
+  "dep:ftui-widgets",
 ]
 traceback = [
+  "dep:ftui-a11y",
   "dep:ftui-core",
   "dep:ftui-render",
   "dep:ftui-style",

@@ -414,16 +414,37 @@ impl Spotlight {
             return;
         }
 
+        let apply_styling = frame.buffer.degradation.apply_styling();
+
         // Fill panel background
         for y in panel_rect.y..panel_rect.bottom() {
             for x in panel_rect.x..panel_rect.right() {
                 if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    cell.bg = self.config.panel_bg;
-                    cell.fg = self.config.panel_fg;
+                    if apply_styling {
+                        cell.bg = self.config.panel_bg;
+                        cell.fg = self.config.panel_fg;
+                    }
                     cell.content = CellContent::from_char(' ');
                 }
             }
         }
+
+        let plain = Style::default();
+        let title_style = if apply_styling {
+            &self.config.title_style
+        } else {
+            &plain
+        };
+        let content_style = if apply_styling {
+            &self.config.content_style
+        } else {
+            &plain
+        };
+        let hint_style = if apply_styling {
+            &self.config.hint_style
+        } else {
+            &plain
+        };
 
         let padding = self.config.panel_padding;
         let inner_width = (width as usize).saturating_sub(padding as usize * 2);
@@ -440,7 +461,7 @@ impl Spotlight {
                 panel_rect.x + padding,
                 row,
                 line,
-                &self.config.title_style,
+                title_style,
                 inner_width,
             );
             row += 1;
@@ -459,7 +480,7 @@ impl Spotlight {
                     panel_rect.x + padding,
                     row,
                     line,
-                    &self.config.content_style,
+                    content_style,
                     inner_width,
                 );
                 row += 1;
@@ -475,7 +496,7 @@ impl Spotlight {
                 panel_rect.x + padding,
                 row,
                 progress,
-                &self.config.hint_style,
+                hint_style,
                 inner_width,
             );
             row += 1;
@@ -491,7 +512,7 @@ impl Spotlight {
                 panel_rect.x + padding,
                 row,
                 hints,
-                &self.config.hint_style,
+                hint_style,
                 inner_width,
             );
         }
@@ -601,9 +622,15 @@ impl Widget for Spotlight {
         if area.is_empty() {
             return;
         }
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
 
-        // First render the overlay
-        self.render_overlay(frame, area);
+        // First render the overlay (skip alpha dimming under NoStyling+)
+        if deg.apply_styling() {
+            self.render_overlay(frame, area);
+        }
 
         // Then render the info panel
         self.render_panel(frame, area);
@@ -1151,5 +1178,31 @@ mod tests {
             .expect("Spotlight should emit Dialog node");
         let desc = dialog.description.as_deref().unwrap_or("");
         assert!(desc.contains("Press Ctrl+P") && desc.contains("Step 1 of 3"));
+    }
+
+    #[test]
+    fn spotlight_respects_degradation_levels() {
+        use ftui_render::budget::DegradationLevel;
+
+        let spotlight = Spotlight::new()
+            .target(Rect::new(10, 5, 4, 1))
+            .title("Tour")
+            .content("Step body");
+        let area = Rect::new(0, 0, 50, 16);
+        let mut pool = GraphemePool::new();
+
+        // NoStyling skips backdrop dimming while still rendering panel text.
+        let mut nostyle = Frame::new(50, 16, &mut pool);
+        let original_bg = nostyle.buffer.get(0, 0).unwrap().bg;
+        nostyle.buffer.degradation = DegradationLevel::NoStyling;
+        spotlight.render(area, &mut nostyle);
+        assert_eq!(nostyle.buffer.get(0, 0).unwrap().bg, original_bg);
+
+        // Skeleton suppresses spotlight completely.
+        let mut skel = Frame::new(50, 16, &mut pool);
+        skel.buffer.degradation = DegradationLevel::Skeleton;
+        spotlight.render(area, &mut skel);
+        let panel = spotlight.panel_bounds(area);
+        assert!(skel.buffer.get(panel.x, panel.y).unwrap().is_empty());
     }
 }

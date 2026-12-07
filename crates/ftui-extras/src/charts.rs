@@ -34,6 +34,9 @@ use crate::canvas::{Mode, Painter};
 /// Bar characters for sparkline/vertical-bar rendering (9 levels: empty through full).
 const BAR_CHARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
+/// ASCII fallback bar characters for `DegradationLevel::SimpleBorders` and below.
+const ASCII_BAR_CHARS: [char; 9] = [' ', '.', '_', '-', '=', '+', '*', '#', '@'];
+
 /// Linearly interpolate between two colors.
 fn lerp_color(a: PackedRgba, b: PackedRgba, t: f64) -> PackedRgba {
     let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) } as f32;
@@ -173,6 +176,17 @@ impl Widget for Sparkline<'_> {
             return;
         }
 
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
+        let apply_styling = deg.apply_styling();
+        let bar_chars = if deg.use_unicode_borders() {
+            &BAR_CHARS
+        } else {
+            &ASCII_BAR_CHARS
+        };
+
         let Some((min, max)) = self.compute_bounds() else {
             return;
         };
@@ -197,16 +211,17 @@ impl Widget for Sparkline<'_> {
 
             // Map to bar character (0 = space, 8 = full block).
             let bar_idx = (normalized * 8.0).round().min(8.0) as usize;
-            let ch = BAR_CHARS[bar_idx];
+            let ch = bar_chars[bar_idx];
             if ch == ' ' {
                 continue;
             }
 
             let mut cell = Cell::from_char(ch);
-            style_cell(&mut cell, self.style);
-
-            if let (Some(low), Some(high)) = (self.low_color, self.high_color) {
-                cell.fg = lerp_color(low, high, normalized);
+            if apply_styling {
+                style_cell(&mut cell, self.style);
+                if let (Some(low), Some(high)) = (self.low_color, self.high_color) {
+                    cell.fg = lerp_color(low, high, normalized);
+                }
             }
 
             frame.buffer.set_fast(x, y, cell);
@@ -407,6 +422,9 @@ impl Widget for BarChart<'_> {
         if area.is_empty() || self.groups.is_empty() {
             return;
         }
+        if !frame.buffer.degradation.render_content() {
+            return;
+        }
 
         let max_val = self.compute_max();
         if !max_val.is_finite() || max_val <= 0.0 {
@@ -460,6 +478,15 @@ impl BarChart<'_> {
             return false;
         }
 
+        let deg = frame.buffer.degradation;
+        let apply_styling = deg.apply_styling();
+        let unicode = deg.use_unicode_borders();
+        let full_char = if unicode { '█' } else { '#' };
+        let bar_chars = if unicode {
+            &BAR_CHARS
+        } else {
+            &ASCII_BAR_CHARS
+        };
         let label_y = area.bottom().saturating_sub(1);
         // Cursors saturate: bars summing past u16::MAX overflowed, a debug
         // panic, and in release wrapped back to draw over the first bars. A
@@ -506,8 +533,10 @@ impl BarChart<'_> {
                             for dx in 0..self.bar_width {
                                 let x = x_cursor.saturating_add(dx);
                                 if x < area.right() {
-                                    let mut cell = Cell::from_char('█');
-                                    cell.fg = color;
+                                    let mut cell = Cell::from_char(full_char);
+                                    if apply_styling {
+                                        cell.fg = color;
+                                    }
                                     frame.buffer.set_fast(x, y, cell);
                                 }
                             }
@@ -518,12 +547,14 @@ impl BarChart<'_> {
                             && let Some(y) = base_y.checked_sub(full)
                             && y >= area.y
                         {
-                            let ch = BAR_CHARS[frac_idx];
+                            let ch = bar_chars[frac_idx];
                             for dx in 0..self.bar_width {
                                 let x = x_cursor.saturating_add(dx);
                                 if x < area.right() {
                                     let mut cell = Cell::from_char(ch);
-                                    cell.fg = color;
+                                    if apply_styling {
+                                        cell.fg = color;
+                                    }
                                     frame.buffer.set_fast(x, y, cell);
                                 }
                             }
@@ -566,8 +597,10 @@ impl BarChart<'_> {
                             for dx in 0..self.bar_width {
                                 let x = x_cursor.saturating_add(dx);
                                 if x < area.right() {
-                                    let mut cell = Cell::from_char('█');
-                                    cell.fg = color;
+                                    let mut cell = Cell::from_char(full_char);
+                                    if apply_styling {
+                                        cell.fg = color;
+                                    }
                                     frame.buffer.set_fast(x, y, cell);
                                 }
                             }
@@ -608,7 +641,9 @@ impl BarChart<'_> {
 
                     if !content.is_empty() {
                         let mut cell = Cell::new(content);
-                        style_cell(&mut cell, self.style);
+                        if apply_styling {
+                            style_cell(&mut cell, self.style);
+                        }
                         frame.buffer.set_fast(label_x, label_y, cell);
                     }
                     x_off += gw;
@@ -637,6 +672,13 @@ impl BarChart<'_> {
             return false;
         }
 
+        let deg = frame.buffer.degradation;
+        let apply_styling = deg.apply_styling();
+        let full_char = if deg.use_unicode_borders() {
+            '█'
+        } else {
+            '#'
+        };
         // Saturating, as in the vertical layout above.
         let mut y_cursor = area.y;
 
@@ -674,8 +716,10 @@ impl BarChart<'_> {
                             for dx in 0..bar_len {
                                 let x = area.x.saturating_add(label_width).saturating_add(dx);
                                 if x < area.right() {
-                                    let mut cell = Cell::from_char('█');
-                                    cell.fg = color;
+                                    let mut cell = Cell::from_char(full_char);
+                                    if apply_styling {
+                                        cell.fg = color;
+                                    }
                                     frame.buffer.set_fast(x, y, cell);
                                 }
                             }
@@ -714,8 +758,10 @@ impl BarChart<'_> {
                                     .saturating_add(prev_cols)
                                     .saturating_add(dx);
                                 if x < area.right() {
-                                    let mut cell = Cell::from_char('█');
-                                    cell.fg = color;
+                                    let mut cell = Cell::from_char(full_char);
+                                    if apply_styling {
+                                        cell.fg = color;
+                                    }
                                     frame.buffer.set_fast(x, y, cell);
                                 }
                             }
@@ -750,7 +796,9 @@ impl BarChart<'_> {
                         };
                         if !content.is_empty() {
                             let mut cell = Cell::new(content);
-                            style_cell(&mut cell, self.style);
+                            if apply_styling {
+                                style_cell(&mut cell, self.style);
+                            }
                             frame
                                 .buffer
                                 .set_fast(area.x.saturating_add(x_off), ly, cell);
@@ -897,6 +945,12 @@ impl Widget for LineChart<'_> {
         if area.is_empty() || self.series.is_empty() {
             return;
         }
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
+        let apply_styling = deg.apply_styling();
+        let unicode = deg.use_unicode_borders();
 
         // Reserve space for axes.
         let y_axis_width: u16 = if self.y_labels.is_empty() {
@@ -979,6 +1033,11 @@ impl Widget for LineChart<'_> {
 
             // Draw lines between consecutive finite points, and a dot for any
             // isolated finite point (single-point series or flanked by NaN/inf).
+            let series_color = if apply_styling {
+                Some(series.color)
+            } else {
+                None
+            };
             for (idx, &pt) in series.data.iter().enumerate() {
                 if !is_finite(pt) {
                     continue;
@@ -988,10 +1047,14 @@ impl Widget for LineChart<'_> {
                 if next_finite {
                     let (x0, y0) = to_px(pt.0, pt.1);
                     let (x1, y1) = to_px(series.data[idx + 1].0, series.data[idx + 1].1);
-                    painter.line_colored(x0, y0, x1, y1, Some(series.color));
+                    painter.line_colored(x0, y0, x1, y1, series_color);
                 } else if !prev_finite {
                     let (px, py) = to_px(pt.0, pt.1);
-                    painter.point_colored(px, py, series.color);
+                    if let Some(color) = series_color {
+                        painter.point_colored(px, py, color);
+                    } else {
+                        painter.point(px, py);
+                    }
                 }
             }
 
@@ -1004,26 +1067,46 @@ impl Widget for LineChart<'_> {
                     let (px, py) = to_px(x, y);
                     for d in -1..=1 {
                         if let Some(mx) = px.checked_add(d) {
-                            painter.point_colored(mx, py, series.color);
+                            if let Some(color) = series_color {
+                                painter.point_colored(mx, py, color);
+                            } else {
+                                painter.point(mx, py);
+                            }
                         }
                         if let Some(my) = py.checked_add(d) {
-                            painter.point_colored(px, my, series.color);
+                            if let Some(color) = series_color {
+                                painter.point_colored(px, my, color);
+                            } else {
+                                painter.point(px, my);
+                            }
                         }
                     }
                 }
             }
         }
 
-        let canvas = crate::canvas::Canvas::from_painter(&painter).style(self.style);
+        let axis_style = if apply_styling {
+            self.style
+        } else {
+            Style::default()
+        };
+        let canvas = crate::canvas::Canvas::from_painter(&painter).style(axis_style);
         canvas.render(chart_area, frame);
 
         // Y axis line.
+        let (y_axis_ch, x_axis_ch, corner_ch, legend_ch) = if unicode {
+            ('│', '─', '└', '■')
+        } else {
+            ('|', '-', '+', '*')
+        };
         let axis_x = chart_area.x.saturating_sub(1);
         let has_y_axis = y_axis_width > 0 && axis_x >= area.x && axis_x < chart_area.x;
         if has_y_axis {
             for y in chart_area.y..chart_area.bottom() {
-                let mut cell = Cell::from_char('│');
-                style_cell(&mut cell, self.style);
+                let mut cell = Cell::from_char(y_axis_ch);
+                if apply_styling {
+                    style_cell(&mut cell, self.style);
+                }
                 frame.buffer.set_fast(axis_x, y, cell);
             }
         }
@@ -1032,14 +1115,18 @@ impl Widget for LineChart<'_> {
         let axis_y = chart_area.bottom();
         if axis_y < area.bottom() {
             for x in chart_area.x..chart_area.right() {
-                let mut cell = Cell::from_char('─');
-                style_cell(&mut cell, self.style);
+                let mut cell = Cell::from_char(x_axis_ch);
+                if apply_styling {
+                    style_cell(&mut cell, self.style);
+                }
                 frame.buffer.set_fast(x, axis_y, cell);
             }
             // Corner.
             if has_y_axis {
-                let mut cell = Cell::from_char('└');
-                style_cell(&mut cell, self.style);
+                let mut cell = Cell::from_char(corner_ch);
+                if apply_styling {
+                    style_cell(&mut cell, self.style);
+                }
                 frame.buffer.set_fast(axis_x, axis_y, cell);
             }
         }
@@ -1079,7 +1166,9 @@ impl Widget for LineChart<'_> {
                         continue;
                     };
                     let mut cell = Cell::new(content);
-                    style_cell(&mut cell, self.style);
+                    if apply_styling {
+                        style_cell(&mut cell, self.style);
+                    }
                     frame.buffer.set_fast(start_x.saturating_add(col), y, cell);
                     col = col.saturating_add(u16::try_from(g_width).unwrap_or(u16::MAX));
                 }
@@ -1122,7 +1211,9 @@ impl Widget for LineChart<'_> {
                         continue;
                     };
                     let mut cell = Cell::new(content);
-                    style_cell(&mut cell, self.style);
+                    if apply_styling {
+                        style_cell(&mut cell, self.style);
+                    }
                     frame.buffer.set_fast(lx, text_y, cell);
                     col = col.saturating_add(u16::try_from(g_width).unwrap_or(u16::MAX));
                 }
@@ -1150,8 +1241,10 @@ impl Widget for LineChart<'_> {
                 if y >= chart_area.bottom() || legend_x >= chart_area.right() {
                     break;
                 }
-                let mut marker = Cell::from_char('■');
-                marker.fg = series.color;
+                let mut marker = Cell::from_char(legend_ch);
+                if apply_styling {
+                    marker.fg = series.color;
+                }
                 frame.buffer.set_fast(legend_x, y, marker);
 
                 let mut col = 0u16;
@@ -1174,7 +1267,9 @@ impl Widget for LineChart<'_> {
                         continue;
                     };
                     let mut cell = Cell::new(content);
-                    style_cell(&mut cell, self.style);
+                    if apply_styling {
+                        style_cell(&mut cell, self.style);
+                    }
                     frame.buffer.set_fast(x, y, cell);
                     col = col.saturating_add(u16::try_from(g_width).unwrap_or(u16::MAX));
                 }
@@ -2300,5 +2395,68 @@ mod tests {
         // Area ends at right() == 5; column 5 belongs to the neighbor and must stay untouched.
         chart.render(Rect::new(0, 0, 5, 5), &mut frame);
         assert_eq!(frame.buffer.get(5, 4).unwrap().content.as_char(), Some('X'));
+    }
+
+    #[test]
+    fn charts_respect_degradation_levels() {
+        use ftui_render::budget::DegradationLevel;
+
+        let mut pool = GraphemePool::new();
+
+        // Sparkline: SimpleBorders uses ASCII '@', NoStyling strips color, Skeleton skips.
+        let sp = Sparkline::new(&[1.0, 2.0]).style(Style::new().fg(PackedRgba::rgb(10, 200, 30)));
+        let mut sp_frame = Frame::new(4, 1, &mut pool);
+        sp_frame.buffer.degradation = DegradationLevel::SimpleBorders;
+        sp.render(Rect::new(0, 0, 4, 1), &mut sp_frame);
+        assert_eq!(
+            sp_frame.buffer.get(1, 0).unwrap().content.as_char(),
+            Some('@')
+        );
+
+        let mut sp_nostyle = Frame::new(4, 1, &mut pool);
+        sp_nostyle.buffer.degradation = DegradationLevel::NoStyling;
+        sp.render(Rect::new(0, 0, 4, 1), &mut sp_nostyle);
+        assert_ne!(
+            sp_nostyle.buffer.get(1, 0).unwrap().fg,
+            PackedRgba::rgb(10, 200, 30)
+        );
+
+        let mut sp_skel = Frame::new(4, 1, &mut pool);
+        sp_skel.buffer.degradation = DegradationLevel::Skeleton;
+        sp.render(Rect::new(0, 0, 4, 1), &mut sp_skel);
+        assert!(sp_skel.buffer.get(0, 0).unwrap().is_empty());
+
+        // BarChart: SimpleBorders uses ASCII '#'.
+        let bc = BarChart::new(vec![BarGroup::new("A", vec![10.0])]);
+        let mut bc_frame = Frame::new(10, 5, &mut pool);
+        bc_frame.buffer.degradation = DegradationLevel::SimpleBorders;
+        bc.render(Rect::new(0, 0, 10, 5), &mut bc_frame);
+        assert_eq!(
+            bc_frame.buffer.get(0, 3).unwrap().content.as_char(),
+            Some('#')
+        );
+
+        // LineChart: SimpleBorders uses ASCII '|'/'-'/'+' axes.
+        let lc = LineChart::new(vec![Series::new(
+            "s",
+            &[(0.0, 0.0), (1.0, 1.0)],
+            PackedRgba::rgb(255, 0, 0),
+        )])
+        .legend(true);
+        let mut lc_frame = Frame::new(12, 6, &mut pool);
+        lc_frame.buffer.degradation = DegradationLevel::SimpleBorders;
+        lc.render(Rect::new(0, 0, 12, 6), &mut lc_frame);
+        assert_eq!(
+            lc_frame.buffer.get(0, 0).unwrap().content.as_char(),
+            Some('|')
+        );
+        assert_eq!(
+            lc_frame.buffer.get(0, 5).unwrap().content.as_char(),
+            Some('+')
+        );
+        assert_eq!(
+            lc_frame.buffer.get(1, 5).unwrap().content.as_char(),
+            Some('-')
+        );
     }
 }

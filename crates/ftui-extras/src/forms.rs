@@ -1246,11 +1246,24 @@ impl StatefulWidget for Form {
             return;
         }
 
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            state.last_area = Rect::default();
+            state.field_rects.clear();
+            return;
+        }
+        let apply_styling = deg.apply_styling();
+
         state.last_area = area;
         state.field_rects.clear();
 
         // Apply base style
-        set_style_area(&mut frame.buffer, area, self.style);
+        let base_style = if apply_styling {
+            self.style
+        } else {
+            Style::default()
+        };
+        set_style_area(&mut frame.buffer, area, base_style);
 
         let is_rtl = frame.text_direction.is_rtl();
         let label_w = self.effective_label_width().min(area.width);
@@ -1349,7 +1362,13 @@ impl StatefulWidget for Form {
             if row_start >= state.scroll {
                 let y = area.y.saturating_add((row_start - state.scroll) as u16);
 
-                let label_style = if is_disabled {
+                let label_style = if !apply_styling {
+                    if is_focused && !is_disabled {
+                        Style::new().reverse()
+                    } else {
+                        Style::default()
+                    }
+                } else if is_disabled {
                     self.disabled_style
                 } else if has_error {
                     self.error_style
@@ -1359,6 +1378,11 @@ impl StatefulWidget for Form {
                     self.success_style
                 } else {
                     self.label_style
+                };
+                let required_style = if apply_styling {
+                    self.required_style
+                } else {
+                    Style::default()
                 };
 
                 let label = field.label();
@@ -1382,7 +1406,7 @@ impl StatefulWidget for Form {
                         draw_str(frame, sep_x, y, " :", label_style, sep_w);
                     }
                     if can_show_required {
-                        draw_str(frame, text_start, y, "* ", self.required_style, 2);
+                        draw_str(frame, text_start, y, "* ", required_style, 2);
                         draw_str(
                             frame,
                             text_start.saturating_add(2),
@@ -1403,7 +1427,7 @@ impl StatefulWidget for Form {
                             star_x,
                             y,
                             " *",
-                            self.required_style,
+                            required_style,
                             label_space.saturating_sub(label_width),
                         );
                     }
@@ -1417,7 +1441,13 @@ impl StatefulWidget for Form {
                 }
 
                 // Draw field value
-                let field_style = if is_disabled {
+                let field_style = if !apply_styling {
+                    if is_focused && !is_disabled {
+                        Style::new().reverse()
+                    } else {
+                        Style::default()
+                    }
+                } else if is_disabled {
                     self.disabled_style
                 } else if has_error {
                     self.error_style
@@ -1428,7 +1458,9 @@ impl StatefulWidget for Form {
                 } else {
                     self.style
                 };
-                let placeholder_style = if is_disabled {
+                let placeholder_style = if !apply_styling {
+                    Style::default()
+                } else if is_disabled {
                     self.disabled_style
                 } else if has_error {
                     self.error_style
@@ -1669,6 +1701,7 @@ pub struct ConfirmDialog {
     no_label: String,
     style: Style,
     selected_style: Style,
+    hit_id: Option<HitId>,
 }
 
 impl ConfirmDialog {
@@ -1680,6 +1713,7 @@ impl ConfirmDialog {
             no_label: "No".to_string(),
             style: Style::default(),
             selected_style: Style::default(),
+            hit_id: None,
         }
     }
 
@@ -1704,6 +1738,13 @@ impl ConfirmDialog {
         self.selected_style = style;
         self
     }
+
+    /// Set a hit ID for registering button hit regions (`data = 1` for Yes, `0` for No).
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
+    }
 }
 
 /// State for ConfirmDialog.
@@ -1713,6 +1754,10 @@ pub struct ConfirmDialogState {
     pub selected_yes: bool,
     /// Whether a choice has been made.
     pub confirmed: Option<bool>,
+    /// Last rendered "Yes" button rectangle (for mouse click hit testing).
+    yes_rect: Rect,
+    /// Last rendered "No" button rectangle (for mouse click hit testing).
+    no_rect: Rect,
 }
 
 impl ConfirmDialogState {
@@ -1721,12 +1766,32 @@ impl ConfirmDialogState {
         if self.confirmed.is_some() {
             return false;
         }
-        if let Event::Key(key) = event
-            && (key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat)
-        {
-            return self.handle_key(key);
+        match event {
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
+            {
+                self.handle_key(key)
+            }
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                x,
+                y,
+                ..
+            }) => {
+                if !self.yes_rect.is_empty() && self.yes_rect.contains(*x, *y) {
+                    self.selected_yes = true;
+                    self.confirmed = Some(true);
+                    return true;
+                }
+                if !self.no_rect.is_empty() && self.no_rect.contains(*x, *y) {
+                    self.selected_yes = false;
+                    self.confirmed = Some(false);
+                    return true;
+                }
+                false
+            }
+            _ => false,
         }
-        false
     }
 
     fn handle_key(&mut self, key: &KeyEvent) -> bool {
@@ -1772,14 +1837,49 @@ impl StatefulWidget for ConfirmDialog {
 
     fn render(&self, area: Rect, frame: &mut Frame, state: &mut Self::State) {
         if area.is_empty() {
+            state.yes_rect = Rect::default();
+            state.no_rect = Rect::default();
             return;
         }
 
-        set_style_area(&mut frame.buffer, area, self.style);
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            state.yes_rect = Rect::default();
+            state.no_rect = Rect::default();
+            return;
+        }
+
+        let apply_styling = deg.apply_styling();
+        let base_style = if apply_styling {
+            self.style
+        } else {
+            Style::default()
+        };
+        let sel_style = if apply_styling {
+            self.selected_style
+        } else {
+            Style::new().reverse()
+        };
+        let is_rtl = frame.text_direction.is_rtl();
+
+        set_style_area(&mut frame.buffer, area, base_style);
 
         // Draw message on first row(s)
         let msg_y = area.y;
-        draw_str(frame, area.x, msg_y, &self.message, self.style, area.width);
+        let msg_x = if is_rtl {
+            let msg_w = display_width(&self.message).min(area.width as usize) as u16;
+            area.right().saturating_sub(msg_w)
+        } else {
+            area.x
+        };
+        draw_str(
+            frame,
+            msg_x,
+            msg_y,
+            &self.message,
+            base_style,
+            area.right().saturating_sub(msg_x),
+        );
 
         // Draw buttons on last row
         let btn_y = if area.height > 1 {
@@ -1789,14 +1889,14 @@ impl StatefulWidget for ConfirmDialog {
         };
 
         let yes_style = if state.selected_yes {
-            self.selected_style
+            sel_style
         } else {
-            self.style
+            base_style
         };
         let no_style = if state.selected_yes {
-            self.style
+            base_style
         } else {
-            self.selected_style
+            sel_style
         };
 
         let yes_str = format!("[ {} ]", self.yes_label);
@@ -1809,15 +1909,28 @@ impl StatefulWidget for ConfirmDialog {
                 .x
                 .saturating_add(area.width.saturating_sub(total_btn_width as u16) / 2);
 
-            let yes_width = area.right().saturating_sub(start_x);
-            draw_str(frame, start_x, btn_y, &yes_str, yes_style, yes_width);
-            let no_x = start_x.saturating_add(yes_w as u16).saturating_add(2);
-            let no_width = area.right().saturating_sub(no_x);
-            draw_str(frame, no_x, btn_y, &no_str, no_style, no_width);
-            (
-                Rect::new(start_x, btn_y, (yes_w as u16).min(yes_width), 1),
-                Rect::new(no_x, btn_y, (no_w as u16).min(no_width), 1),
-            )
+            if is_rtl {
+                // RTL mirrors button order: [ No ] on the left, [ Yes ] on the right.
+                let no_width = area.right().saturating_sub(start_x);
+                draw_str(frame, start_x, btn_y, &no_str, no_style, no_width);
+                let yes_x = start_x.saturating_add(no_w as u16).saturating_add(2);
+                let yes_width = area.right().saturating_sub(yes_x);
+                draw_str(frame, yes_x, btn_y, &yes_str, yes_style, yes_width);
+                (
+                    Rect::new(yes_x, btn_y, (yes_w as u16).min(yes_width), 1),
+                    Rect::new(start_x, btn_y, (no_w as u16).min(no_width), 1),
+                )
+            } else {
+                let yes_width = area.right().saturating_sub(start_x);
+                draw_str(frame, start_x, btn_y, &yes_str, yes_style, yes_width);
+                let no_x = start_x.saturating_add(yes_w as u16).saturating_add(2);
+                let no_width = area.right().saturating_sub(no_x);
+                draw_str(frame, no_x, btn_y, &no_str, no_style, no_width);
+                (
+                    Rect::new(start_x, btn_y, (yes_w as u16).min(yes_width), 1),
+                    Rect::new(no_x, btn_y, (no_w as u16).min(no_width), 1),
+                )
+            }
         } else {
             // Under severe width pressure, keep the selected action visible
             // instead of letting it fall completely outside the dialog area.
@@ -1845,6 +1958,17 @@ impl StatefulWidget for ConfirmDialog {
                 (Rect::new(area.x, btn_y, 0, 0), sel_rect)
             }
         };
+
+        state.yes_rect = yes_rect;
+        state.no_rect = no_rect;
+        if let Some(id) = self.hit_id {
+            if !yes_rect.is_empty() {
+                frame.register_hit(yes_rect, id, HitRegion::Button, 1);
+            }
+            if !no_rect.is_empty() {
+                frame.register_hit(no_rect, id, HitRegion::Button, 0);
+            }
+        }
 
         if frame.a11y_enabled() {
             let scissor = frame.buffer.current_scissor();
@@ -3902,6 +4026,7 @@ mod tests {
         let mut state = ConfirmDialogState {
             selected_yes: true,
             confirmed: None,
+            ..Default::default()
         };
         let mut pool = GraphemePool::new();
         let mut frame = Frame::new(40, 3, &mut pool);
@@ -4045,5 +4170,64 @@ mod tests {
         ));
         assert!(!state.handle_event(&mut form, &stale_click));
         assert_eq!(state.focused, 0);
+    }
+
+    #[test]
+    fn confirm_dialog_mouse_rtl_and_form_degradation() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::frame::TextDirection;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let hit_id = HitId::new(55);
+        let dlg = ConfirmDialog::new("Delete?")
+            .style(Style::new().fg(PackedRgba::rgb(10, 20, 30)))
+            .selected_style(Style::new().fg(PackedRgba::rgb(200, 100, 50)))
+            .hit_id(hit_id);
+        let area = Rect::new(0, 0, 24, 3);
+        let mut pool = GraphemePool::new();
+
+        // RTL mirrors [ No ] to the left and [ Yes ] to the right; clicking [ Yes ] confirms true.
+        let mut rtl_frame = Frame::with_hit_grid(24, 3, &mut pool);
+        rtl_frame.set_text_direction(TextDirection::Rtl);
+        let mut state = ConfirmDialogState::default();
+        StatefulWidget::render(&dlg, area, &mut rtl_frame, &mut state);
+        assert!(
+            state.yes_rect.x > state.no_rect.x,
+            "RTL ConfirmDialog must render Yes to the right of No"
+        );
+        assert_eq!(
+            rtl_frame.hit_test(state.yes_rect.x, state.yes_rect.y),
+            Some((hit_id, HitRegion::Button, 1))
+        );
+        assert_eq!(
+            rtl_frame.hit_test(state.no_rect.x, state.no_rect.y),
+            Some((hit_id, HitRegion::Button, 0))
+        );
+        let click_yes = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            state.yes_rect.x,
+            state.yes_rect.y,
+        ));
+        assert!(state.handle_event(&click_yes));
+        assert_eq!(state.confirmed, Some(true));
+
+        // NoStyling strips custom colors on both ConfirmDialog and Form; Skeleton skips render.
+        let mut deg_frame = Frame::new(24, 3, &mut pool);
+        deg_frame.buffer.degradation = DegradationLevel::NoStyling;
+        let mut deg_state = ConfirmDialogState::default();
+        StatefulWidget::render(&dlg, area, &mut deg_frame, &mut deg_state);
+        assert_ne!(
+            deg_frame.buffer.get(0, 0).unwrap().fg,
+            PackedRgba::rgb(10, 20, 30)
+        );
+
+        let form = Form::new(vec![FormField::text("User")])
+            .style(Style::new().fg(PackedRgba::rgb(12, 34, 56)));
+        let mut skel_frame = Frame::new(24, 3, &mut pool);
+        skel_frame.buffer.degradation = DegradationLevel::Skeleton;
+        let mut fstate = FormState::default();
+        StatefulWidget::render(&form, area, &mut skel_frame, &mut fstate);
+        assert!(skel_frame.buffer.get(0, 0).unwrap().is_empty());
     }
 }

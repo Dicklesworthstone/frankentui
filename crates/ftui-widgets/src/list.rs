@@ -918,6 +918,13 @@ impl<'a> StatefulWidget for List<'a> {
         #[cfg(feature = "tracing")]
         let _render_guard = render_span.enter();
 
+        let deg = frame.buffer.degradation;
+        let base_style = if deg.apply_styling() {
+            self.style
+        } else {
+            Style::default()
+        };
+
         let list_area = match &self.block {
             Some(block) => {
                 let inner = block.inner(area);
@@ -929,10 +936,14 @@ impl<'a> StatefulWidget for List<'a> {
 
         let mut rendered_visible_items = 0usize;
 
+        if !deg.render_content() {
+            return;
+        }
+
         if !list_area.is_empty() {
             // Clear the owned list area so shorter rows and empty states do not
             // leak stale content from prior renders.
-            clear_text_area(frame, list_area, self.style);
+            clear_text_area(frame, list_area, base_style);
 
             if self.items.is_empty() {
                 state.selected = None;
@@ -952,7 +963,7 @@ impl<'a> StatefulWidget for List<'a> {
                     msg_x,
                     list_area.y,
                     msg,
-                    self.style,
+                    base_style,
                     list_area.right(),
                 );
             } else {
@@ -985,7 +996,7 @@ impl<'a> StatefulWidget for List<'a> {
                         msg_x,
                         list_area.y,
                         msg,
-                        self.style,
+                        base_style,
                         list_area.right(),
                     );
                 } else {
@@ -1034,14 +1045,23 @@ impl<'a> StatefulWidget for List<'a> {
 
                         // Determine style: merge highlight on top of item style so
                         // unset highlight properties inherit from the item.
-                        let mut item_style = if is_hovered {
-                            self.hover_style.merge(&item.style)
+                        let item_style = if !deg.apply_styling() {
+                            if is_selected {
+                                Style::new().reverse()
+                            } else {
+                                Style::default()
+                            }
                         } else {
-                            item.style
+                            let mut style = if is_hovered {
+                                self.hover_style.merge(&item.style)
+                            } else {
+                                item.style
+                            };
+                            if is_selected {
+                                style = self.highlight_style.merge(&style);
+                            }
+                            style
                         };
-                        if is_selected {
-                            item_style = self.highlight_style.merge(&item_style);
-                        }
 
                         // Apply item background style to the whole row
                         let row_area = Rect::new(list_area.x, y, list_area.width, 1);
@@ -1081,9 +1101,13 @@ impl<'a> StatefulWidget for List<'a> {
                                     .saturating_sub(line_w.min(avail) as u16)
                                     .max(list_area.x);
                                 for span in line.spans() {
-                                    let span_style = match span.style {
-                                        Some(s) => s.merge(&item_style),
-                                        None => item_style,
+                                    let span_style = if deg.apply_styling() {
+                                        match span.style {
+                                            Some(s) => s.merge(&item_style),
+                                            None => item_style,
+                                        }
+                                    } else {
+                                        item_style
                                     };
                                     x = draw_text_span_with_link(
                                         frame,
@@ -1120,9 +1144,13 @@ impl<'a> StatefulWidget for List<'a> {
                             // Note: List items are currently single-line for simplicity in v1
                             if let Some(line) = item.content.lines().first() {
                                 for span in line.spans() {
-                                    let span_style = match span.style {
-                                        Some(s) => s.merge(&item_style),
-                                        None => item_style,
+                                    let span_style = if deg.apply_styling() {
+                                        match span.style {
+                                            Some(s) => s.merge(&item_style),
+                                            None => item_style,
+                                        }
+                                    } else {
+                                        item_style
                                     };
                                     x = draw_text_span_with_link(
                                         frame,
@@ -1148,19 +1176,27 @@ impl<'a> StatefulWidget for List<'a> {
                         rendered_visible_items = rendered_visible_items.saturating_add(1);
                     }
 
-                    if filtered_indices.len() > list_height && list_area.width > 0 {
+                    if deg.render_decorative()
+                        && filtered_indices.len() > list_height
+                        && list_area.width > 0
+                    {
                         let indicator_x = if frame.text_direction.is_rtl() {
                             list_area.x
                         } else {
                             list_area.right().saturating_sub(1)
+                        };
+                        let (up_arrow, down_arrow) = if deg.use_unicode_borders() {
+                            ("↑", "↓")
+                        } else {
+                            ("^", "v")
                         };
                         if state.offset > 0 {
                             draw_text_span(
                                 frame,
                                 indicator_x,
                                 list_area.y,
-                                "↑",
-                                self.style,
+                                up_arrow,
+                                base_style,
                                 list_area.right(),
                             );
                         }
@@ -1169,8 +1205,8 @@ impl<'a> StatefulWidget for List<'a> {
                                 frame,
                                 indicator_x,
                                 list_area.bottom().saturating_sub(1),
-                                "↓",
-                                self.style,
+                                down_arrow,
+                                base_style,
                                 list_area.right(),
                             );
                         }
@@ -3094,5 +3130,82 @@ mod tests {
         max_state.select(Some(usize::MAX));
         max_state.select_next(10);
         assert_eq!(max_state.selected(), Some(9));
+    }
+
+    #[test]
+    fn list_respects_degradation_levels() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::cell::PackedRgba;
+
+        let items = vec![
+            ListItem::new("Alpha").style(Style::new().fg(PackedRgba::rgb(255, 0, 0))),
+            ListItem::new("Beta"),
+            ListItem::new("Gamma"),
+            ListItem::new("Delta"),
+        ];
+        let list = List::new(items)
+            .style(Style::new().fg(PackedRgba::rgb(10, 20, 30)))
+            .highlight_style(Style::new().bg(PackedRgba::rgb(40, 50, 60)));
+
+        let mut pool = GraphemePool::new();
+
+        // SimpleBorders uses ASCII scroll arrows ('^' / 'v').
+        let mut simple_frame = Frame::new(10, 2, &mut pool);
+        simple_frame.buffer.degradation = DegradationLevel::SimpleBorders;
+        let mut state = ListState {
+            offset: 1,
+            scroll_into_view_requested: false,
+            ..Default::default()
+        };
+        state.select(Some(1));
+        state.scroll_into_view_requested = false;
+        StatefulWidget::render(&list, Rect::new(0, 0, 10, 2), &mut simple_frame, &mut state);
+        assert_eq!(
+            simple_frame.buffer.get(9, 0).unwrap().content.as_char(),
+            Some('^')
+        );
+        assert_eq!(
+            simple_frame.buffer.get(9, 1).unwrap().content.as_char(),
+            Some('v')
+        );
+
+        // NoStyling strips custom colors while keeping reverse highlight on selected row.
+        let mut nostyle_frame = Frame::new(10, 2, &mut pool);
+        nostyle_frame.buffer.degradation = DegradationLevel::NoStyling;
+        let mut state2 = ListState::default();
+        state2.select(Some(0));
+        StatefulWidget::render(
+            &list,
+            Rect::new(0, 0, 10, 2),
+            &mut nostyle_frame,
+            &mut state2,
+        );
+        assert_ne!(
+            nostyle_frame.buffer.get(0, 0).unwrap().fg,
+            PackedRgba::rgb(255, 0, 0)
+        );
+        assert!(
+            nostyle_frame
+                .buffer
+                .get(0, 0)
+                .unwrap()
+                .attrs
+                .has_flag(ftui_render::cell::StyleFlags::REVERSE)
+        );
+
+        // EssentialOnly omits decorative scroll arrows.
+        let mut ess_frame = Frame::new(10, 2, &mut pool);
+        ess_frame.buffer.degradation = DegradationLevel::EssentialOnly;
+        StatefulWidget::render(&list, Rect::new(0, 0, 10, 2), &mut ess_frame, &mut state);
+        assert_eq!(
+            ess_frame.buffer.get(9, 0).unwrap().content.as_char(),
+            Some(' ')
+        );
+
+        // Skeleton suppresses list content.
+        let mut skel_frame = Frame::new(10, 2, &mut pool);
+        skel_frame.buffer.degradation = DegradationLevel::Skeleton;
+        StatefulWidget::render(&list, Rect::new(0, 0, 10, 2), &mut skel_frame, &mut state2);
+        assert!(skel_frame.buffer.get(0, 0).unwrap().is_empty());
     }
 }

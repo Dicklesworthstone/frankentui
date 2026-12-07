@@ -301,6 +301,10 @@ impl Widget for Tooltip {
         if size.width == 0 || size.height == 0 || area.is_empty() {
             return;
         }
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
 
         let bounds = self.bounds(area);
         if bounds.is_empty() || bounds.width < 2 || bounds.height < 2 {
@@ -308,7 +312,12 @@ impl Widget for Tooltip {
         }
 
         // Apply background style to entire tooltip area
-        apply_style_to_area(&mut frame.buffer, bounds, &self.config.style);
+        let style = if deg.apply_styling() {
+            &self.config.style
+        } else {
+            &Style::default()
+        };
+        apply_style_to_area(&mut frame.buffer, bounds, style);
 
         // Render content with padding
         let lines = self.wrap_content();
@@ -1387,5 +1396,36 @@ mod tests {
             .find(|n| n.role == A11yRole::Label && n.live_region == Some(LiveRegion::Polite))
             .expect("Tooltip should emit polite live Label");
         assert_eq!(node.name.as_deref(), Some("Toggle help overlay (?)"));
+    }
+
+    #[test]
+    fn tooltip_respects_degradation_levels() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let tooltip = Tooltip::new("Help tip")
+            .for_widget(Rect::new(2, 0, 6, 1))
+            .config(TooltipConfig::default().style(Style::new().bg(PackedRgba::rgb(50, 60, 70))));
+        let mut pool = GraphemePool::new();
+
+        let mut nostyle = Frame::new(40, 8, &mut pool);
+        nostyle.buffer.degradation = DegradationLevel::NoStyling;
+        tooltip.render(Rect::new(0, 0, 40, 8), &mut nostyle);
+        let bounds = tooltip.bounds(Rect::new(0, 0, 40, 8));
+        assert_ne!(
+            nostyle.buffer.get(bounds.x, bounds.y).unwrap().bg,
+            PackedRgba::rgb(50, 60, 70)
+        );
+
+        let mut skel = Frame::new(40, 8, &mut pool);
+        skel.buffer.degradation = DegradationLevel::Skeleton;
+        tooltip.render(Rect::new(0, 0, 40, 8), &mut skel);
+        assert!(
+            skel.buffer
+                .get(bounds.x + 1, bounds.y + 1)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

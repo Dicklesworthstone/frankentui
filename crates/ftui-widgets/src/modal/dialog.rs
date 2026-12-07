@@ -705,6 +705,11 @@ impl Dialog {
         state: &DialogState,
         a11y_parent: Option<u64>,
     ) {
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
+
         // The border title is already the dialog's accessible name. Render
         // this decorative Block without a second Group/name in the tree.
         // Restore the borrowed builder even if rendering unwinds.
@@ -746,14 +751,12 @@ impl Dialog {
 
         // Message
         if !self.message.is_empty() && y < inner.bottom() {
-            self.draw_centered_text(
-                frame,
-                inner.x,
-                y,
-                inner.width,
-                &self.message,
-                self.config.message_style,
-            );
+            let msg_style = if deg.apply_styling() {
+                self.config.message_style
+            } else {
+                Style::default()
+            };
+            self.draw_centered_text(frame, inner.x, y, inner.width, &self.message, msg_style);
             y = y.saturating_add(1);
         }
 
@@ -798,7 +801,11 @@ impl Dialog {
     ) {
         // Draw input background
         let input_area = Rect::new(x.saturating_add(1), y, width.saturating_sub(2), 1);
-        let input_style = self.config.input_style;
+        let input_style = if frame.buffer.degradation.apply_styling() {
+            self.config.input_style
+        } else {
+            Style::default()
+        };
         set_style_area(&mut frame.buffer, input_area, input_style);
 
         if let Some(hit_id) = self.hit_id
@@ -834,24 +841,62 @@ impl Dialog {
             &state.input_value
         };
 
-        draw_text_span(
-            frame,
-            input_area.x,
-            y,
-            display_text,
-            input_style,
-            input_area.right(),
-        );
-
-        // Draw cursor if focused
-        if state.input_focused {
+        if frame.text_direction.is_rtl() {
             let input_width = display_width(state.input_value.as_str());
-            let cursor_x = input_area
-                .x
-                .saturating_add(input_width.min(input_area.width as usize) as u16);
-            if cursor_x < input_area.right() {
-                frame.cursor_position = Some((cursor_x, y));
-                frame.cursor_visible = true;
+            if !state.input_value.is_empty() {
+                let draw_x = if input_width <= input_area.width as usize {
+                    input_area.right().saturating_sub(input_width as u16)
+                } else {
+                    input_area.x
+                };
+                draw_text_span(
+                    frame,
+                    draw_x,
+                    y,
+                    display_text,
+                    input_style,
+                    input_area.right(),
+                );
+                if state.input_focused && !input_area.is_empty() {
+                    let cursor_x = draw_x.saturating_sub(1).max(input_area.x);
+                    frame.cursor_position = Some((cursor_x, y));
+                    frame.cursor_visible = true;
+                }
+            } else {
+                draw_text_span(
+                    frame,
+                    input_area.x,
+                    y,
+                    display_text,
+                    input_style,
+                    input_area.right(),
+                );
+                if state.input_focused && !input_area.is_empty() {
+                    let cursor_x = input_area.right().saturating_sub(1);
+                    frame.cursor_position = Some((cursor_x, y));
+                    frame.cursor_visible = true;
+                }
+            }
+        } else {
+            draw_text_span(
+                frame,
+                input_area.x,
+                y,
+                display_text,
+                input_style,
+                input_area.right(),
+            );
+
+            // Draw cursor if focused
+            if state.input_focused {
+                let input_width = display_width(state.input_value.as_str());
+                let cursor_x = input_area
+                    .x
+                    .saturating_add(input_width.min(input_area.width as usize) as u16);
+                if cursor_x < input_area.right() {
+                    frame.cursor_position = Some((cursor_x, y));
+                    frame.cursor_visible = true;
+                }
             }
         }
     }
@@ -869,6 +914,9 @@ impl Dialog {
             return;
         }
 
+        let apply_styling = frame.buffer.degradation.apply_styling();
+        let rtl = frame.text_direction.is_rtl();
+
         // Calculate total button width
         let total_width: usize = self
             .buttons
@@ -878,8 +926,10 @@ impl Dialog {
             + self.buttons.len().saturating_sub(1) * 2; // Spacing between buttons
 
         // Center the buttons
-        let start_x = x + (width as usize - total_width.min(width as usize)) as u16 / 2;
+        let span_width = total_width.min(width as usize) as u16;
+        let start_x = x + (width - span_width) / 2;
         let mut bx = start_x;
+        let mut rtl_right = start_x.saturating_add(span_width);
 
         for (i, button) in self.buttons.iter().enumerate() {
             // Input owns focus in a prompt even if public state contains a
@@ -888,32 +938,58 @@ impl Dialog {
                 && state.focused_button == Some(i);
 
             // Select style
-            let mut style = if is_focused {
-                self.config.focused_button_style
-            } else if button.primary {
-                self.config.primary_button_style
-            } else {
-                self.config.button_style
-            };
-            if is_focused {
-                let has_reverse = style
-                    .attrs
-                    .is_some_and(|attrs| attrs.contains(StyleFlags::REVERSE));
-                if !has_reverse {
-                    style = style.reverse();
+            let style = if !apply_styling {
+                if is_focused {
+                    Style::new().reverse()
+                } else {
+                    Style::default()
                 }
-            }
+            } else {
+                let mut s = if is_focused {
+                    self.config.focused_button_style
+                } else if button.primary {
+                    self.config.primary_button_style
+                } else {
+                    self.config.button_style
+                };
+                if is_focused {
+                    let has_reverse = s
+                        .attrs
+                        .is_some_and(|attrs| attrs.contains(StyleFlags::REVERSE));
+                    if !has_reverse {
+                        s = s.reverse();
+                    }
+                }
+                s
+            };
 
             // Draw button: [ label ]
             let btn_text = format!("[ {} ]", button.label);
             let btn_width = display_width(btn_text.as_str());
-            draw_text_span(frame, bx, y, &btn_text, style, x.saturating_add(width));
+            let btn_w_u16 = u16::try_from(btn_width).unwrap_or(u16::MAX);
+
+            let (draw_x, clip_right, btn_area_width) = if rtl {
+                if rtl_right <= x {
+                    break;
+                }
+                let available = rtl_right.saturating_sub(x);
+                let area_w = btn_w_u16.min(available);
+                let left_x = rtl_right.saturating_sub(area_w);
+                rtl_right = left_x.saturating_sub(2);
+                (left_x, left_x.saturating_add(area_w), area_w)
+            } else {
+                let max_btn_width = width.saturating_sub(bx.saturating_sub(x));
+                let area_w = btn_width.min(max_btn_width as usize) as u16;
+                let left_x = bx;
+                bx = bx.saturating_add(btn_w_u16).saturating_add(2);
+                (left_x, x.saturating_add(width), area_w)
+            };
+
+            draw_text_span(frame, draw_x, y, &btn_text, style, clip_right);
 
             // Share the same bounds between hit testing and accessibility.
-            let max_btn_width = width.saturating_sub(bx.saturating_sub(x));
-            let btn_area_width = btn_width.min(max_btn_width as usize) as u16;
             if btn_area_width > 0 {
-                let btn_area = Rect::new(bx, y, btn_area_width, 1);
+                let btn_area = Rect::new(draw_x, y, btn_area_width, 1);
                 if let Some(hit_id) = self.hit_id {
                     frame.register_hit(btn_area, hit_id, DIALOG_HIT_BUTTON, i as u64);
                 }
@@ -943,10 +1019,6 @@ impl Dialog {
                     }
                 }
             }
-
-            bx = bx
-                .saturating_add(u16::try_from(btn_width).unwrap_or(u16::MAX))
-                .saturating_add(2); // Button + spacing
         }
     }
 
@@ -2388,5 +2460,91 @@ mod tests {
         let enter = Event::Key(KeyEvent::new(KeyCode::Enter));
         let res = dialog.handle_event(&enter, &mut state, None);
         assert_eq!(res, Some(DialogResult::Input("Alice".to_string())));
+    }
+
+    #[test]
+    fn dialog_rtl_mirrors_buttons_and_input_while_preserving_hit_indices_and_degradation() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::frame::TextDirection;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let hit_id = HitId::new(88);
+        let dialog = Dialog::prompt("Title", "Enter value")
+            .hit_id(hit_id)
+            .focused_button_style(Style::new().fg(PackedRgba::rgb(10, 200, 10)));
+        let mut state = DialogState::new();
+        state.input_value = "Hi".to_string();
+        state.input_focused = true;
+
+        let mut pool = GraphemePool::new();
+        let mut rtl_frame = Frame::with_hit_grid(50, 16, &mut pool);
+        rtl_frame.text_direction = TextDirection::Rtl;
+        StatefulWidget::render(&dialog, Rect::new(0, 0, 50, 16), &mut rtl_frame, &mut state);
+
+        // Find button hit coordinates for button 0 ("OK") and button 1 ("Cancel").
+        let mut ok_x = None;
+        let mut cancel_x = None;
+        for y in 0..16 {
+            for x in 0..50 {
+                if let Some((id, region, data)) = rtl_frame.hit_test(x, y)
+                    && id == hit_id
+                    && region == DIALOG_HIT_BUTTON
+                {
+                    if data == 0 && ok_x.is_none() {
+                        ok_x = Some(x);
+                    } else if data == 1 && cancel_x.is_none() {
+                        cancel_x = Some(x);
+                    }
+                }
+            }
+        }
+        let (ok_x, cancel_x) = (
+            ok_x.expect("OK button hit"),
+            cancel_x.expect("Cancel button hit"),
+        );
+        assert!(
+            ok_x > cancel_x,
+            "in RTL, logical button 0 (OK at x={ok_x}) must render to the right of button 1 (Cancel at x={cancel_x})"
+        );
+        // RTL prompt input cursor sits to the left of right-aligned text.
+        assert!(rtl_frame.cursor_visible);
+        let (cx, _) = rtl_frame.cursor_position.expect("cursor position set");
+        assert!(
+            cx > 25,
+            "RTL right-aligned short input cursor should be on the right half (x={cx})"
+        );
+
+        // NoStyling strips custom colors while keeping REVERSE on focused button.
+        let mut deg_frame = Frame::with_hit_grid(50, 16, &mut pool);
+        deg_frame.buffer.degradation = DegradationLevel::NoStyling;
+        let mut btn_state = DialogState::new();
+        btn_state.input_focused = false;
+        btn_state.focused_button = Some(0);
+        StatefulWidget::render(
+            &dialog,
+            Rect::new(0, 0, 50, 16),
+            &mut deg_frame,
+            &mut btn_state,
+        );
+        let mut found_focused = false;
+        for y in 0..16 {
+            for x in 0..50 {
+                if deg_frame.hit_test(x, y) == Some((hit_id, DIALOG_HIT_BUTTON, 0)) {
+                    let cell = deg_frame.buffer.get(x, y).unwrap();
+                    assert_ne!(cell.fg, PackedRgba::rgb(10, 200, 10));
+                    assert!(cell.attrs.has_flag(ftui_render::cell::StyleFlags::REVERSE));
+                    found_focused = true;
+                    break;
+                }
+            }
+            if found_focused {
+                break;
+            }
+        }
+        assert!(
+            found_focused,
+            "focused button must be present under NoStyling"
+        );
     }
 }

@@ -20,11 +20,13 @@
 //! ```
 
 use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
 use ftui_core::geometry::Rect;
 use ftui_render::cell::{Cell, CellContent};
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_text::{display_width, grapheme_width, graphemes};
+use ftui_widgets::mouse::MouseResult;
 
 /// The kind of a file entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -160,6 +162,8 @@ pub struct FilePicker {
     focused: bool,
     /// Optional stable accessibility identity for this picker.
     accessibility_id: Option<u64>,
+    /// Optional hit ID for mouse row selection and wheel scrolling.
+    hit_id: Option<HitId>,
 }
 
 impl Default for FilePicker {
@@ -183,9 +187,70 @@ impl FilePicker {
             visible_height: 20,
             focused: false,
             accessibility_id: None,
+            hit_id: None,
         };
         picker.rebuild_filter();
         picker
+    }
+
+    /// Builder for a hit ID enabling row click and scroll mouse hit testing.
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
+    }
+
+    /// Set or clear the hit ID for mouse hit testing.
+    pub fn set_hit_id(&mut self, id: Option<HitId>) {
+        self.hit_id = id;
+    }
+
+    /// Handle a mouse event for this file picker.
+    ///
+    /// - Left-click on a rendered entry selects it (or returns
+    ///   [`MouseResult::Activated`] when clicking the already-selected entry).
+    /// - Wheel scroll moves selection up/down (ignoring foreign widget hits).
+    pub fn handle_mouse(
+        &mut self,
+        event: &MouseEvent,
+        hit: Option<(HitId, HitRegion, u64)>,
+    ) -> MouseResult {
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let (Some(expected), Some((id, HitRegion::Content, data))) = (self.hit_id, hit)
+                    && id == expected
+                    && let Ok(idx) = usize::try_from(data)
+                    && idx < self.filtered_indices.len()
+                {
+                    if self.selected == idx {
+                        return MouseResult::Activated(idx);
+                    }
+                    self.selected = idx;
+                    self.ensure_visible();
+                    return MouseResult::Selected(idx);
+                }
+                MouseResult::Ignored
+            }
+            MouseEventKind::ScrollUp => {
+                if let (Some(expected), Some((id, _, _))) = (self.hit_id, hit)
+                    && id != expected
+                {
+                    return MouseResult::Ignored;
+                }
+                self.move_up();
+                MouseResult::Scrolled
+            }
+            MouseEventKind::ScrollDown => {
+                if let (Some(expected), Some((id, _, _))) = (self.hit_id, hit)
+                    && id != expected
+                {
+                    return MouseResult::Ignored;
+                }
+                self.move_down();
+                MouseResult::Scrolled
+            }
+            _ => MouseResult::Ignored,
+        }
     }
 
     /// Set the current path for display.
@@ -434,11 +499,31 @@ impl FilePicker {
             return;
         }
 
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
+        let apply_styling = deg.apply_styling();
+        let rtl = frame.text_direction.is_rtl();
+
+        if let Some(id) = self.hit_id {
+            frame.register_hit(area, id, HitRegion::Content, u64::MAX);
+        }
+
         let width = area.width as usize;
 
         // First line: current path
         let path_display = truncate_str(&self.current_path, width);
-        draw_line(frame, area.x, area.y, &path_display, self.style.path, width);
+        let path_style = if apply_styling {
+            self.style.path
+        } else {
+            Style::default()
+        };
+        if rtl {
+            draw_line_rtl(frame, area.x, area.y, &path_display, path_style, width);
+        } else {
+            draw_line(frame, area.x, area.y, &path_display, path_style, width);
+        }
 
         // Remaining lines: entries
         let entry_area_height = (area.height as usize).saturating_sub(1);
@@ -466,7 +551,13 @@ impl FilePicker {
                 let display = format!("{prefix}{name}");
                 let display = truncate_str(&display, width);
 
-                let style = if is_selected {
+                let style = if !apply_styling {
+                    if is_selected {
+                        Style::new().reverse()
+                    } else {
+                        Style::default()
+                    }
+                } else if is_selected {
                     self.style.selected
                 } else {
                     match entry.kind {
@@ -476,7 +567,20 @@ impl FilePicker {
                     }
                 };
 
-                draw_line(frame, area.x, y, &display, style, width);
+                if rtl {
+                    draw_line_rtl(frame, area.x, y, &display, style, width);
+                } else {
+                    draw_line(frame, area.x, y, &display, style, width);
+                }
+
+                if let Some(id) = self.hit_id {
+                    frame.register_hit(
+                        Rect::new(area.x, y, area.width, 1),
+                        id,
+                        HitRegion::Content,
+                        idx as u64,
+                    );
+                }
             }
         }
     }
@@ -544,6 +648,51 @@ fn draw_line(frame: &mut Frame, x: u16, y: u16, text: &str, style: Style, width:
         col += w;
     }
     // Fill remaining with spaces
+    while col < width {
+        let cell_x = x.saturating_add(col as u16);
+        let mut cell = Cell::from_char(' ');
+        apply_style(&mut cell, style);
+        frame.buffer.set_fast(cell_x, y, cell);
+        col += 1;
+    }
+}
+
+/// Right-align a single line of text within `width` columns for RTL layout.
+fn draw_line_rtl(frame: &mut Frame, x: u16, y: u16, text: &str, style: Style, width: usize) {
+    let text_w = text_width(text).min(width);
+    let pad = width.saturating_sub(text_w);
+    for col in 0..pad {
+        let cell_x = x.saturating_add(col as u16);
+        let mut cell = Cell::from_char(' ');
+        apply_style(&mut cell, style);
+        frame.buffer.set_fast(cell_x, y, cell);
+    }
+    let mut col = pad;
+    for grapheme in graphemes(text) {
+        if col >= width {
+            break;
+        }
+        let w = grapheme_width(grapheme);
+        if w == 0 {
+            continue;
+        }
+        if col.saturating_add(w) > width {
+            break;
+        }
+        let content = if w > 1 || grapheme.chars().count() > 1 {
+            let id = frame.intern_with_width(grapheme, w.min(u8::MAX as usize) as u8);
+            CellContent::from_grapheme(id)
+        } else if let Some(c) = grapheme.chars().next() {
+            CellContent::from_char(c)
+        } else {
+            continue;
+        };
+        let cell_x = x.saturating_add(col as u16);
+        let mut cell = Cell::new(content);
+        apply_style(&mut cell, style);
+        frame.buffer.set_fast(cell_x, y, cell);
+        col += w;
+    }
     while col < width {
         let cell_x = x.saturating_add(col as u16);
         let mut cell = Cell::from_char(' ');
@@ -1209,5 +1358,68 @@ mod tests {
         assert!(!filter.matches(&FileEntry::new("rs", FileKind::File)));
         assert!(!filter.matches(&FileEntry::new(".rs", FileKind::File)));
         assert!(!filter.matches(&FileEntry::new("Makefile", FileKind::File)));
+    }
+
+    #[test]
+    fn filepicker_hit_testing_mouse_rtl_and_degradation() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::frame::TextDirection;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let hit_id = HitId::new(404);
+        let mut picker = FilePicker::new(sample_entries()).hit_id(hit_id);
+        picker.set_path("/tmp");
+        picker.set_style(FilePickerStyle {
+            path: Style::new().fg(PackedRgba::rgb(10, 20, 30)),
+            ..FilePickerStyle::default()
+        });
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(20, 6, &mut pool);
+        picker.render(Rect::new(0, 0, 20, 6), &mut frame);
+
+        // Row y=2 is filtered entry index 1; click selects, second click activates.
+        let hit = frame.hit_test(3, 2);
+        assert_eq!(hit, Some((hit_id, HitRegion::Content, 1)));
+        let click = MouseEvent::new(MouseEventKind::Down(MouseButton::Left), 3, 2);
+        assert_eq!(picker.handle_mouse(&click, hit), MouseResult::Selected(1));
+        assert_eq!(picker.selected_index(), 1);
+        assert_eq!(picker.handle_mouse(&click, hit), MouseResult::Activated(1));
+
+        // Wheel scroll moves selection and ignores foreign widget hits.
+        let wheel_up = MouseEvent::new(MouseEventKind::ScrollUp, 3, 2);
+        assert_eq!(
+            picker.handle_mouse(&wheel_up, Some((HitId::new(999), HitRegion::Content, 0))),
+            MouseResult::Ignored
+        );
+        assert_eq!(picker.handle_mouse(&wheel_up, hit), MouseResult::Scrolled);
+        assert_eq!(picker.selected_index(), 0);
+
+        // RTL right-aligns path "/tmp" to cols 16..20.
+        let mut rtl_frame = Frame::new(20, 6, &mut pool);
+        rtl_frame.set_text_direction(TextDirection::Rtl);
+        picker.render(Rect::new(0, 0, 20, 6), &mut rtl_frame);
+        assert_eq!(
+            rtl_frame.buffer.get(16, 0).unwrap().content.as_char(),
+            Some('/')
+        );
+        assert_eq!(
+            rtl_frame.buffer.get(19, 0).unwrap().content.as_char(),
+            Some('p')
+        );
+
+        // NoStyling strips path color; Skeleton suppresses rendering.
+        let mut deg_frame = Frame::new(20, 6, &mut pool);
+        deg_frame.buffer.degradation = DegradationLevel::NoStyling;
+        picker.render(Rect::new(0, 0, 20, 6), &mut deg_frame);
+        assert_ne!(
+            deg_frame.buffer.get(0, 0).unwrap().fg,
+            PackedRgba::rgb(10, 20, 30)
+        );
+        let mut skel_frame = Frame::new(20, 6, &mut pool);
+        skel_frame.buffer.degradation = DegradationLevel::Skeleton;
+        picker.render(Rect::new(0, 0, 20, 6), &mut skel_frame);
+        assert!(skel_frame.buffer.get(0, 0).unwrap().is_empty());
     }
 }

@@ -39,7 +39,7 @@
 #![forbid(unsafe_code)]
 
 use ftui_layout::Rect;
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 
 /// Where to place the popover relative to the anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +97,8 @@ pub struct Popover {
     pub gap: u16,
     /// Whether to auto-flip when there isn't enough space.
     pub auto_flip: bool,
+    /// Optional hit ID registered across the popover bounds for click-outside dismissal.
+    pub hit_id: Option<HitId>,
 }
 
 impl Popover {
@@ -110,6 +112,7 @@ impl Popover {
             bordered: false,
             gap: 0,
             auto_flip: true,
+            hit_id: None,
         }
     }
 
@@ -148,6 +151,13 @@ impl Popover {
         self
     }
 
+    /// Set an optional hit ID registered over the popover area during render.
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
+    }
+
     /// Compute the content area for this popover within the given viewport.
     ///
     /// Returns the [`Rect`] where content should be rendered, accounting for
@@ -179,9 +189,16 @@ impl Popover {
     where
         F: FnOnce(Rect, &mut Frame),
     {
+        if !frame.buffer.degradation.render_content() {
+            return;
+        }
         let Some(area) = self.compute_area(viewport) else {
             return;
         };
+
+        if let Some(id) = self.hit_id {
+            frame.register_hit(area, id, HitRegion::Content, 0);
+        }
 
         let content_area = if self.bordered {
             // Draw a simple box border
@@ -403,22 +420,28 @@ fn draw_border(buf: &mut ftui_render::buffer::Buffer, area: Rect) {
     let w = area.width;
     let h = area.height;
 
+    let (tl, tr, bl, br, horiz, vert) = if buf.degradation.use_unicode_borders() {
+        ('┌', '┐', '└', '┘', '─', '│')
+    } else {
+        ('+', '+', '+', '+', '-', '|')
+    };
+
     // Corners
-    buf.set_fast(x, y, Cell::from_char('┌'));
-    buf.set_fast(x + w - 1, y, Cell::from_char('┐'));
-    buf.set_fast(x, y + h - 1, Cell::from_char('└'));
-    buf.set_fast(x + w - 1, y + h - 1, Cell::from_char('┘'));
+    buf.set_fast(x, y, Cell::from_char(tl));
+    buf.set_fast(x + w - 1, y, Cell::from_char(tr));
+    buf.set_fast(x, y + h - 1, Cell::from_char(bl));
+    buf.set_fast(x + w - 1, y + h - 1, Cell::from_char(br));
 
     // Top and bottom edges
     for col in (x + 1)..(x + w - 1) {
-        buf.set_fast(col, y, Cell::from_char('─'));
-        buf.set_fast(col, y + h - 1, Cell::from_char('─'));
+        buf.set_fast(col, y, Cell::from_char(horiz));
+        buf.set_fast(col, y + h - 1, Cell::from_char(horiz));
     }
 
     // Left and right edges
     for row in (y + 1)..(y + h - 1) {
-        buf.set_fast(x, row, Cell::from_char('│'));
-        buf.set_fast(x + w - 1, row, Cell::from_char('│'));
+        buf.set_fast(x, row, Cell::from_char(vert));
+        buf.set_fast(x + w - 1, row, Cell::from_char(vert));
     }
 }
 
@@ -760,5 +783,43 @@ mod tests {
             area.x, 35,
             "flipped BelowCentered popover must stay centered on anchor"
         );
+    }
+
+    #[test]
+    fn popover_respects_degradation_and_registers_hit_region() {
+        use ftui_render::budget::DegradationLevel;
+
+        let anchor = Rect::new(5, 2, 10, 1);
+        let hit_id = HitId::new(33);
+        let popover = Popover::new(anchor, Placement::Below)
+            .width(8)
+            .max_height(3)
+            .with_border(true)
+            .hit_id(hit_id);
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(40, 12, &mut pool);
+        frame.buffer.degradation = DegradationLevel::SimpleBorders;
+        popover.render_with(Rect::new(0, 0, 40, 12), &mut frame, |inner, frame| {
+            frame
+                .buffer
+                .set_fast(inner.x, inner.y, ftui_render::cell::Cell::from_char('X'));
+        });
+        assert_eq!(frame.buffer.get(5, 3).unwrap().content.as_char(), Some('+'));
+        assert_eq!(frame.buffer.get(6, 3).unwrap().content.as_char(), Some('-'));
+        assert_eq!(frame.buffer.get(5, 4).unwrap().content.as_char(), Some('|'));
+        assert_eq!(frame.buffer.get(6, 4).unwrap().content.as_char(), Some('X'));
+        assert_eq!(frame.hit_test(6, 4), Some((hit_id, HitRegion::Content, 0)));
+        assert_eq!(frame.hit_test(0, 0), None);
+
+        // Skeleton suppresses popover completely.
+        let mut skel_frame = Frame::with_hit_grid(40, 12, &mut pool);
+        skel_frame.buffer.degradation = DegradationLevel::Skeleton;
+        let mut invoked = false;
+        popover.render_with(Rect::new(0, 0, 40, 12), &mut skel_frame, |_, _| {
+            invoked = true;
+        });
+        assert!(!invoked);
+        assert_eq!(skel_frame.hit_test(6, 4), None);
     }
 }

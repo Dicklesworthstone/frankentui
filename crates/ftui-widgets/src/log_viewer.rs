@@ -35,17 +35,22 @@
 //! viewer.render(area, frame, &mut state);
 //! ```
 
+use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
 use ftui_core::geometry::Rect;
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_text::search::{search_ascii_case_insensitive, search_exact};
 use ftui_text::{
     Line, Span, Text as FtuiText, WrapMode, WrapOptions, display_width, wrap_with_options,
 };
 
+use crate::mouse::MouseResult;
 use crate::virtualized::{RenderItem, Virtualized, VirtualizedList, VirtualizedListState};
 use crate::{StatefulWidget, clear_text_area, draw_text_span, draw_text_span_with_link};
 use std::cell::Cell;
+
+/// Hit region for the bottom "N lines below" jump-to-bottom indicator.
+pub const LOG_VIEWER_HIT_BOTTOM: HitRegion = HitRegion::Custom(1);
 
 type Text = FtuiText<'static>;
 
@@ -199,6 +204,8 @@ pub struct LogViewer {
     search: Option<SearchState>,
     /// Incremental filter/search statistics.
     filter_stats: FilterStats,
+    /// Optional hit ID for mouse row selection and scroll-indicator clicks.
+    hit_id: Option<HitId>,
 }
 
 /// Separate state for StatefulWidget pattern.
@@ -255,6 +262,73 @@ impl LogViewer {
             filtered_scroll_offset: 0,
             search: None,
             filter_stats: FilterStats::default(),
+            hit_id: None,
+        }
+    }
+
+    /// Set a hit ID to enable mouse hit testing for visible log lines and the
+    /// jump-to-bottom indicator.
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
+    }
+
+    /// Handle a mouse event for this log viewer.
+    ///
+    /// - Left-click on a rendered log line (`HitRegion::Content`) selects it
+    ///   (or returns [`MouseResult::Activated`] when clicking the already-selected line).
+    /// - Left-click on the bottom scroll indicator ([`LOG_VIEWER_HIT_BOTTOM`])
+    ///   jumps to the bottom and re-enables follow mode.
+    /// - Mouse wheel scrolls up/down by 3 lines (unless `hit` targets a
+    ///   different widget ID).
+    pub fn handle_mouse(
+        &mut self,
+        event: &MouseEvent,
+        hit: Option<(HitId, HitRegion, u64)>,
+        state: &mut LogViewerState,
+    ) -> MouseResult {
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let (Some(expected), Some((id, region, data))) = (self.hit_id, hit)
+                    && id == expected
+                {
+                    if region == LOG_VIEWER_HIT_BOTTOM {
+                        self.scroll_to_bottom();
+                        return MouseResult::Scrolled;
+                    }
+                    if region == HitRegion::Content
+                        && let Ok(line_idx) = usize::try_from(data)
+                        && line_idx < self.len()
+                    {
+                        if state.selected_line == Some(line_idx) {
+                            return MouseResult::Activated(line_idx);
+                        }
+                        state.selected_line = Some(line_idx);
+                        return MouseResult::Selected(line_idx);
+                    }
+                }
+                MouseResult::Ignored
+            }
+            MouseEventKind::ScrollUp => {
+                if let (Some(expected), Some((id, _, _))) = (self.hit_id, hit)
+                    && id != expected
+                {
+                    return MouseResult::Ignored;
+                }
+                self.scroll_up(3);
+                MouseResult::Scrolled
+            }
+            MouseEventKind::ScrollDown => {
+                if let (Some(expected), Some((id, _, _))) = (self.hit_id, hit)
+                    && id != expected
+                {
+                    return MouseResult::Ignored;
+                }
+                self.scroll_down(3);
+                MouseResult::Scrolled
+            }
+            _ => MouseResult::Ignored,
         }
     }
 
@@ -1010,7 +1084,14 @@ impl LogViewer {
         is_selected: bool,
         skip_rows: u16,
     ) -> u16 {
-        let effective_style = if is_selected {
+        let apply_styling = frame.buffer.degradation.apply_styling();
+        let effective_style = if !apply_styling {
+            if is_selected {
+                Style::new().reverse()
+            } else {
+                Style::default()
+            }
+        } else if is_selected {
             self.highlight_style.unwrap_or(self.style)
         } else {
             self.style
@@ -1179,9 +1260,12 @@ impl LogViewer {
         frame: &mut Frame,
         base_style: Style,
     ) {
-        let hl_style = self
-            .search_highlight_style
-            .unwrap_or_else(|| Style::new().bold().reverse());
+        let hl_style = if frame.buffer.degradation.apply_styling() {
+            self.search_highlight_style
+                .unwrap_or_else(|| Style::new().bold().reverse())
+        } else {
+            Style::new().reverse()
+        };
         let mut cursor_x = x;
         let mut pos = 0;
 
@@ -1218,14 +1302,18 @@ impl LogViewer {
         base_style: Style,
     ) {
         if let Some(line) = line {
+            let apply_styling = frame.buffer.degradation.apply_styling();
             let mut cursor_x = x;
             for span in line.spans() {
                 if cursor_x >= max_x {
                     break;
                 }
-                let span_style = span
-                    .style
-                    .map_or(base_style, |style| style.merge(&base_style));
+                let span_style = if apply_styling {
+                    span.style
+                        .map_or(base_style, |style| style.merge(&base_style))
+                } else {
+                    base_style
+                };
                 cursor_x = draw_text_span_with_link(
                     frame,
                     cursor_x,
@@ -1322,8 +1410,21 @@ impl StatefulWidget for LogViewer {
             return;
         }
 
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
+        let base_style = if deg.apply_styling() {
+            self.style
+        } else {
+            Style::default()
+        };
+
         self.last_wrap_width.set(area.width.max(1));
-        clear_text_area(frame, area, self.style);
+        clear_text_area(frame, area, base_style);
+        if let Some(id) = self.hit_id {
+            frame.register_hit(area, id, HitRegion::Content, u64::MAX);
+        }
 
         // Keep Virtualized's visible_count in sync even in filtered mode.
         let _ = self.virt.visible_range(area.height);
@@ -1482,13 +1583,16 @@ impl StatefulWidget for LogViewer {
 
         if !window_items.is_empty() {
             let mut window_state = VirtualizedListState::variable(1);
-            VirtualizedList::new(&window_items)
+            let mut list = VirtualizedList::new(&window_items)
                 .variable_heights()
-                .style(self.style)
+                .style(base_style)
                 .show_scrollbar(false)
                 .accessible_name("LogViewer")
-                .accessible_description(a11y_desc)
-                .render(area, frame, &mut window_state);
+                .accessible_description(a11y_desc);
+            if let Some(id) = self.hit_id {
+                list = list.hit_id(id);
+            }
+            list.render(area, frame, &mut window_state);
         } else if frame.a11y_enabled() {
             let bounds = area.intersection(&frame.buffer.current_scissor());
             if !bounds.is_empty() {
@@ -1524,6 +1628,13 @@ impl StatefulWidget for LogViewer {
             false
         };
 
+        let rtl = frame.text_direction.is_rtl();
+        let ind_style = if deg.apply_styling() {
+            Style::new().bold()
+        } else {
+            Style::default()
+        };
+
         // Render scroll indicator if not at bottom
         if !at_bottom && area.width >= 4 {
             let rendered_end = last_rendered_index.map_or(start_idx, |last| last + 1);
@@ -1535,16 +1646,28 @@ impl StatefulWidget for LogViewer {
             let indicator = format!(" {} ", lines_below);
             let indicator_len = display_width(&indicator) as u16;
             if indicator_len < area.width {
-                let indicator_x = area.right().saturating_sub(indicator_len);
+                let indicator_x = if rtl {
+                    area.x
+                } else {
+                    area.right().saturating_sub(indicator_len)
+                };
                 let indicator_y = area.bottom().saturating_sub(1);
                 draw_text_span(
                     frame,
                     indicator_x,
                     indicator_y,
                     &indicator,
-                    Style::new().bold(),
-                    area.right(),
+                    ind_style,
+                    indicator_x.saturating_add(indicator_len).min(area.right()),
                 );
+                if let Some(id) = self.hit_id {
+                    frame.register_hit(
+                        Rect::new(indicator_x, indicator_y, indicator_len, 1),
+                        id,
+                        LOG_VIEWER_HIT_BOTTOM,
+                        0,
+                    );
+                }
             }
         }
 
@@ -1555,15 +1678,19 @@ impl StatefulWidget for LogViewer {
             let search_indicator = format!(" {}/{} ", current, total);
             let ind_len = display_width(&search_indicator) as u16;
             if ind_len < area.width {
-                let ind_x = area.x;
+                let ind_x = if rtl {
+                    area.right().saturating_sub(ind_len)
+                } else {
+                    area.x
+                };
                 let ind_y = area.bottom().saturating_sub(1);
                 draw_text_span(
                     frame,
                     ind_x,
                     ind_y,
                     &search_indicator,
-                    Style::new().bold(),
-                    ind_x.saturating_add(ind_len),
+                    ind_style,
+                    ind_x.saturating_add(ind_len).min(area.right()),
                 );
             }
         }
@@ -3189,5 +3316,97 @@ mod tests {
         assert_eq!(lv2.context_line_indices(), Some(&[0, 1, 2][..]));
         lv2.push("ERROR 3");
         assert_eq!(lv2.context_line_indices(), Some(&[0, 1, 2, 3][..]));
+    }
+
+    #[test]
+    fn log_viewer_hit_testing_mouse_degradation_and_rtl_indicators() {
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::frame::TextDirection;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let hit_id = HitId::new(777);
+        let mut lv = LogViewer::new(100)
+            .hit_id(hit_id)
+            .style(Style::new().fg(PackedRgba::rgb(12, 34, 56)));
+        for i in 0..10 {
+            lv.push(format!("entry {i} match"));
+        }
+        lv.search("match");
+        lv.scroll_to_top();
+
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::with_hit_grid(20, 4, &mut pool);
+        let mut state = LogViewerState::default();
+        StatefulWidget::render(&lv, Rect::new(0, 0, 20, 4), &mut frame, &mut state);
+
+        // Clicking line 1 selects it, clicking again activates it.
+        let line_hit = frame.hit_test(2, 1);
+        assert_eq!(line_hit, Some((hit_id, HitRegion::Content, 1)));
+        let click = MouseEvent::new(MouseEventKind::Down(MouseButton::Left), 2, 1);
+        assert_eq!(
+            lv.handle_mouse(&click, line_hit, &mut state),
+            MouseResult::Selected(1)
+        );
+        assert_eq!(state.selected_line, Some(1));
+        assert_eq!(
+            lv.handle_mouse(&click, line_hit, &mut state),
+            MouseResult::Activated(1)
+        );
+
+        // Clicking the bottom-right jump indicator jumps to bottom.
+        let bottom_hit = frame.hit_test(18, 3);
+        assert_eq!(bottom_hit, Some((hit_id, LOG_VIEWER_HIT_BOTTOM, 0)));
+        let bottom_click = MouseEvent::new(MouseEventKind::Down(MouseButton::Left), 18, 3);
+        assert_eq!(
+            lv.handle_mouse(&bottom_click, bottom_hit, &mut state),
+            MouseResult::Scrolled
+        );
+        assert!(lv.auto_scroll_enabled());
+
+        // ScrollUp disables follow mode and scrolls back up; foreign widget hit is ignored.
+        let wheel_up = MouseEvent::new(MouseEventKind::ScrollUp, 2, 1);
+        assert_eq!(
+            lv.handle_mouse(
+                &wheel_up,
+                Some((HitId::new(999), HitRegion::Content, 0)),
+                &mut state
+            ),
+            MouseResult::Ignored
+        );
+        assert_eq!(
+            lv.handle_mouse(&wheel_up, line_hit, &mut state),
+            MouseResult::Scrolled
+        );
+        assert!(!lv.auto_scroll_enabled());
+
+        // RTL mirrors bottom indicator to bottom-left (x=0) and search indicator to bottom-right.
+        lv.scroll_to_top();
+        let mut rtl_frame = Frame::with_hit_grid(20, 4, &mut pool);
+        rtl_frame.text_direction = TextDirection::Rtl;
+        StatefulWidget::render(&lv, Rect::new(0, 0, 20, 4), &mut rtl_frame, &mut state);
+        assert_eq!(
+            rtl_frame.hit_test(1, 3),
+            Some((hit_id, LOG_VIEWER_HIT_BOTTOM, 0)),
+            "RTL scroll-below indicator must sit on the bottom-left"
+        );
+        // Search indicator " 1/10 " is 6 cols wide -> right edge cols 14..20.
+        assert_eq!(
+            rtl_frame.buffer.get(15, 3).unwrap().content.as_char(),
+            Some('1')
+        );
+
+        // NoStyling strips colors; Skeleton suppresses rendering.
+        let mut deg_frame = Frame::new(20, 4, &mut pool);
+        deg_frame.buffer.degradation = DegradationLevel::NoStyling;
+        StatefulWidget::render(&lv, Rect::new(0, 0, 20, 4), &mut deg_frame, &mut state);
+        assert_ne!(
+            deg_frame.buffer.get(0, 0).unwrap().fg,
+            PackedRgba::rgb(12, 34, 56)
+        );
+        let mut skel_frame = Frame::new(20, 4, &mut pool);
+        skel_frame.buffer.degradation = DegradationLevel::Skeleton;
+        StatefulWidget::render(&lv, Rect::new(0, 0, 20, 4), &mut skel_frame, &mut state);
+        assert!(skel_frame.buffer.get(0, 0).unwrap().is_empty());
     }
 }

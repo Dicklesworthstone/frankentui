@@ -20,6 +20,7 @@
 //! );
 //! ```
 
+use ftui_a11y::node::{A11yNodeInfo, A11yRole, LiveRegion};
 use ftui_core::geometry::Rect;
 // Measure as the buffer draws: see the note on the same import in charts.rs.
 use ftui_core::text_width::{display_width, grapheme_width};
@@ -210,18 +211,36 @@ impl Traceback {
             return;
         }
 
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
+        let apply_styling = deg.apply_styling();
+        let unicode = deg.use_unicode_borders();
+
         let width = area.width as usize;
         let mut y = area.y;
         let max_y = area.y.saturating_add(area.height);
 
         // Title line
         if y < max_y {
-            let title_line = format!("── {} ──", self.title);
-            draw_line(frame, area.x, y, &title_line, self.style.title, width);
+            let title_line = if unicode {
+                format!("── {} ──", self.title)
+            } else {
+                format!("-- {} --", self.title)
+            };
+            let title_style = if apply_styling {
+                self.style.title
+            } else {
+                Style::default()
+            };
+            draw_line(frame, area.x, y, &title_line, title_style, width);
             y += 1;
         }
 
         // Frames
+        let sep_char = if unicode { '│' } else { '|' };
+        let err_char = if unicode { '❱' } else { '>' };
         for f in &self.frames {
             if y >= max_y {
                 break;
@@ -229,7 +248,12 @@ impl Traceback {
 
             // Location line
             let location = format_location(f);
-            draw_line(frame, area.x, y, &location, self.style.filename, width);
+            let loc_style = if apply_styling {
+                self.style.filename
+            } else {
+                Style::default()
+            };
+            draw_line(frame, area.x, y, &location, loc_style, width);
             y += 1;
 
             // Source context
@@ -242,16 +266,19 @@ impl Traceback {
                     let current_lineno = f.source_first_line + i;
                     let is_error_line = current_lineno == f.line;
 
-                    let indicator = if is_error_line { "❱" } else { " " };
+                    let indicator = if is_error_line { err_char } else { ' ' };
                     let formatted = format!(
-                        " {indicator} {lineno:>w$} │ {line}",
+                        " {indicator} {lineno:>w$} {sep_char} {line}",
                         indicator = indicator,
                         lineno = current_lineno,
                         w = lineno_width,
+                        sep_char = sep_char,
                         line = line,
                     );
 
-                    let line_style = if is_error_line {
+                    let line_style = if !apply_styling {
+                        Style::default()
+                    } else if is_error_line {
                         self.style.error_line
                     } else {
                         self.style.source
@@ -259,14 +286,19 @@ impl Traceback {
 
                     draw_line(frame, area.x, y, &formatted, line_style, width);
 
-                    // Draw indicator in its own style if error line
-                    if is_error_line {
+                    // Draw indicator in its own style if error line (within bounds)
+                    if is_error_line && area.width > 1 {
+                        let ind_style = if apply_styling {
+                            self.style.indicator
+                        } else {
+                            Style::new().reverse()
+                        };
                         draw_styled_char(
                             &mut frame.buffer,
                             area.x.saturating_add(1),
                             y,
-                            '❱',
-                            self.style.indicator,
+                            err_char,
+                            ind_style,
                         );
                     }
 
@@ -278,25 +310,57 @@ impl Traceback {
         // Exception line
         if y < max_y {
             let exception = format!("{}: {}", self.exception_type, self.exception_message);
+            let exc_msg_style = if apply_styling {
+                self.style.exception_message
+            } else {
+                Style::default()
+            };
+            let exc_type_style = if apply_styling {
+                self.style.exception_type
+            } else {
+                Style::default()
+            };
             // Draw type in exception_type style, message in exception_message style
             let type_end = display_width(self.exception_type.as_str()).min(width);
-            draw_line(
-                frame,
-                area.x,
-                y,
-                &exception,
-                self.style.exception_message,
-                width,
-            );
+            draw_line(frame, area.x, y, &exception, exc_msg_style, width);
             // Overlay the type portion with exception_type style
             draw_line_partial(
                 frame,
                 area.x,
                 y,
                 &self.exception_type,
-                self.style.exception_type,
+                exc_type_style,
                 type_end,
             );
+        }
+
+        if frame.a11y_enabled() {
+            let bounds = area.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                let name = if self.exception_message.trim().is_empty() {
+                    self.exception_type.clone()
+                } else {
+                    format!("{}: {}", self.exception_type, self.exception_message)
+                };
+                let desc = match self.frames.last() {
+                    Some(top) => format!(
+                        "{} frame(s); at {} line {}",
+                        self.frames.len(),
+                        top.name,
+                        top.line
+                    ),
+                    None => format!("{} frame(s)", self.frames.len()),
+                };
+                let node = A11yNodeInfo::new(
+                    A11yNodeInfo::stable_id_for(A11yRole::Group, area),
+                    A11yRole::Group,
+                    bounds,
+                )
+                .with_name(name)
+                .with_description(desc)
+                .with_live_region(LiveRegion::Assertive);
+                frame.push_a11y(node);
+            }
         }
     }
 }
@@ -1244,5 +1308,58 @@ mod tests {
         let a = TracebackFrame::new("f", 1).source_context("code", 5);
         let b = TracebackFrame::new("f", 1).source_context("code", 5);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn traceback_emits_alert_a11y_and_respects_degradation_and_width_one() {
+        use ftui_a11y::node::{A11yRole, LiveRegion};
+        use ftui_a11y::tree::A11yTreeBuilder;
+        use ftui_render::budget::DegradationLevel;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let tb = Traceback::new(
+            vec![
+                TracebackFrame::new("run", 2)
+                    .filename("src/lib.rs")
+                    .source_context("let x = 1;\npanic!();", 1),
+            ],
+            "PanicError",
+            "boom",
+        );
+
+        let mut pool = GraphemePool::new();
+        let mut builder = A11yTreeBuilder::new();
+        {
+            let mut frame = Frame::new(50, 8, &mut pool);
+            frame.buffer.degradation = DegradationLevel::SimpleBorders;
+            frame.set_a11y(&mut builder);
+            tb.render(Rect::new(0, 0, 50, 8), &mut frame);
+            frame.finish_a11y();
+            // SimpleBorders uses ASCII "--" title and '>' indicator.
+            assert_eq!(frame.buffer.get(0, 0).unwrap().content.as_char(), Some('-'));
+            assert_eq!(frame.buffer.get(1, 3).unwrap().content.as_char(), Some('>'));
+        }
+        let tree = builder.build();
+
+        let alert = tree
+            .nodes()
+            .find(|n| n.role == A11yRole::Group && n.live_region == Some(LiveRegion::Assertive))
+            .expect("Traceback should emit assertive Group a11y node");
+        assert_eq!(alert.name.as_deref(), Some("PanicError: boom"));
+
+        // Width-1 area must not bleed error indicator into adjacent column x=1.
+        let mut narrow = Frame::new(4, 6, &mut pool);
+        narrow.buffer.set_fast(1, 3, Cell::from_char('Z'));
+        tb.render(Rect::new(0, 0, 1, 6), &mut narrow);
+        assert_eq!(
+            narrow.buffer.get(1, 3).unwrap().content.as_char(),
+            Some('Z')
+        );
+
+        // Skeleton suppresses rendering.
+        let mut skel = Frame::new(50, 8, &mut pool);
+        skel.buffer.degradation = DegradationLevel::Skeleton;
+        tb.render(Rect::new(0, 0, 50, 8), &mut skel);
+        assert!(skel.buffer.get(0, 0).unwrap().is_empty());
     }
 }

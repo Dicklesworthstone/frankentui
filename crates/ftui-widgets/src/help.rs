@@ -23,7 +23,7 @@ use ftui_core::keybinding::{ContextId, KeyMap};
 use ftui_render::budget::DegradationLevel;
 use ftui_render::buffer::Buffer;
 use ftui_render::cell::{Cell, GraphemeId, PackedRgba};
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, TextDirection};
 use ftui_render::grapheme_pool::GraphemePool;
 use ftui_style::Style;
 use ftui_style::StyleFlags;
@@ -238,6 +238,7 @@ impl HelpCache {
 struct HelpLayout {
     mode: HelpMode,
     width: u16,
+    rtl: bool,
     entries: Vec<EntrySlot>,
     ellipsis: Option<EllipsisSlot>,
     max_key_width: usize,
@@ -286,6 +287,7 @@ struct LayoutKey {
     desc_style: StyleKey,
     separator_style: StyleKey,
     degradation: DegradationLevel,
+    text_direction: TextDirection,
 }
 
 impl Default for Help {
@@ -541,10 +543,74 @@ impl Help {
         }
 
         let deg = frame.buffer.degradation;
+        let rtl = frame.text_direction.is_rtl();
         let sep_width = display_width(&self.separator);
         let ellipsis_width = display_width(&self.ellipsis);
         let max_x = area.right();
         let y = area.y;
+
+        if rtl {
+            let mut right_x = max_x;
+            let mut emitted = false;
+            let sep_style = if deg.apply_styling() {
+                self.separator_style
+            } else {
+                Style::default()
+            };
+            let key_style = if deg.apply_styling() {
+                self.key_style
+            } else {
+                Style::default()
+            };
+            let desc_style = if deg.apply_styling() {
+                self.desc_style
+            } else {
+                Style::default()
+            };
+
+            for entry in &entries {
+                if entry.key.is_empty() && entry.desc.is_empty() {
+                    continue;
+                }
+
+                let sep_w = if emitted { sep_width } else { 0 };
+                let key_w = display_width(&entry.key);
+                let desc_w = display_width(&entry.desc);
+                let item_w = key_w + 1 + desc_w;
+                let total_item_w = sep_w + item_w;
+
+                let space_left = (right_x as usize).saturating_sub(area.x as usize);
+                if total_item_w > space_left {
+                    let ell_total = if emitted {
+                        ellipsis_width + 1
+                    } else {
+                        ellipsis_width
+                    };
+                    if ell_total <= space_left {
+                        let ell_x = right_x.saturating_sub(ell_total as u16);
+                        let next_x =
+                            draw_text_span(frame, ell_x, y, &self.ellipsis, sep_style, right_x);
+                        if emitted {
+                            draw_text_span(frame, next_x, y, " ", sep_style, right_x);
+                        }
+                    }
+                    break;
+                }
+
+                let slot_x = right_x.saturating_sub(total_item_w as u16);
+                let mut draw_x = slot_x;
+                draw_x = draw_text_span(frame, draw_x, y, &entry.desc, desc_style, right_x);
+                draw_x = draw_text_span(frame, draw_x, y, " ", desc_style, right_x);
+                draw_x = draw_text_span(frame, draw_x, y, &entry.key, key_style, right_x);
+                if emitted {
+                    draw_text_span(frame, draw_x, y, &self.separator, sep_style, right_x);
+                }
+                right_x = slot_x;
+                emitted = true;
+            }
+            return;
+        }
+
         let mut x = area.x;
         let mut emitted = false;
 
@@ -625,6 +691,7 @@ impl Help {
             .unwrap_or(0);
 
         let max_x = area.right();
+        let rtl = frame.text_direction.is_rtl();
         let mut row: u16 = 0;
         let key_style = if deg.apply_styling() {
             self.key_style
@@ -646,15 +713,30 @@ impl Help {
             }
 
             let y = area.y.saturating_add(row);
-            let mut x = area.x;
             let key_w = display_width(&entry.key);
-            x = draw_text_span(frame, x, y, &entry.key, key_style, max_x);
-            let pad = max_key_w.saturating_sub(key_w);
-            for _ in 0..pad {
-                x = draw_text_span(frame, x, y, " ", Style::default(), max_x);
+            if rtl {
+                let key_col_w = max_key_w.min(area.width as usize);
+                let key_draw_w = key_w.min(key_col_w);
+                let key_x = max_x.saturating_sub(key_draw_w as u16);
+                draw_text_span(frame, key_x, y, &entry.key, key_style, max_x);
+                let key_col_left = max_x.saturating_sub(key_col_w as u16);
+                if key_col_left >= area.x.saturating_add(2) {
+                    let desc_right = key_col_left.saturating_sub(2);
+                    let avail = desc_right.saturating_sub(area.x) as usize;
+                    let desc_w = display_width(&entry.desc).min(avail);
+                    let desc_x = desc_right.saturating_sub(desc_w as u16);
+                    draw_text_span(frame, desc_x, y, &entry.desc, desc_style, desc_right);
+                }
+            } else {
+                let mut x = area.x;
+                x = draw_text_span(frame, x, y, &entry.key, key_style, max_x);
+                let pad = max_key_w.saturating_sub(key_w);
+                for _ in 0..pad {
+                    x = draw_text_span(frame, x, y, " ", Style::default(), max_x);
+                }
+                x = draw_text_span(frame, x, y, "  ", Style::default(), max_x);
+                draw_text_span(frame, x, y, &entry.desc, desc_style, max_x);
             }
-            x = draw_text_span(frame, x, y, "  ", Style::default(), max_x);
-            draw_text_span(frame, x, y, &entry.desc, desc_style, max_x);
 
             row += 1;
         }
@@ -675,7 +757,12 @@ impl Help {
         hasher.finish()
     }
 
-    fn layout_key(&self, area: Rect, degradation: DegradationLevel) -> LayoutKey {
+    fn layout_key(
+        &self,
+        area: Rect,
+        degradation: DegradationLevel,
+        text_direction: TextDirection,
+    ) -> LayoutKey {
         LayoutKey {
             mode: self.mode,
             width: area.width,
@@ -686,23 +773,25 @@ impl Help {
             desc_style: StyleKey::from(self.desc_style),
             separator_style: StyleKey::from(self.separator_style),
             degradation,
+            text_direction,
         }
     }
 
-    fn build_layout(&self, area: Rect) -> HelpLayout {
+    fn build_layout(&self, area: Rect, rtl: bool) -> HelpLayout {
         match self.mode {
-            HelpMode::Short => self.build_short_layout(area),
-            HelpMode::Full => self.build_full_layout(area),
+            HelpMode::Short => self.build_short_layout(area, rtl),
+            HelpMode::Full => self.build_full_layout(area, rtl),
         }
     }
 
-    fn build_short_layout(&self, area: Rect) -> HelpLayout {
+    fn build_short_layout(&self, area: Rect, rtl: bool) -> HelpLayout {
         let mut entries = Vec::new();
         let mut ellipsis = None;
         let sep_width = display_width(&self.separator);
         let ellipsis_width = display_width(&self.ellipsis);
         let max_x = area.width;
         let mut x: u16 = 0;
+        let mut right_x: u16 = area.width;
         let mut first = true;
 
         for entry in self
@@ -718,7 +807,11 @@ impl Help {
             } else {
                 sep_width + item_width
             };
-            let space_left = (max_x as usize).saturating_sub(x as usize);
+            let space_left = if rtl {
+                right_x as usize
+            } else {
+                (max_x as usize).saturating_sub(x as usize)
+            };
 
             if total_width > space_left {
                 let ell_total = if first {
@@ -727,27 +820,42 @@ impl Help {
                     1 + ellipsis_width
                 };
                 if ell_total <= space_left {
+                    let ell_x = if rtl {
+                        right_x.saturating_sub(ell_total as u16)
+                    } else {
+                        x
+                    };
                     ellipsis = Some(EllipsisSlot {
-                        x,
+                        x: ell_x,
                         prefix_space: !first,
                     });
                 }
                 break;
             }
 
+            let slot_x = if rtl {
+                right_x.saturating_sub(total_width as u16)
+            } else {
+                x
+            };
             entries.push(EntrySlot {
-                x,
+                x: slot_x,
                 y: 0,
                 width: total_width as u16,
                 key_width,
             });
-            x = x.saturating_add(total_width as u16);
+            if rtl {
+                right_x = slot_x;
+            } else {
+                x = x.saturating_add(total_width as u16);
+            }
             first = false;
         }
 
         HelpLayout {
             mode: HelpMode::Short,
             width: area.width,
+            rtl,
             entries,
             ellipsis,
             max_key_width: 0,
@@ -755,7 +863,7 @@ impl Help {
         }
     }
 
-    fn build_full_layout(&self, area: Rect) -> HelpLayout {
+    fn build_full_layout(&self, area: Rect, rtl: bool) -> HelpLayout {
         let mut max_key_width = 0usize;
         for entry in self
             .entries
@@ -779,7 +887,11 @@ impl Help {
             let key_width = display_width(&entry.key);
             let desc_width = display_width(&entry.desc);
             let entry_width = max_key_width.saturating_add(2).saturating_add(desc_width);
-            let slot_width = entry_width.min(area.width as usize) as u16;
+            let slot_width = if rtl {
+                area.width
+            } else {
+                entry_width.min(area.width as usize) as u16
+            };
             entries.push(EntrySlot {
                 x: 0,
                 y: row,
@@ -792,6 +904,7 @@ impl Help {
         HelpLayout {
             mode: HelpMode::Full,
             width: area.width,
+            rtl,
             entries,
             ellipsis: None,
             max_key_width,
@@ -827,16 +940,13 @@ impl Help {
             };
             let mut x = area.x.saturating_add(slot.x);
             let y = area.y.saturating_add(slot.y);
+            let slot_max_x = x.saturating_add(slot.width).min(max_x);
 
-            if idx > 0 {
-                let sep_style = if deg.apply_styling() {
-                    self.separator_style
-                } else {
-                    Style::default()
-                };
-                x = draw_text_span(frame, x, y, &self.separator, sep_style, max_x);
-            }
-
+            let sep_style = if deg.apply_styling() {
+                self.separator_style
+            } else {
+                Style::default()
+            };
             let key_style = if deg.apply_styling() {
                 self.key_style
             } else {
@@ -848,9 +958,21 @@ impl Help {
                 Style::default()
             };
 
-            x = draw_text_span(frame, x, y, &entry.key, key_style, max_x);
-            x = draw_text_span(frame, x, y, " ", desc_style, max_x);
-            draw_text_span(frame, x, y, &entry.desc, desc_style, max_x);
+            if layout.rtl {
+                x = draw_text_span(frame, x, y, &entry.desc, desc_style, slot_max_x);
+                x = draw_text_span(frame, x, y, " ", desc_style, slot_max_x);
+                x = draw_text_span(frame, x, y, &entry.key, key_style, slot_max_x);
+                if idx > 0 {
+                    draw_text_span(frame, x, y, &self.separator, sep_style, slot_max_x);
+                }
+            } else {
+                if idx > 0 {
+                    x = draw_text_span(frame, x, y, &self.separator, sep_style, max_x);
+                }
+                x = draw_text_span(frame, x, y, &entry.key, key_style, max_x);
+                x = draw_text_span(frame, x, y, " ", desc_style, max_x);
+                draw_text_span(frame, x, y, &entry.desc, desc_style, max_x);
+            }
         }
 
         if let Some(ellipsis) = &layout.ellipsis {
@@ -861,10 +983,17 @@ impl Help {
             } else {
                 Style::default()
             };
-            if ellipsis.prefix_space {
-                x = draw_text_span(frame, x, y, " ", ellipsis_style, max_x);
+            if layout.rtl {
+                x = draw_text_span(frame, x, y, &self.ellipsis, ellipsis_style, max_x);
+                if ellipsis.prefix_space {
+                    draw_text_span(frame, x, y, " ", ellipsis_style, max_x);
+                }
+            } else {
+                if ellipsis.prefix_space {
+                    x = draw_text_span(frame, x, y, " ", ellipsis_style, max_x);
+                }
+                draw_text_span(frame, x, y, &self.ellipsis, ellipsis_style, max_x);
             }
-            draw_text_span(frame, x, y, &self.ellipsis, ellipsis_style, max_x);
         }
     }
 
@@ -887,8 +1016,6 @@ impl Help {
             };
 
             let y = area.y.saturating_add(slot.y);
-            let mut x = area.x.saturating_add(slot.x);
-
             let key_style = if deg.apply_styling() {
                 self.key_style
             } else {
@@ -900,33 +1027,51 @@ impl Help {
                 Style::default()
             };
 
-            x = draw_text_span(frame, x, y, &entry.key, key_style, max_x);
-            let pad = layout.max_key_width.saturating_sub(slot.key_width);
-            for _ in 0..pad {
-                x = draw_text_span(frame, x, y, " ", Style::default(), max_x);
+            if layout.rtl {
+                let key_col_w = layout.max_key_width.min(area.width as usize);
+                let key_draw_w = slot.key_width.min(key_col_w);
+                let key_x = max_x.saturating_sub(key_draw_w as u16);
+                draw_text_span(frame, key_x, y, &entry.key, key_style, max_x);
+                let key_col_left = max_x.saturating_sub(key_col_w as u16);
+                if key_col_left >= area.x.saturating_add(2) {
+                    let desc_right = key_col_left.saturating_sub(2);
+                    let avail = desc_right.saturating_sub(area.x) as usize;
+                    let desc_w = display_width(&entry.desc).min(avail);
+                    let desc_x = desc_right.saturating_sub(desc_w as u16);
+                    draw_text_span(frame, desc_x, y, &entry.desc, desc_style, desc_right);
+                }
+            } else {
+                let mut x = area.x.saturating_add(slot.x);
+                x = draw_text_span(frame, x, y, &entry.key, key_style, max_x);
+                let pad = layout.max_key_width.saturating_sub(slot.key_width);
+                for _ in 0..pad {
+                    x = draw_text_span(frame, x, y, " ", Style::default(), max_x);
+                }
+                x = draw_text_span(frame, x, y, "  ", Style::default(), max_x);
+                draw_text_span(frame, x, y, &entry.desc, desc_style, max_x);
             }
-            x = draw_text_span(frame, x, y, "  ", Style::default(), max_x);
-            draw_text_span(frame, x, y, &entry.desc, desc_style, max_x);
         }
     }
 
-    fn render_short_entry(&self, slot: &EntrySlot, entry: &HelpEntry, frame: &mut Frame) {
+    fn render_short_entry(
+        &self,
+        slot: &EntrySlot,
+        entry: &HelpEntry,
+        is_first: bool,
+        rtl: bool,
+        frame: &mut Frame,
+    ) {
         let deg = frame.buffer.degradation;
         let max_x = slot.x.saturating_add(slot.width);
 
         let rect = Rect::new(slot.x, slot.y, slot.width, 1);
         frame.buffer.fill(rect, Cell::default());
 
-        let mut x = slot.x;
-        if slot.x > 0 {
-            let sep_style = if deg.apply_styling() {
-                self.separator_style
-            } else {
-                Style::default()
-            };
-            x = draw_text_span(frame, x, slot.y, &self.separator, sep_style, max_x);
-        }
-
+        let sep_style = if deg.apply_styling() {
+            self.separator_style
+        } else {
+            Style::default()
+        };
         let key_style = if deg.apply_styling() {
             self.key_style
         } else {
@@ -938,9 +1083,22 @@ impl Help {
             Style::default()
         };
 
-        x = draw_text_span(frame, x, slot.y, &entry.key, key_style, max_x);
-        x = draw_text_span(frame, x, slot.y, " ", desc_style, max_x);
-        draw_text_span(frame, x, slot.y, &entry.desc, desc_style, max_x);
+        let mut x = slot.x;
+        if rtl {
+            x = draw_text_span(frame, x, slot.y, &entry.desc, desc_style, max_x);
+            x = draw_text_span(frame, x, slot.y, " ", desc_style, max_x);
+            x = draw_text_span(frame, x, slot.y, &entry.key, key_style, max_x);
+            if !is_first {
+                draw_text_span(frame, x, slot.y, &self.separator, sep_style, max_x);
+            }
+        } else {
+            if !is_first {
+                x = draw_text_span(frame, x, slot.y, &self.separator, sep_style, max_x);
+            }
+            x = draw_text_span(frame, x, slot.y, &entry.key, key_style, max_x);
+            x = draw_text_span(frame, x, slot.y, " ", desc_style, max_x);
+            draw_text_span(frame, x, slot.y, &entry.desc, desc_style, max_x);
+        }
     }
 
     fn render_full_entry(
@@ -956,7 +1114,6 @@ impl Help {
         let rect = Rect::new(slot.x, slot.y, slot.width, 1);
         frame.buffer.fill(rect, Cell::default());
 
-        let mut x = slot.x;
         let key_style = if deg.apply_styling() {
             self.key_style
         } else {
@@ -968,15 +1125,31 @@ impl Help {
             Style::default()
         };
 
-        x = draw_text_span(frame, x, slot.y, &entry.key, key_style, max_x);
-        let pad = layout
-            .max_key_width
-            .saturating_sub(display_width(&entry.key));
-        for _ in 0..pad {
-            x = draw_text_span(frame, x, slot.y, " ", Style::default(), max_x);
+        if layout.rtl {
+            let key_col_w = layout.max_key_width.min(slot.width as usize);
+            let key_draw_w = display_width(&entry.key).min(key_col_w);
+            let key_x = max_x.saturating_sub(key_draw_w as u16);
+            draw_text_span(frame, key_x, slot.y, &entry.key, key_style, max_x);
+            let key_col_left = max_x.saturating_sub(key_col_w as u16);
+            if key_col_left >= slot.x.saturating_add(2) {
+                let desc_right = key_col_left.saturating_sub(2);
+                let avail = desc_right.saturating_sub(slot.x) as usize;
+                let desc_w = display_width(&entry.desc).min(avail);
+                let desc_x = desc_right.saturating_sub(desc_w as u16);
+                draw_text_span(frame, desc_x, slot.y, &entry.desc, desc_style, desc_right);
+            }
+        } else {
+            let mut x = slot.x;
+            x = draw_text_span(frame, x, slot.y, &entry.key, key_style, max_x);
+            let pad = layout
+                .max_key_width
+                .saturating_sub(display_width(&entry.key));
+            for _ in 0..pad {
+                x = draw_text_span(frame, x, slot.y, " ", Style::default(), max_x);
+            }
+            x = draw_text_span(frame, x, slot.y, "  ", Style::default(), max_x);
+            draw_text_span(frame, x, slot.y, &entry.desc, desc_style, max_x);
         }
-        x = draw_text_span(frame, x, slot.y, "  ", Style::default(), max_x);
-        draw_text_span(frame, x, slot.y, &entry.desc, desc_style, max_x);
     }
 }
 
@@ -1112,7 +1285,7 @@ impl StatefulWidget for Help {
         state.dirty_rects.clear();
         state.dirty_indices.clear();
 
-        let layout_key = self.layout_key(area, frame.buffer.degradation);
+        let layout_key = self.layout_key(area, frame.buffer.degradation, frame.text_direction);
         let enabled_count = collect_enabled_indices(&self.entries, &mut state.enabled_indices);
 
         let cache_miss = state
@@ -1187,6 +1360,7 @@ impl StatefulWidget for Help {
             let mut cache_frame = Frame::from_buffer(cache_buffer, frame.pool);
             cache_frame.widget_budget = frame.widget_budget.clone();
             cache_frame.set_degradation(frame.buffer.degradation);
+            cache_frame.text_direction = frame.text_direction;
 
             for idx in &state.dirty_indices {
                 if let Some(entry_idx) = state.enabled_indices.get(*idx)
@@ -1194,7 +1368,13 @@ impl StatefulWidget for Help {
                 {
                     let entry = &self.entries[*entry_idx];
                     match cache.layout.mode {
-                        HelpMode::Short => self.render_short_entry(slot, entry, &mut cache_frame),
+                        HelpMode::Short => self.render_short_entry(
+                            slot,
+                            entry,
+                            *idx == 0,
+                            cache.layout.rtl,
+                            &mut cache_frame,
+                        ),
                         HelpMode::Full => {
                             self.render_full_entry(slot, entry, &cache.layout, &mut cache_frame)
                         }
@@ -1234,7 +1414,7 @@ fn entry_fits_slot(entry: &HelpEntry, index: usize, layout: &HelpLayout) -> bool
                 None => return false,
             };
             let sep_width = layout.separator_width;
-            let max_width = if slot.x == 0 {
+            let max_width = if index == 0 {
                 slot.width as usize
             } else {
                 slot.width.saturating_sub(sep_width as u16) as usize
@@ -1273,7 +1453,7 @@ fn rebuild_cache(
     state.stats.layout_rebuilds += 1;
 
     let layout_area = Rect::new(0, 0, area.width, area.height);
-    let layout = help.build_layout(layout_area);
+    let layout = help.build_layout(layout_area, frame.text_direction.is_rtl());
 
     let mut buffer = Buffer::new(area.width, area.height);
     buffer.degradation = frame.buffer.degradation;
@@ -1281,6 +1461,7 @@ fn rebuild_cache(
         let mut cache_frame = Frame::from_buffer(buffer, frame.pool);
         cache_frame.widget_budget = frame.widget_budget.clone();
         cache_frame.set_degradation(frame.buffer.degradation);
+        cache_frame.text_direction = frame.text_direction;
         help.render_cached(layout_area, &mut cache_frame, &layout);
         buffer = cache_frame.buffer;
     }
@@ -1625,6 +1806,8 @@ impl KeybindingHints {
             .max()
             .unwrap_or(0);
 
+        let rtl = frame.text_direction.is_rtl();
+
         for (i, (cat, group_entries)) in groups.iter().enumerate() {
             if y >= area.bottom() {
                 break;
@@ -1636,7 +1819,13 @@ impl KeybindingHints {
             } else {
                 Style::default()
             };
-            draw_text_span(frame, area.x, y, cat.label(), cat_style, max_x);
+            let cat_x = if rtl {
+                let cw = display_width(cat.label()).min(area.width as usize) as u16;
+                max_x.saturating_sub(cw)
+            } else {
+                area.x
+            };
+            draw_text_span(frame, cat_x, y, cat.label(), cat_style, max_x);
             y += 1;
 
             // Entries in this category
@@ -1656,14 +1845,30 @@ impl KeybindingHints {
                     Style::default()
                 };
 
-                let mut x = area.x;
-                x = draw_text_span(frame, x, y, &entry.key, key_style, max_x);
-                let pad = max_key_w.saturating_sub(display_width(&entry.key));
-                for _ in 0..pad {
-                    x = draw_text_span(frame, x, y, " ", Style::default(), max_x);
+                let key_w = display_width(&entry.key);
+                if rtl {
+                    let key_col_w = max_key_w.min(area.width as usize);
+                    let key_draw_w = key_w.min(key_col_w);
+                    let key_x = max_x.saturating_sub(key_draw_w as u16);
+                    draw_text_span(frame, key_x, y, &entry.key, key_style, max_x);
+                    let key_col_left = max_x.saturating_sub(key_col_w as u16);
+                    if key_col_left >= area.x.saturating_add(2) {
+                        let desc_right = key_col_left.saturating_sub(2);
+                        let avail = desc_right.saturating_sub(area.x) as usize;
+                        let desc_w = display_width(&entry.desc).min(avail);
+                        let desc_x = desc_right.saturating_sub(desc_w as u16);
+                        draw_text_span(frame, desc_x, y, &entry.desc, desc_style, desc_right);
+                    }
+                } else {
+                    let mut x = area.x;
+                    x = draw_text_span(frame, x, y, &entry.key, key_style, max_x);
+                    let pad = max_key_w.saturating_sub(key_w);
+                    for _ in 0..pad {
+                        x = draw_text_span(frame, x, y, " ", Style::default(), max_x);
+                    }
+                    x = draw_text_span(frame, x, y, "  ", Style::default(), max_x);
+                    draw_text_span(frame, x, y, &entry.desc, desc_style, max_x);
                 }
-                x = draw_text_span(frame, x, y, "  ", Style::default(), max_x);
-                draw_text_span(frame, x, y, &entry.desc, desc_style, max_x);
                 y += 1;
             }
 
@@ -3611,7 +3816,7 @@ mod tests {
     #[test]
     fn build_short_layout_no_enabled_entries() {
         let help = Help::new().with_entry(HelpEntry::new("a", "b").with_enabled(false));
-        let layout = help.build_short_layout(Rect::new(0, 0, 40, 1));
+        let layout = help.build_short_layout(Rect::new(0, 0, 40, 1), false);
         assert!(layout.entries.is_empty());
         assert!(layout.ellipsis.is_none());
     }
@@ -3619,7 +3824,7 @@ mod tests {
     #[test]
     fn build_full_layout_no_enabled_entries() {
         let help = Help::new().with_entry(HelpEntry::new("a", "b").with_enabled(false));
-        let layout = help.build_full_layout(Rect::new(0, 0, 40, 5));
+        let layout = help.build_full_layout(Rect::new(0, 0, 40, 5), false);
         assert!(layout.entries.is_empty());
         assert_eq!(layout.max_key_width, 0);
     }
@@ -3629,7 +3834,7 @@ mod tests {
         let help = Help::new()
             .entry("longkey", "long description text here")
             .entry("another", "even longer description text");
-        let layout = help.build_short_layout(Rect::new(0, 0, 20, 1));
+        let layout = help.build_short_layout(Rect::new(0, 0, 20, 1), false);
         // Second entry won't fit; ellipsis should appear
         assert!(
             !layout.entries.is_empty() || layout.ellipsis.is_some(),
@@ -3644,21 +3849,21 @@ mod tests {
             .entry("b", "second")
             .entry("c", "third")
             .entry("d", "fourth");
-        let layout = help.build_full_layout(Rect::new(0, 0, 40, 2));
+        let layout = help.build_full_layout(Rect::new(0, 0, 40, 2), false);
         assert_eq!(layout.entries.len(), 2, "Should respect height=2 limit");
     }
 
     #[test]
     fn build_short_layout_zero_width() {
         let help = Help::new().entry("q", "quit");
-        let layout = help.build_short_layout(Rect::new(0, 0, 0, 1));
+        let layout = help.build_short_layout(Rect::new(0, 0, 0, 1), false);
         assert!(layout.entries.is_empty());
     }
 
     #[test]
     fn build_full_layout_zero_height() {
         let help = Help::new().entry("q", "quit");
-        let layout = help.build_full_layout(Rect::new(0, 0, 40, 0));
+        let layout = help.build_full_layout(Rect::new(0, 0, 40, 0), false);
         assert!(layout.entries.is_empty());
     }
 
@@ -3667,7 +3872,7 @@ mod tests {
     #[test]
     fn entry_fits_slot_out_of_bounds_index_short() {
         let help = Help::new().entry("q", "quit");
-        let layout = help.build_short_layout(Rect::new(0, 0, 40, 1));
+        let layout = help.build_short_layout(Rect::new(0, 0, 40, 1), false);
         let entry = &help.entries[0];
         assert!(!entry_fits_slot(entry, 999, &layout));
     }
@@ -3675,7 +3880,7 @@ mod tests {
     #[test]
     fn entry_fits_slot_out_of_bounds_index_full() {
         let help = Help::new().entry("q", "quit");
-        let layout = help.build_full_layout(Rect::new(0, 0, 40, 1));
+        let layout = help.build_full_layout(Rect::new(0, 0, 40, 1), false);
         let entry = &help.entries[0];
         assert!(!entry_fits_slot(entry, 999, &layout));
     }
@@ -3683,7 +3888,7 @@ mod tests {
     #[test]
     fn entry_fits_slot_full_key_too_wide() {
         let help = Help::new().entry("x", "d");
-        let layout = help.build_full_layout(Rect::new(0, 0, 40, 1));
+        let layout = help.build_full_layout(Rect::new(0, 0, 40, 1), false);
         if !layout.entries.is_empty() {
             let wide_entry = HelpEntry::new("verylongkeyname", "d");
             assert!(!entry_fits_slot(&wide_entry, 0, &layout));
@@ -3891,7 +4096,7 @@ mod tests {
     fn layout_key_copy_and_eq() {
         let help = Help::new().entry("q", "quit");
         let area = Rect::new(0, 0, 40, 1);
-        let key1 = help.layout_key(area, DegradationLevel::Full);
+        let key1 = help.layout_key(area, DegradationLevel::Full, TextDirection::Ltr);
         let key2 = key1; // Copy
         assert_eq!(key1, key2);
     }
@@ -3902,15 +4107,18 @@ mod tests {
         let help_f = Help::new().with_mode(HelpMode::Full).entry("q", "quit");
         let area = Rect::new(0, 0, 40, 1);
         let deg = DegradationLevel::Full;
-        assert_ne!(help_s.layout_key(area, deg), help_f.layout_key(area, deg));
+        assert_ne!(
+            help_s.layout_key(area, deg, TextDirection::Ltr),
+            help_f.layout_key(area, deg, TextDirection::Ltr)
+        );
     }
 
     #[test]
     fn layout_key_differs_by_dimensions() {
         let help = Help::new().entry("q", "quit");
         let deg = DegradationLevel::Full;
-        let k1 = help.layout_key(Rect::new(0, 0, 40, 1), deg);
-        let k2 = help.layout_key(Rect::new(0, 0, 80, 1), deg);
+        let k1 = help.layout_key(Rect::new(0, 0, 40, 1), deg, TextDirection::Ltr);
+        let k2 = help.layout_key(Rect::new(0, 0, 80, 1), deg, TextDirection::Ltr);
         assert_ne!(k1, k2);
     }
 
@@ -3918,7 +4126,11 @@ mod tests {
     fn layout_key_hash_consistent() {
         use std::collections::hash_map::DefaultHasher;
         let help = Help::new().entry("q", "quit");
-        let key = help.layout_key(Rect::new(0, 0, 40, 1), DegradationLevel::Full);
+        let key = help.layout_key(
+            Rect::new(0, 0, 40, 1),
+            DegradationLevel::Full,
+            TextDirection::Ltr,
+        );
         let mut h1 = DefaultHasher::new();
         let mut h2 = DefaultHasher::new();
         key.hash(&mut h1);
@@ -4082,6 +4294,134 @@ mod tests {
                 .grapheme_id()
                 .expect("rebuilt grapheme must resolve after pool clear");
             assert_eq!(frame.pool.get(gid), Some("🚀"));
+        }
+    }
+
+    #[test]
+    fn help_rtl_mirrors_short_and_full_and_invalidates_stateful_cache() {
+        let help_short = Help::new()
+            .with_mode(HelpMode::Short)
+            .with_separator(" | ")
+            .entry("q", "quit")
+            .entry("s", "save");
+        let area = Rect::new(0, 0, 20, 1);
+        let mut pool = GraphemePool::new();
+
+        // Stateless RTL short mode anchors first entry at right edge: "save s | quit q".
+        let stateless_row: Vec<char> = {
+            let mut stateless = Frame::new(20, 1, &mut pool);
+            stateless.text_direction = TextDirection::Rtl;
+            Widget::render(&help_short, area, &mut stateless);
+            assert_eq!(
+                stateless.buffer.get(19, 0).unwrap().content.as_char(),
+                Some('q')
+            );
+            assert_eq!(
+                stateless.buffer.get(14, 0).unwrap().content.as_char(),
+                Some('q')
+            );
+            (0..20)
+                .map(|x| {
+                    stateless
+                        .buffer
+                        .get(x, 0)
+                        .unwrap()
+                        .content
+                        .as_char()
+                        .unwrap_or(' ')
+                })
+                .collect()
+        };
+
+        // Stateful HelpRenderState invalidates on LTR -> RTL switch and matches stateless output.
+        let mut state = HelpRenderState::default();
+        {
+            let mut ltr_frame = Frame::new(20, 1, &mut pool);
+            StatefulWidget::render(&help_short, area, &mut ltr_frame, &mut state);
+            assert_eq!(state.stats().misses, 1);
+        }
+
+        {
+            let mut rtl_frame = Frame::new(20, 1, &mut pool);
+            rtl_frame.text_direction = TextDirection::Rtl;
+            StatefulWidget::render(&help_short, area, &mut rtl_frame, &mut state);
+            assert_eq!(
+                state.stats().misses,
+                2,
+                "direction change must miss Help cache"
+            );
+            for (x, expected) in stateless_row.iter().enumerate() {
+                assert_eq!(
+                    rtl_frame
+                        .buffer
+                        .get(x as u16, 0)
+                        .unwrap()
+                        .content
+                        .as_char()
+                        .unwrap_or(' '),
+                    *expected,
+                    "stateful and stateless RTL short help must match at col {x}"
+                );
+            }
+        }
+
+        // Full mode RTL right-aligns key column at area.right() and desc to its left.
+        let help_full = Help::new()
+            .with_mode(HelpMode::Full)
+            .entry("q", "quit")
+            .entry("Ctrl+S", "save");
+        let full_area = Rect::new(0, 0, 20, 2);
+        let full_stateless_rows: Vec<Vec<char>> = {
+            let mut full_stateless = Frame::new(20, 2, &mut pool);
+            full_stateless.text_direction = TextDirection::Rtl;
+            Widget::render(&help_full, full_area, &mut full_stateless);
+            assert_eq!(
+                full_stateless.buffer.get(19, 0).unwrap().content.as_char(),
+                Some('q')
+            );
+            assert_eq!(
+                full_stateless.buffer.get(14, 1).unwrap().content.as_char(),
+                Some('C')
+            );
+            assert_eq!(
+                full_stateless.buffer.get(11, 0).unwrap().content.as_char(),
+                Some('t')
+            );
+            (0..2)
+                .map(|y| {
+                    (0..20)
+                        .map(|x| {
+                            full_stateless
+                                .buffer
+                                .get(x, y)
+                                .unwrap()
+                                .content
+                                .as_char()
+                                .unwrap_or(' ')
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        let mut full_state = HelpRenderState::default();
+        let mut full_stateful = Frame::new(20, 2, &mut pool);
+        full_stateful.text_direction = TextDirection::Rtl;
+        StatefulWidget::render(&help_full, full_area, &mut full_stateful, &mut full_state);
+        for (y, row) in full_stateless_rows.iter().enumerate() {
+            for (x, expected) in row.iter().enumerate() {
+                assert_eq!(
+                    full_stateful
+                        .buffer
+                        .get(x as u16, y as u16)
+                        .unwrap()
+                        .content
+                        .as_char()
+                        .unwrap_or(' '),
+                    *expected,
+                    "stateful and stateless RTL full help must match at ({x}, {y})"
+                );
+            }
         }
     }
 }

@@ -488,9 +488,14 @@ impl<C: Widget> Widget for Modal<C> {
             return;
         }
 
+        let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
+
         // Backdrop (full area), preserving existing glyphs.
         let opacity = self.config.backdrop.opacity.clamp(0.0, 1.0);
-        if opacity > 0.0 {
+        if deg.apply_styling() && opacity > 0.0 {
             let bg = self.config.backdrop.color.with_opacity(opacity);
             set_style_area(&mut frame.buffer, area, Style::new().bg(bg));
         }
@@ -1170,5 +1175,39 @@ mod tests {
     #[test]
     fn hit_region_constants_are_distinct() {
         assert_ne!(MODAL_HIT_BACKDROP, MODAL_HIT_CONTENT);
+    }
+
+    #[test]
+    fn modal_respects_degradation_levels() {
+        use ftui_render::budget::DegradationLevel;
+
+        let mut pool = GraphemePool::new();
+        let area = Rect::new(0, 0, 20, 10);
+
+        // NoStyling skips alpha-blended backdrop dimming while still rendering content.
+        let mut nostyle_frame = Frame::new(20, 10, &mut pool);
+        let original_bg = nostyle_frame.buffer.get(0, 0).unwrap().bg;
+        nostyle_frame.buffer.degradation = DegradationLevel::NoStyling;
+        let modal = Modal::new(Stub)
+            .backdrop(BackdropConfig::new(PackedRgba::rgb(20, 30, 40), 0.7))
+            .size(
+                ModalSizeConstraints::new()
+                    .min_width(6)
+                    .max_width(6)
+                    .min_height(4)
+                    .max_height(4),
+            );
+        modal.render(area, &mut nostyle_frame);
+        assert_eq!(
+            nostyle_frame.buffer.get(0, 0).unwrap().bg,
+            original_bg,
+            "NoStyling must skip backdrop RGBA dimming"
+        );
+
+        // Skeleton suppresses modal rendering entirely.
+        let mut skel_frame = Frame::new(20, 10, &mut pool);
+        skel_frame.buffer.degradation = DegradationLevel::Skeleton;
+        modal.render(area, &mut skel_frame);
+        assert_eq!(skel_frame.buffer.get(0, 0).unwrap().bg, original_bg);
     }
 }
