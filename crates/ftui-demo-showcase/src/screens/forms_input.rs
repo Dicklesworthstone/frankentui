@@ -921,12 +921,15 @@ impl Screen for FormsInput {
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
         if let Event::Mouse(mouse) = event {
+            let before = self.snapshot();
+            let form = self.layout_form.get();
+            let input = self.layout_input.get();
+            let editor = self.layout_editor.get();
+            let search = self.layout_search.get();
+            let password_rect = self.layout_password.get();
+            let mut changed = false;
+
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                let form = self.layout_form.get();
-                let input = self.layout_input.get();
-                let editor = self.layout_editor.get();
-                let search = self.layout_search.get();
-                let password_rect = self.layout_password.get();
                 if form.contains(mouse.x, mouse.y) {
                     self.focus = FocusPanel::Form;
                 } else if search.contains(mouse.x, mouse.y) {
@@ -939,11 +942,44 @@ impl Screen for FormsInput {
                     self.focus = FocusPanel::TextEditor;
                 }
                 self.update_focus_states();
-                self.update_status();
+                changed = true;
+            }
+
+            // Forward mouse clicks/scrolls/drags to the underlying interactive widgets.
+            if form.contains(mouse.x, mouse.y) {
+                let form_changed = self
+                    .form_state
+                    .borrow_mut()
+                    .handle_event(&mut self.form, event);
+                if form_changed {
+                    let show_all = self.form_state.borrow().submitted;
+                    self.update_form_validation(show_all);
+                    changed = true;
+                }
+            }
+            if (self.focus == FocusPanel::SearchInput || search.contains(mouse.x, mouse.y))
+                && self.search_input.handle_event(event)
+            {
+                changed = true;
+            }
+            if (self.focus == FocusPanel::PasswordInput || password_rect.contains(mouse.x, mouse.y))
+                && self.password_input.handle_event(event)
+            {
+                changed = true;
             }
             // Click to place the cursor, double/triple-click, drag to select.
             // The text area ignores what lands outside it.
             if self.textarea.handle_event(event) {
+                changed = true;
+            }
+
+            let after = self.snapshot();
+            if !before.is_equivalent(&after) {
+                let description = self.undo_description_for_focus();
+                self.record_undo(description, before);
+                changed = true;
+            }
+            if changed {
                 self.update_status();
             }
             return Cmd::None;
@@ -1579,5 +1615,49 @@ mod tests {
 
         screen.update(&ctrl_press(KeyCode::Left));
         assert_eq!(render_focused_id(&screen), Some(form_id));
+    }
+
+    #[test]
+    fn mouse_clicks_forward_to_form_and_text_inputs() {
+        use ftui_core::event::MouseEvent;
+
+        let mut screen = FormsInput::new();
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::new(100, 30, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 100, 30));
+
+        // Wheel over the form panel advances focused form field.
+        let form_rect = screen.layout_form.get();
+        let initial_field = screen.form_state.borrow().focused;
+        screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::ScrollDown,
+            form_rect.x + 2,
+            form_rect.y + 3,
+        )));
+        assert_eq!(screen.form_state.borrow().focused, initial_field + 1);
+
+        // Clicking inside search_input focuses it and places its cursor near the clicked column.
+        let search_rect = screen.layout_search.get();
+        screen.search_input.set_value("hello world");
+        screen.view(&mut frame, Rect::new(0, 0, 100, 30));
+        screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            search_rect.x + 12, // 10-col "Search" badge + offset 2 into "hello world"
+            search_rect.y,
+        )));
+        assert_eq!(screen.focus, FocusPanel::SearchInput);
+        assert_eq!(screen.search_input.cursor(), 2);
+
+        // Clicking inside password_input focuses it and moves its cursor.
+        let pw_rect = screen.layout_password.get();
+        screen.password_input.set_value("secret");
+        screen.view(&mut frame, Rect::new(0, 0, 100, 30));
+        screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            pw_rect.x + 13, // 10-col "Password" badge + offset 3 into "secret"
+            pw_rect.y,
+        )));
+        assert_eq!(screen.focus, FocusPanel::PasswordInput);
+        assert_eq!(screen.password_input.cursor(), 3);
     }
 }

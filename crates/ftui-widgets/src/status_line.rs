@@ -20,7 +20,7 @@
 use crate::{Widget, apply_style, draw_text_span};
 use ftui_core::geometry::Rect;
 use ftui_render::cell::Cell;
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_text::display_width;
 
@@ -88,14 +88,24 @@ impl<'a> StatusItem<'a> {
         }
     }
 
-    /// Render this item to a string.
+    /// Render this item to a string (using Unicode spinner glyphs).
     fn render_to_string(&self) -> String {
+        self.render_to_string_with_unicode(true)
+    }
+
+    /// Render this item to a string, selecting ASCII spinner glyphs when `use_unicode` is false.
+    fn render_to_string_with_unicode(&self, use_unicode: bool) -> String {
         match self {
             Self::Text(s) => (*s).to_string(),
             Self::Spinner(idx) => {
-                // Simple spinner frames
-                const FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-                FRAMES[*idx % FRAMES.len()].to_string()
+                const UNICODE_FRAMES: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+                const ASCII_FRAMES: &[char] = &['|', '/', '-', '\\'];
+                let frames = if use_unicode {
+                    UNICODE_FRAMES
+                } else {
+                    ASCII_FRAMES
+                };
+                frames[*idx % frames.len()].to_string()
             }
             Self::Progress { current, total } => {
                 let pct = current.saturating_mul(100).checked_div(*total).unwrap_or(0);
@@ -117,6 +127,7 @@ pub struct StatusLine<'a> {
     right: Vec<StatusItem<'a>>,
     style: Style,
     separator: &'a str,
+    hit_id: Option<HitId>,
 }
 
 impl<'a> StatusLine<'a> {
@@ -128,7 +139,18 @@ impl<'a> StatusLine<'a> {
             right: Vec::new(),
             style: Style::default(),
             separator: " ",
+            hit_id: None,
         }
+    }
+
+    /// Set a hit ID for per-segment mouse hit registration.
+    ///
+    /// Each non-spacer item registers a `HitRegion::Content` span whose `data`
+    /// is its flat logical index across `(left, center, right)` in order.
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
+        self
     }
 
     /// Add an item to the left region.
@@ -207,6 +229,8 @@ impl<'a> StatusLine<'a> {
         max_x: u16,
         style: Style,
         rtl: bool,
+        use_unicode: bool,
+        base_hit_index: usize,
     ) -> u16 {
         let available = max_x.saturating_sub(x) as usize;
         let fixed_width = self.items_fixed_width(items);
@@ -221,7 +245,7 @@ impl<'a> StatusLine<'a> {
         // items keep priority and only trailing items truncate — mirroring LTR.
         if rtl && fixed_width > available {
             let mut cursor_right = max_x;
-            for item in items {
+            for (idx, item) in items.iter().enumerate() {
                 if cursor_right <= x {
                     break;
                 }
@@ -239,11 +263,21 @@ impl<'a> StatusLine<'a> {
                         break;
                     }
                 }
-                let text = item.render_to_string();
+                let text = item.render_to_string_with_unicode(use_unicode);
                 let text_w = display_width(&text).min(usize::from(u16::MAX)) as u16;
                 let avail = cursor_right.saturating_sub(x);
                 let item_x = cursor_right.saturating_sub(text_w).max(x);
                 draw_text_span(frame, item_x, y, &text, style, cursor_right);
+                if let Some(id) = self.hit_id
+                    && cursor_right > item_x
+                {
+                    frame.register_hit(
+                        Rect::new(item_x, y, cursor_right.saturating_sub(item_x), 1),
+                        id,
+                        HitRegion::Content,
+                        (base_hit_index + idx) as u64,
+                    );
+                }
                 cursor_right = item_x;
                 prev_item = true;
                 if text_w >= avail {
@@ -254,12 +288,9 @@ impl<'a> StatusLine<'a> {
         }
 
         let len = items.len();
-        for idx in 0..len {
-            let item = if rtl {
-                &items[len - 1 - idx]
-            } else {
-                &items[idx]
-            };
+        for step in 0..len {
+            let logical_idx = if rtl { len - 1 - step } else { step };
+            let item = &items[logical_idx];
             if x >= max_x {
                 break;
             }
@@ -284,8 +315,19 @@ impl<'a> StatusLine<'a> {
                 }
             }
 
-            let text = item.render_to_string();
+            let text = item.render_to_string_with_unicode(use_unicode);
+            let start_x = x;
             x = draw_text_span(frame, x, y, &text, style, max_x);
+            if let Some(id) = self.hit_id
+                && x > start_x
+            {
+                frame.register_hit(
+                    Rect::new(start_x, y, x.saturating_sub(start_x), 1),
+                    id,
+                    HitRegion::Content,
+                    (base_hit_index + logical_idx) as u64,
+                );
+            }
             prev_item = true;
         }
 
@@ -326,6 +368,9 @@ impl Widget for StatusLine<'_> {
         }
 
         let rtl = frame.text_direction.is_rtl();
+        let use_unicode = deg.use_unicode_borders();
+        let center_base = self.left.len();
+        let right_base = self.left.len() + self.center.len();
         let width = area.width as usize;
         let left_width = self.items_fixed_width(&self.left);
         let center_width = self.items_fixed_width(&self.center);
@@ -369,7 +414,17 @@ impl Widget for StatusLine<'_> {
 
             // Visual left: logical end (`self.right`), keeping narrow-width priority.
             if !self.right.is_empty() {
-                self.render_items(frame, &self.right, area.x, area.y, end_max, style, true);
+                self.render_items(
+                    frame,
+                    &self.right,
+                    area.x,
+                    area.y,
+                    end_max,
+                    style,
+                    true,
+                    use_unicode,
+                    right_base,
+                );
             }
 
             // Center region (if it fits).
@@ -382,6 +437,8 @@ impl Widget for StatusLine<'_> {
                     start_anchor,
                     style,
                     true,
+                    use_unicode,
+                    center_base,
                 );
             }
 
@@ -395,6 +452,8 @@ impl Widget for StatusLine<'_> {
                     area.right(),
                     style,
                     true,
+                    use_unicode,
+                    0,
                 );
             }
         } else {
@@ -418,12 +477,32 @@ impl Widget for StatusLine<'_> {
 
             // Render left items
             if !self.left.is_empty() {
-                self.render_items(frame, &self.left, left_x, area.y, left_max_x, style, false);
+                self.render_items(
+                    frame,
+                    &self.left,
+                    left_x,
+                    area.y,
+                    left_max_x,
+                    style,
+                    false,
+                    use_unicode,
+                    0,
+                );
             }
 
             // Render center items (if they fit)
             if center_can_render {
-                self.render_items(frame, &self.center, center_x, area.y, right_x, style, false);
+                self.render_items(
+                    frame,
+                    &self.center,
+                    center_x,
+                    area.y,
+                    right_x,
+                    style,
+                    false,
+                    use_unicode,
+                    center_base,
+                );
             }
 
             // Render right items
@@ -436,6 +515,8 @@ impl Widget for StatusLine<'_> {
                     area.right(),
                     style,
                     false,
+                    use_unicode,
+                    right_base,
                 );
             }
         }
@@ -939,6 +1020,44 @@ mod tests {
         assert!(
             !row6.contains("CENTER"),
             "Overflowing center with spacer must be skipped: '{row6}'"
+        );
+    }
+
+    #[test]
+    fn status_line_registers_per_segment_hits_and_ascii_spinner_fallback() {
+        use ftui_render::budget::DegradationLevel;
+
+        let id = HitId::new(77);
+        let status = StatusLine::new()
+            .left(StatusItem::text("MODE"))
+            .left(StatusItem::Spinner(0))
+            .center(StatusItem::text("MID"))
+            .right(StatusItem::text("END"))
+            .hit_id(id);
+        let area = Rect::new(0, 0, 24, 1);
+        let mut pool = GraphemePool::new();
+
+        // LTR per-segment hit registration.
+        let mut frame = Frame::with_hit_grid(24, 1, &mut pool);
+        status.render(area, &mut frame);
+        assert_eq!(frame.hit_test(0, 0), Some((id, HitRegion::Content, 0))); // MODE
+        assert_eq!(frame.hit_test(5, 0), Some((id, HitRegion::Content, 1))); // Spinner
+        assert_eq!(frame.hit_test(23, 0), Some((id, HitRegion::Content, 3))); // END
+
+        // RTL mirrors segments while keeping logical hit indices intact.
+        let mut rtl = Frame::with_hit_grid(24, 1, &mut pool);
+        rtl.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        status.render(area, &mut rtl);
+        assert_eq!(rtl.hit_test(0, 0), Some((id, HitRegion::Content, 3))); // END on visual left
+        assert_eq!(rtl.hit_test(23, 0), Some((id, HitRegion::Content, 0))); // MODE on visual right
+
+        // SimpleBorders (ASCII degradation) swaps Braille spinner for ASCII '|'.
+        let mut ascii_frame = Frame::new(24, 1, &mut pool);
+        ascii_frame.buffer.degradation = DegradationLevel::SimpleBorders;
+        status.render(area, &mut ascii_frame);
+        assert_eq!(
+            ascii_frame.buffer.get(5, 0).unwrap().content.as_char(),
+            Some('|')
         );
     }
 }

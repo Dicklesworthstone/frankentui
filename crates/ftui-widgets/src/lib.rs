@@ -317,7 +317,8 @@ pub use toast::{
 
 // Notification queue manager
 pub use notification_queue::{
-    NotificationPriority, NotificationQueue, QueueAction, QueueConfig, QueueStats,
+    NotificationPriority, NotificationQueue, NotificationStack, QueueAction, QueueConfig,
+    QueueStats,
 };
 
 // Re-export accessibility trait and types for widget implementations.

@@ -18,15 +18,18 @@ use ftui_extras::filepicker::{FileEntry, FileKind, FilePicker, FilePickerFilter,
 use ftui_extras::filesize;
 use ftui_extras::syntax::SyntaxHighlighter;
 use ftui_layout::{Constraint, Flex};
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_runtime::Cmd;
 use ftui_style::Style;
 use ftui_text::{Line, Span, Text, display_width, grapheme_width, graphemes};
 use ftui_widgets::Widget;
 use ftui_widgets::block::{Alignment, Block};
 use ftui_widgets::borders::{BorderType, Borders};
+use ftui_widgets::mouse::MouseResult;
 use ftui_widgets::paragraph::Paragraph;
 use ftui_widgets::tree::{Tree, TreeGuides, TreeNode};
+
+const FILE_PICKER_HIT_ID: HitId = HitId::new(0xF11E);
 
 use super::{HelpEntry, Screen};
 use crate::theme;
@@ -132,7 +135,10 @@ pub struct FileBrowser {
     show_hidden: bool,
     entries: Vec<FileEntry>,
     layout_tree: Cell<Rect>,
+    layout_tree_inner: Cell<Rect>,
     layout_picker: Cell<Rect>,
+    layout_picker_list: Cell<Rect>,
+    picker_scroll: Cell<usize>,
     layout_preview: Cell<Rect>,
 }
 
@@ -150,6 +156,7 @@ impl FileBrowser {
             .with_show_root(true);
         let entries = simulated_entries();
         let mut picker = FilePicker::new(entries.clone());
+        picker.set_hit_id(Some(FILE_PICKER_HIT_ID));
         picker.set_accessibility_id(Some(0xF11E_BA55_0000_0001));
         picker.set_path("/home/user/projects/my-app");
         picker.set_style(Self::picker_style());
@@ -173,7 +180,10 @@ impl FileBrowser {
             show_hidden: false,
             entries,
             layout_tree: Cell::new(Rect::default()),
+            layout_tree_inner: Cell::new(Rect::default()),
             layout_picker: Cell::new(Rect::default()),
+            layout_picker_list: Cell::new(Rect::default()),
+            picker_scroll: Cell::new(0),
             layout_preview: Cell::new(Rect::default()),
         }
     }
@@ -375,6 +385,7 @@ impl FileBrowser {
             .style(border_style);
 
         block.render_with_children(area, frame, |inner, frame| {
+            self.layout_tree_inner.set(inner);
             if inner.is_empty() {
                 return;
             }
@@ -457,6 +468,8 @@ impl FileBrowser {
                 inner.width,
                 inner.height.saturating_sub(2),
             );
+            self.layout_picker_list.set(list_area);
+            self.picker_scroll.set(scroll);
 
             self.picker.push_accessibility_window(
                 list_area,
@@ -905,14 +918,44 @@ impl Screen for FileBrowser {
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
         if let Event::Mouse(mouse) = event {
             let tree = self.layout_tree.get();
+            let tree_inner = self.layout_tree_inner.get();
             let picker = self.layout_picker.get();
+            let picker_list = self.layout_picker_list.get();
             let preview = self.layout_preview.get();
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if tree.contains(mouse.x, mouse.y) {
                         self.focus = Panel::FileTree;
+                        if tree_inner.contains(mouse.x, mouse.y) {
+                            let row = usize::from(mouse.y.saturating_sub(tree_inner.y));
+                            let visible = self.tree.root().visible_count();
+                            if row < visible {
+                                if self.tree_selected == row {
+                                    let toggle = KeyEvent::new(KeyCode::Enter);
+                                    let _ = self.tree.handle_key(&toggle, self.tree_selected);
+                                    let new_visible = self.tree.root().visible_count().max(1);
+                                    self.tree_selected = self.tree_selected.min(new_visible - 1);
+                                } else {
+                                    self.tree_selected = row;
+                                }
+                            }
+                        }
                     } else if picker.contains(mouse.x, mouse.y) {
                         self.focus = Panel::FilePicker;
+                        if picker_list.contains(mouse.x, mouse.y) {
+                            let row = usize::from(mouse.y.saturating_sub(picker_list.y));
+                            let idx = self.picker_scroll.get().saturating_add(row);
+                            let hit = Some((FILE_PICKER_HIT_ID, HitRegion::Content, idx as u64));
+                            match self.picker.handle_mouse(mouse, hit) {
+                                MouseResult::Selected(_) => {
+                                    self.preview_scroll = 0;
+                                }
+                                MouseResult::Activated(_) => {
+                                    self.enter_selected_directory();
+                                }
+                                _ => {}
+                            }
+                        }
                     } else if preview.contains(mouse.x, mouse.y) {
                         self.focus = Panel::Preview;
                     }
@@ -1510,6 +1553,64 @@ mod tests {
                 .state
                 .expanded,
             Some(false)
+        );
+    }
+
+    #[test]
+    fn mouse_clicks_select_and_toggle_tree_and_picker_rows() {
+        use ftui_core::event::MouseEvent;
+
+        let mut screen = FileBrowser::new();
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(120, 40, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 120, 40));
+
+        // Clicking row 1 ("src") in FileTree selects it; clicking it again collapses it.
+        let tree_inner = screen.layout_tree_inner.get();
+        let visible_before = screen.tree.root().visible_count();
+        let click_tree_src = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            tree_inner.x + 1,
+            tree_inner.y + 1,
+        ));
+        screen.update(&click_tree_src);
+        assert_eq!(screen.focus, Panel::FileTree);
+        assert_eq!(screen.tree_selected, 1);
+        assert_eq!(screen.tree.root().visible_count(), visible_before);
+
+        screen.update(&click_tree_src);
+        assert!(
+            screen.tree.root().visible_count() < visible_before,
+            "re-clicking selected expandable tree node must toggle it"
+        );
+
+        // Clicking row 2 in FilePicker selects entry 2; clicking an already-selected directory enters it.
+        let picker_list = screen.layout_picker_list.get();
+        let click_row2 = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            picker_list.x + 2,
+            picker_list.y + 2,
+        ));
+        screen.update(&click_row2);
+        assert_eq!(screen.focus, Panel::FilePicker);
+        assert_eq!(screen.picker.selected_index(), 2);
+
+        // Row 0 is a directory (entries are sorted directories-first); click once to select, again to enter.
+        let start_path = screen.current_path().to_string();
+        let click_dir0 = Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            picker_list.x + 2,
+            picker_list.y,
+        ));
+        screen.update(&click_dir0);
+        assert_eq!(screen.picker.selected_index(), 0);
+        assert_eq!(screen.current_path(), start_path);
+
+        screen.update(&click_dir0);
+        assert_ne!(
+            screen.current_path(),
+            start_path,
+            "re-clicking selected directory in FilePicker must enter it"
         );
     }
 }

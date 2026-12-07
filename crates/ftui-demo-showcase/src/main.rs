@@ -176,6 +176,9 @@ fn main() -> ExitCode {
     let enable_kitty = std::env::var("FTUI_DEMO_ENABLE_KITTY_KEYBOARD")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
+    let enable_gestures = std::env::var("FTUI_DEMO_ENABLE_GESTURES")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
 
     let inline_auto_remeasure = matches!(screen_mode, ScreenMode::InlineAuto { .. })
         .then(ftui_runtime::InlineAutoRemeasureConfig::default);
@@ -186,6 +189,7 @@ fn main() -> ExitCode {
         budget,
         focus_reporting: enable_focus,
         kitty_keyboard: enable_kitty,
+        gestures: enable_gestures.then(ftui_core::gesture::GestureConfig::default),
         ..ProgramConfig::default()
     };
     let config = apply_evidence_config(config);

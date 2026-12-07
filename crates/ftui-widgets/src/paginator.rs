@@ -4,7 +4,7 @@
 
 use crate::{Widget, clear_text_row, draw_text_span};
 use ftui_core::geometry::Rect;
-use ftui_render::frame::Frame;
+use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_text::display_width;
 
@@ -28,6 +28,7 @@ pub struct Paginator<'a> {
     style: Style,
     active_symbol: &'a str,
     inactive_symbol: &'a str,
+    hit_id: Option<HitId>,
 }
 
 impl<'a> Default for Paginator<'a> {
@@ -39,6 +40,7 @@ impl<'a> Default for Paginator<'a> {
             style: Style::default(),
             active_symbol: "*",
             inactive_symbol: ".",
+            hit_id: None,
         }
     }
 }
@@ -89,6 +91,18 @@ impl<'a> Paginator<'a> {
     pub fn dots_symbols(mut self, active: &'a str, inactive: &'a str) -> Self {
         self.active_symbol = active;
         self.inactive_symbol = inactive;
+        self
+    }
+
+    /// Set a hit ID for mouse hit registration.
+    ///
+    /// In [`PaginatorMode::Dots`] (when dots fit), each dot registers a
+    /// [`HitRegion::Button`] whose `data` is its 1-based page number (`1..=total`).
+    /// In text modes, the rendered span registers [`HitRegion::Content`] with the
+    /// current 1-based page number.
+    #[must_use]
+    pub fn hit_id(mut self, id: HitId) -> Self {
+        self.hit_id = Some(id);
         self
     }
 
@@ -209,6 +223,8 @@ impl Widget for Paginator<'_> {
         clear_text_row(frame, area, style);
 
         let is_rtl = frame.text_direction.is_rtl();
+        let rendered_dots = self.mode == PaginatorMode::Dots
+            && self.format_dots_dir(area.width as usize, is_rtl).is_some();
         let text = self.format_for_width_dir(area.width as usize, is_rtl);
         if text.is_empty() {
             return;
@@ -220,7 +236,48 @@ impl Widget for Paginator<'_> {
         } else {
             area.x
         };
-        draw_text_span(frame, draw_x, area.y, &text, style, area.right());
+        let end_x = draw_text_span(frame, draw_x, area.y, &text, style, area.right());
+
+        if let Some(id) = self.hit_id {
+            let (current, total) = self.normalized_pages();
+            if rendered_dots && total > 0 {
+                let mut cx = draw_x;
+                let register_dot = |frame: &mut Frame, cx: &mut u16, page: u64| {
+                    let sym = if page == current {
+                        self.active_symbol
+                    } else {
+                        self.inactive_symbol
+                    };
+                    let w = u16::try_from(display_width(sym)).unwrap_or(u16::MAX);
+                    if w > 0 && *cx < area.right() {
+                        let clamped_w = w.min(area.right().saturating_sub(*cx));
+                        frame.register_hit(
+                            Rect::new(*cx, area.y, clamped_w, 1),
+                            id,
+                            HitRegion::Button,
+                            page,
+                        );
+                        *cx = cx.saturating_add(clamped_w);
+                    }
+                };
+                if is_rtl {
+                    for page in (1..=total).rev() {
+                        register_dot(frame, &mut cx, page);
+                    }
+                } else {
+                    for page in 1..=total {
+                        register_dot(frame, &mut cx, page);
+                    }
+                }
+            } else if end_x > draw_x {
+                frame.register_hit(
+                    Rect::new(draw_x, area.y, end_x.saturating_sub(draw_x), 1),
+                    id,
+                    HitRegion::Content,
+                    current,
+                );
+            }
+        }
 
         if frame.a11y_enabled() {
             let row = Rect::new(area.x, area.y, area.width, 1);
@@ -576,5 +633,43 @@ mod tests {
             })
             .collect();
         assert_eq!(row, "     ....*");
+    }
+
+    #[test]
+    fn paginator_registers_clickable_ltr_and_rtl_dot_hit_regions() {
+        let id = HitId::new(88);
+        let area = Rect::new(0, 0, 10, 1);
+        let mut pool = GraphemePool::new();
+
+        // LTR dots: pages 1..=5 sit at x = 0..5.
+        let mut ltr = Frame::with_hit_grid(10, 1, &mut pool);
+        Paginator::with_pages(2, 5)
+            .mode(PaginatorMode::Dots)
+            .hit_id(id)
+            .render(area, &mut ltr);
+        for page in 1..=5u64 {
+            assert_eq!(
+                ltr.hit_test((page - 1) as u16, 0),
+                Some((id, HitRegion::Button, page))
+            );
+        }
+
+        // RTL dots: right-aligned at x = 5..10 with page 5 on the left (x=5) and page 1 on the right (x=9).
+        let mut rtl = Frame::with_hit_grid(10, 1, &mut pool);
+        rtl.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        Paginator::with_pages(2, 5)
+            .mode(PaginatorMode::Dots)
+            .hit_id(id)
+            .render(area, &mut rtl);
+        assert_eq!(rtl.hit_test(5, 0), Some((id, HitRegion::Button, 5)));
+        assert_eq!(rtl.hit_test(9, 0), Some((id, HitRegion::Button, 1)));
+
+        // Compact text mode registers HitRegion::Content with current page.
+        let mut compact = Frame::with_hit_grid(10, 1, &mut pool);
+        Paginator::with_pages(3, 5)
+            .mode(PaginatorMode::Compact)
+            .hit_id(id)
+            .render(area, &mut compact);
+        assert_eq!(compact.hit_test(0, 0), Some((id, HitRegion::Content, 3)));
     }
 }

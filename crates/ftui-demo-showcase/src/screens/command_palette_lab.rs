@@ -11,9 +11,7 @@
 use std::cell::Cell;
 use web_time::Instant;
 
-use ftui_core::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEventKind,
-};
+use ftui_core::event::{Event, KeyCode, KeyEvent, KeyEventKind, Modifiers};
 use ftui_core::geometry::Rect;
 use ftui_layout::{Constraint, Flex};
 use ftui_render::frame::Frame;
@@ -174,43 +172,19 @@ impl CommandPaletteEvidenceLab {
         }
     }
 
-    /// Handle mouse interactions on the palette area.
-    fn handle_mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
+    /// Forward real mouse events to the embedded palette when inside its bounds,
+    /// keeping the lab palette open if an item is activated.
+    fn handle_mouse(&mut self, event: &Event, x: u16, y: u16) {
         let area = self.layout_palette.get();
         if !area.contains(x, y) {
             return;
         }
-        match kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                // Clicking navigates results via keyboard events
-                let event = Event::Key(KeyEvent {
-                    code: KeyCode::Enter,
-                    modifiers: Modifiers::NONE,
-                    kind: KeyEventKind::Press,
-                });
-                let _ = self.palette.handle_event(&event);
-            }
-            MouseEventKind::ScrollUp => {
-                let event = Event::Key(KeyEvent {
-                    code: KeyCode::Up,
-                    modifiers: Modifiers::NONE,
-                    kind: KeyEventKind::Press,
-                });
-                for _ in 0..3 {
-                    let _ = self.palette.handle_event(&event);
-                }
-            }
-            MouseEventKind::ScrollDown => {
-                let event = Event::Key(KeyEvent {
-                    code: KeyCode::Down,
-                    modifiers: Modifiers::NONE,
-                    kind: KeyEventKind::Press,
-                });
-                for _ in 0..3 {
-                    let _ = self.palette.handle_event(&event);
-                }
-            }
-            _ => {}
+        let prev_query = self.palette.query().to_string();
+        let action = self.palette.handle_event(event);
+        if action.is_some() || !self.palette.is_visible() {
+            self.record_shortcut_used("Enter");
+            self.palette.open();
+            self.palette.set_query(&prev_query);
         }
     }
 
@@ -500,7 +474,7 @@ impl Screen for CommandPaletteEvidenceLab {
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
         if let Event::Mouse(mouse) = event {
-            self.handle_mouse(mouse.kind, mouse.x, mouse.y);
+            self.handle_mouse(event, mouse.x, mouse.y);
             return Cmd::None;
         }
         if let Event::Key(KeyEvent {
@@ -572,7 +546,12 @@ impl Screen for CommandPaletteEvidenceLab {
             }
         }
 
+        let prev_query = self.palette.query().to_string();
         let _ = self.palette.handle_event(event);
+        if !self.palette.is_visible() {
+            self.palette.open();
+            self.palette.set_query(&prev_query);
+        }
         Cmd::None
     }
 
@@ -967,7 +946,7 @@ mod tests {
     #[test]
     fn scroll_down_on_palette_navigates() {
         use super::Screen;
-        use ftui_core::event::MouseEvent;
+        use ftui_core::event::{MouseEvent, MouseEventKind};
         let mut lab = CommandPaletteEvidenceLab::new();
         // Clear query to get all results (default "log" query has only 1 match)
         lab.palette.set_query("");
@@ -989,7 +968,7 @@ mod tests {
     #[test]
     fn scroll_up_on_palette_navigates() {
         use super::Screen;
-        use ftui_core::event::MouseEvent;
+        use ftui_core::event::{MouseEvent, MouseEventKind};
         let mut lab = CommandPaletteEvidenceLab::new();
         // Clear query to get all results
         lab.palette.set_query("");
@@ -1013,7 +992,7 @@ mod tests {
     #[test]
     fn mouse_outside_palette_ignored() {
         use super::Screen;
-        use ftui_core::event::MouseEvent;
+        use ftui_core::event::{MouseEvent, MouseEventKind};
         let mut lab = CommandPaletteEvidenceLab::new();
         lab.layout_palette.set(Rect::new(0, 0, 40, 20));
         let initial = lab.palette.selected_index();
@@ -1028,21 +1007,29 @@ mod tests {
     #[test]
     fn click_on_palette_executes() {
         use super::Screen;
-        use ftui_core::event::MouseEvent;
+        use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
         let mut lab = CommandPaletteEvidenceLab::new();
-        lab.layout_palette.set(Rect::new(0, 0, 40, 20));
-        // Click should not panic
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(100, 30, &mut pool);
+        lab.view(&mut frame, Rect::new(0, 0, 100, 30));
+        let area = lab.layout_palette.get();
+        // Clicking inside the rendered palette forwards directly and keeps the embedded lab open.
         lab.update(&Event::Mouse(MouseEvent::new(
             MouseEventKind::Down(MouseButton::Left),
-            10,
-            10,
+            area.x + 3,
+            area.y + 4,
         )));
+        assert!(
+            lab.palette.is_visible(),
+            "embedded lab palette must remain visible after mouse click"
+        );
+        assert_eq!(lab.palette.query(), "log");
     }
 
     #[test]
     fn mouse_move_ignored() {
         use super::Screen;
-        use ftui_core::event::MouseEvent;
+        use ftui_core::event::{MouseEvent, MouseEventKind};
         let mut lab = CommandPaletteEvidenceLab::new();
         lab.layout_palette.set(Rect::new(0, 0, 40, 20));
         let initial = lab.palette.selected_index();

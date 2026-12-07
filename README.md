@@ -664,6 +664,7 @@ export FTUI_DEMO_EVIDENCE_JSONL=/path/to/evidence.jsonl  # write rendering evide
 # export FTUI_DEMO_TOUR_SPEED=1.0       # --tour-speed; speed multiplier
 # export FTUI_DEMO_TOUR_START_STEP=1    # --tour-start-step; 1-indexed
 # export FTUI_DEMO_PANE_WORKSPACE=/path/to/panes.json  # --pane-workspace; persisted layout
+# export FTUI_DEMO_ENABLE_GESTURES=1    # semantic mouse gestures (swipe/click/drag; default: 1)
 ```
 
 For the full showcase CLI and environment list, including tour and VFX controls,

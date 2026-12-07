@@ -50,7 +50,7 @@ pub use ftui_core::animation;
 pub use ftui_core::cursor::{CursorManager, CursorSaveStrategy};
 pub use ftui_core::cx::{Cx, CxController, CxError, LabClock};
 pub use ftui_core::event::{
-    ClipboardEvent, ClipboardSource, Event, KeyCode, KeyEvent, KeyEventKind, Modifiers,
+    ClipboardEvent, ClipboardSource, Event, ImeEvent, KeyCode, KeyEvent, KeyEventKind, Modifiers,
     MouseButton, MouseEvent, MouseEventKind, PasteEvent, TerminalResponse,
 };
 pub use ftui_core::event_coalescer::EventCoalescer;
@@ -63,10 +63,11 @@ pub use ftui_core::terminal_session::{SessionOptions, TerminalSession};
 
 // --- Render re-exports -----------------------------------------------------
 
+pub use ftui_render::budget::DegradationLevel;
 pub use ftui_render::buffer::Buffer;
 pub use ftui_render::cell::{Cell, CellAttrs, PackedRgba};
 pub use ftui_render::diff::BufferDiff;
-pub use ftui_render::frame::{Frame, TextDirection};
+pub use ftui_render::frame::{Frame, HitData, HitGrid, HitId, HitRegion, TextDirection};
 pub use ftui_render::grapheme_pool::GraphemePool;
 pub use ftui_render::link_registry::LinkRegistry;
 pub use ftui_render::presenter::Presenter;
@@ -81,7 +82,7 @@ pub use ftui_style::{
 
 // --- Accessibility re-exports ----------------------------------------------
 
-pub use ftui_a11y::AccessibilityPreferences;
+pub use ftui_a11y::{AccessibilityPreferences, Accessible};
 
 // --- Runtime re-exports (feature-gated for wasm32 compatibility) ----------
 
@@ -92,12 +93,14 @@ pub use ftui_a11y::AccessibilityPreferences;
 pub use ftui_runtime::DefaultProgram;
 #[cfg(feature = "runtime")]
 pub use ftui_runtime::{
-    A11yTree, AccessibilityFrame, App, Cmd, DEFAULT_BACKEND, EffectQueueConfig, FileEvent,
-    FileWatcher, InlineAutoRemeasureConfig, Locale, LocaleContext, LocaleOverride, Model,
-    NO_BACKEND_MESSAGE, PredictiveConfig, Program, ProgramConfig, ResizeBehavior,
-    RuntimeDiffConfig, ScreenMode, ScreenReaderAnnouncement, ScreenReaderPolicy, Subscription,
-    SubscriptionSender, TaskSpec, TerminalWriter, TickDecision, TickStrategy, TickStrategyKind,
-    UiAnchor, current_locale, detect_system_locale, file_watcher, set_locale, tick_every,
+    A11yTree, AccessibilityFrame, App, CancellationSource, CancellationToken, Cmd, DEFAULT_BACKEND,
+    EffectQueueConfig, FileEvent, FileWatcher, InlineAutoRemeasureConfig, InputMacro, Locale,
+    LocaleContext, LocaleOverride, MacroPlayer, MacroRecorder, Model, MouseCapturePolicy,
+    NO_BACKEND_MESSAGE, PredictiveConfig, ProcessSubscription, Program, ProgramConfig,
+    ProgramSimulator, ResizeBehavior, RetryPolicy, RuntimeDiffConfig, ScreenMode,
+    ScreenReaderAnnouncement, ScreenReaderPolicy, Subscription, SubscriptionSender, TaskSpec,
+    TerminalWriter, TickDecision, TickStrategy, TickStrategyKind, UiAnchor, current_locale,
+    detect_system_locale, file_watcher, set_locale, tick_every,
 };
 
 // --- Widget traits ----------------------------------------------------------
@@ -357,5 +360,32 @@ mod tests {
         let _rec = crate::prelude::GestureRecognizer::new(_cfg);
         let _dir = crate::prelude::SwipeDirection::Left;
         let _ev = crate::prelude::SemanticEvent::DragCancel;
+
+        // Verify newly added top-level facade re-exports resolve cleanly.
+        let _hit_id = crate::HitId::new(1);
+        let _hit_reg = crate::HitRegion::Content;
+        let _hit_grid = crate::HitGrid::new(4, 2);
+        let _deg = crate::DegradationLevel::Full;
+        fn _assert_types(
+            _: Option<crate::ImeEvent>,
+            _: Option<crate::HitData>,
+            _: Option<&dyn crate::Accessible>,
+        ) {
+        }
+        #[cfg(feature = "runtime")]
+        {
+            let _src = crate::CancellationSource::new();
+            let _tok: crate::CancellationToken = _src.token();
+            let _policy = crate::MouseCapturePolicy::Auto;
+            let _retry = crate::RetryPolicy::no_retry();
+            let rec_macro = crate::MacroRecorder::new("test");
+            let recorded: crate::InputMacro = rec_macro.finish();
+            let _player = crate::MacroPlayer::new(&recorded);
+            fn _assert_runtime_types<M: crate::Model>(
+                _: Option<crate::ProcessSubscription<crate::Event>>,
+                _: Option<crate::ProgramSimulator<M>>,
+            ) {
+            }
+        }
     }
 }
