@@ -563,3 +563,104 @@ test("host_lifecycle_guards_resize_focus_preventDefault_clipboard_and_a11y_prefs
   assert.equal(host.recomputeMetrics(), false);
 });
 
+test("host_drains_a11y_updates_and_wires_locale_gestures_and_screen_navigation", async () => {
+  const dom = createFakeDom({ clientWidth: 800, clientHeight: 480, cellW: 10, cellH: 20 });
+  dom.win.navigator = { language: "ar-EG" };
+  const langListeners = new Set();
+  const origAdd = dom.win.addEventListener.bind(dom.win);
+  const origRemove = dom.win.removeEventListener.bind(dom.win);
+  dom.win.addEventListener = (type, fn) => {
+    if (type === "languagechange") langListeners.add(fn);
+    return origAdd(type, fn);
+  };
+  dom.win.removeEventListener = (type, fn) => {
+    if (type === "languagechange") langListeners.delete(fn);
+    return origRemove(type, fn);
+  };
+
+  class ExtendedContractRunner extends ContractMockRunner {
+    constructor(cols, rows) {
+      super(cols, rows);
+      this._locale = "en";
+      this._gestures = false;
+      this._a11ySeq = 0;
+      this._slugs = ["dashboard", "shakespeare", "notifications"];
+    }
+    setLocale(tag) {
+      this._locale = String(tag);
+    }
+    locale() {
+      return this._locale;
+    }
+    setGesturesEnabled(enabled) {
+      this._gestures = Boolean(enabled);
+    }
+    gesturesEnabled() {
+      return this._gestures;
+    }
+    gotoScreen(idx) {
+      if (idx < 0 || idx >= this._slugs.length) return false;
+      this.screenIdx = idx;
+      this.dirty = true;
+      return true;
+    }
+    gotoScreenSelector(sel) {
+      const idx = this._slugs.indexOf(String(sel));
+      return idx >= 0 ? this.gotoScreen(idx) : false;
+    }
+    screenSlugs() {
+      return [...this._slugs];
+    }
+    takeAccessibilityUpdateJson() {
+      this._a11ySeq += 1;
+      return JSON.stringify({
+        frame_id: String(this.frame),
+        seq: this._a11ySeq,
+        mirror: `screen=${this._slugs[this.screenIdx] || "unknown"}`,
+        speech: [],
+      });
+    }
+  }
+
+  const receivedUpdates = [];
+  const host = await mountShowcase({
+    container: dom.container,
+    gestures: true,
+    onAccessibilityUpdate: (u) => receivedUpdates.push(u),
+    RunnerClass: ExtendedContractRunner,
+  });
+
+  // Initial locale synced from navigator.language, gestures enabled, and init a11y drained.
+  assert.equal(host.locale(), "ar-EG");
+  assert.equal(host.gesturesEnabled(), true);
+  assert.equal(receivedUpdates.length, 1);
+  assert.equal(host.accessibilityUpdate()?.seq, 1);
+
+  // languagechange updates runner locale dynamically.
+  dom.win.navigator.language = "he-IL";
+  dom.win.dispatchEvent({ type: "languagechange" });
+  assert.equal(host.locale(), "he-IL");
+
+  // Explicit setters and navigation helpers work, and explicit setLocale detaches browser languagechange.
+  host.setLocale("fr");
+  assert.equal(host.locale(), "fr");
+  dom.win.navigator.language = "de-DE";
+  dom.win.dispatchEvent({ type: "languagechange" });
+  assert.equal(host.locale(), "fr");
+  assert.equal(langListeners.size, 0);
+  host.setGesturesEnabled(false);
+  assert.equal(host.gesturesEnabled(), false);
+  assert.deepEqual(host.screenSlugs(), ["dashboard", "shakespeare", "notifications"]);
+  assert.equal(host.gotoScreenSelector("notifications"), true);
+  assert.equal(host.gotoScreen(1), true);
+
+  // Rendered step drains subsequent accessibility updates.
+  host.stepOnce(16.0);
+  assert.equal(receivedUpdates.length, 2);
+  assert.equal(host.accessibilityUpdate()?.seq, 2);
+
+  // destroy() unsubscribes languagechange listener.
+  host.destroy();
+  assert.equal(langListeners.size, 0);
+});
+

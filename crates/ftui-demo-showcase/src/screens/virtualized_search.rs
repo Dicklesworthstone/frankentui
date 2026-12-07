@@ -1458,6 +1458,22 @@ impl Screen for VirtualizedSearch {
             );
             return Cmd::none();
         }
+        if let Event::Paste(paste) = event {
+            if self.focus == Focus::Search {
+                let clean: String = paste.text.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    self.query.push_str(&clean);
+                    self.update_filter();
+                    let diag =
+                        DiagnosticEntry::new(DiagnosticEventKind::QueryChange, self.tick_count)
+                            .with_query(&self.query)
+                            .with_filtered_count(self.filtered_rows.len())
+                            .with_context("pasted");
+                    self.record_diagnostic(diag);
+                }
+            }
+            return Cmd::none();
+        }
         if let Event::Key(KeyEvent {
             code,
             modifiers,

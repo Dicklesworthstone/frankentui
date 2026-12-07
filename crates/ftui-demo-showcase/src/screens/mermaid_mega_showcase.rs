@@ -3936,6 +3936,14 @@ impl Screen for MermaidMegaShowcaseScreen {
     type Message = Event;
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
+        if let Event::Paste(paste) = event {
+            if self.state.mode == ShowcaseMode::Search {
+                for ch in paste.text.chars().filter(|c| !c.is_control()) {
+                    self.state.apply(MegaAction::SearchAppendChar(ch));
+                }
+            }
+            return Cmd::None;
+        }
         let action = if let Event::Key(key) = event {
             self.handle_key(key)
         } else if let Event::Mouse(mouse) = event {

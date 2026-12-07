@@ -54,7 +54,9 @@ pub use ftui_core::event::{
     MouseButton, MouseEvent, MouseEventKind, PasteEvent, TerminalResponse,
 };
 pub use ftui_core::event_coalescer::EventCoalescer;
+pub use ftui_core::gesture::{GestureConfig, GestureRecognizer};
 pub use ftui_core::osc52::ClipboardSelection;
+pub use ftui_core::semantic_event::{SemanticEvent, SwipeDirection};
 pub use ftui_core::terminal_capabilities::{ColorDepth, TerminalCapabilities};
 #[cfg(all(not(target_arch = "wasm32"), feature = "crossterm"))]
 pub use ftui_core::terminal_session::{SessionOptions, TerminalSession};
@@ -120,8 +122,9 @@ pub mod prelude {
     };
     pub use crate::{
         AccessibilityPreferences, Buffer, Cx, CxController, CxError, Error, Event, Frame, FrameExt,
-        KeyCode, KeyEvent, LabClock, Modifiers, Result, StatefulWidget, Style, TablePresetId,
-        TableTheme, TextDirection, Theme, Widget,
+        GestureConfig, GestureRecognizer, KeyCode, KeyEvent, LabClock, Modifiers, Result,
+        SemanticEvent, StatefulWidget, Style, SwipeDirection, TablePresetId, TableTheme,
+        TextDirection, Theme, Widget,
     };
 
     #[cfg(feature = "runtime")]
@@ -349,5 +352,10 @@ mod tests {
 
         let tl = Timeline::new();
         assert_eq!(tl.event_count(), 0);
+
+        let _cfg: crate::prelude::GestureConfig = crate::GestureConfig::default();
+        let _rec = crate::prelude::GestureRecognizer::new(_cfg);
+        let _dir = crate::prelude::SwipeDirection::Left;
+        let _ev = crate::prelude::SemanticEvent::DragCancel;
     }
 }

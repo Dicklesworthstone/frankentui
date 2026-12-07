@@ -1316,6 +1316,17 @@ impl Screen for LogSearch {
             self.handle_mouse(event);
             return Cmd::none();
         }
+        if let Event::Paste(paste) = event {
+            if self.mode != UiMode::Normal {
+                let clean: String = paste.text.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    self.query.push_str(&clean);
+                    self.live_update();
+                    self.emit_query_updated("pasted");
+                }
+            }
+            return Cmd::none();
+        }
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {

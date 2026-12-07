@@ -521,6 +521,13 @@ impl Screen for Shakespeare {
             return Cmd::None;
         }
 
+        if let Event::Paste(_) = event {
+            if self.search_active && self.search_input.handle_event(event) {
+                self.perform_search();
+            }
+            return Cmd::None;
+        }
+
         if let Event::Key(key) = event {
             if key.kind != KeyEventKind::Press {
                 return Cmd::None;

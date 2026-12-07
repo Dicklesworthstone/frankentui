@@ -817,6 +817,15 @@ impl Screen for CodeExplorer {
             return Cmd::None;
         }
 
+        if let Event::Paste(_) = event {
+            if self.goto_active {
+                self.goto_input.handle_event(event);
+            } else if self.search_active && self.search_input.handle_event(event) {
+                self.perform_search();
+            }
+            return Cmd::None;
+        }
+
         if let Event::Key(key) = event {
             if key.kind != KeyEventKind::Press {
                 return Cmd::None;

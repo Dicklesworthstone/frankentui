@@ -339,6 +339,8 @@ const INITIAL_ROWS    = parseInt(params.get("rows"), 10) || 24;
 const CELL_WIDTH      = parseInt(params.get("cellWidth"), 10) || 8;
 const CELL_HEIGHT     = parseInt(params.get("cellHeight"), 10) || 16;
 const START_SCREEN    = params.get("screen");
+const URL_LOCALE      = params.get("locale");
+const URL_GESTURES    = params.get("gestures") === "1";
 const URL_ZOOM        = parseFloat(params.get("zoom")) || 0;
 // Console JSONL is extremely expensive at 60fps; enable only when debugging.
 const LOG_JSONL       = params.get("jsonl") === "1";
@@ -1355,6 +1357,13 @@ function pushRunnerInput(input) {
   // A retry on an empty queue can still reject malformed/unsupported input or
   // a payload that exceeds the byte cap. Report the rejection without its text.
   return "rejected";
+}
+
+if (URL_LOCALE && typeof runner.setLocale === "function") {
+  runner.setLocale(URL_LOCALE);
+}
+if (URL_GESTURES && typeof runner.setGesturesEnabled === "function") {
+  runner.setGesturesEnabled(true);
 }
 
 // Navigate to a specific screen if requested via URL.

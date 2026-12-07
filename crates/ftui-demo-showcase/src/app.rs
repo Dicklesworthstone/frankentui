@@ -3095,6 +3095,10 @@ pub struct AppModel {
     a11y_telemetry: Option<A11yTelemetryHooks>,
     /// Central mouse dispatcher for priority-based event routing (bd-iuvb.17.2).
     mouse_dispatcher: MouseDispatcher,
+    /// Total runtime-recognized semantic gestures received via `Model::on_gesture`.
+    gesture_count: u64,
+    /// Most recent semantic gesture delivered via `Model::on_gesture`.
+    last_gesture: Option<ftui_core::semantic_event::SemanticEvent>,
     /// Central keyboard shortcut dispatcher (bd-g00-root-epic-ewths.20.3).
     key_dispatcher: KeyDispatcher<AppAction>,
     /// Context ID active when focused widget consumes text input.
@@ -3186,6 +3190,8 @@ impl AppModel {
             history: HistoryManager::default(),
             a11y_telemetry: None,
             mouse_dispatcher: MouseDispatcher::default(),
+            gesture_count: 0,
+            last_gesture: None,
             key_dispatcher: KeyDispatcher::new(keymap),
             text_input_context,
             screen_owns_key_context,
@@ -3242,6 +3248,18 @@ impl AppModel {
     #[must_use]
     pub const fn screen_owns_key_context(&self) -> ContextId {
         self.screen_owns_key_context
+    }
+
+    /// Total runtime-recognized semantic gestures received via [`Model::on_gesture`].
+    #[must_use]
+    pub const fn gesture_count(&self) -> u64 {
+        self.gesture_count
+    }
+
+    /// Most recent runtime-recognized semantic gesture, if any.
+    #[must_use]
+    pub const fn last_gesture(&self) -> Option<&ftui_core::semantic_event::SemanticEvent> {
+        self.last_gesture.as_ref()
     }
 
     /// Compute the currently active keybinding contexts for [`AppModel`].
@@ -4990,6 +5008,45 @@ impl Model for AppModel {
 
     fn on_accessibility(&mut self, a11y: AccessibilityFrame<'_>) -> Cmd<Self::Message> {
         self.screens.accessibility_panel.record_accessibility(&a11y);
+        Cmd::none()
+    }
+
+    fn on_gesture(
+        &mut self,
+        gesture: ftui_core::semantic_event::SemanticEvent,
+    ) -> Cmd<Self::Message> {
+        use ftui_core::semantic_event::{SemanticEvent, SwipeDirection};
+
+        self.gesture_count = self.gesture_count.saturating_add(1);
+        self.last_gesture = Some(gesture.clone());
+        tracing::debug!(
+            target: "ftui.showcase.gesture",
+            gesture_count = self.gesture_count,
+            gesture = ?gesture,
+            screen = ?self.display_screen(),
+            "Received runtime semantic gesture"
+        );
+
+        let screen = self.display_screen();
+        let can_navigate = !self.command_palette.is_visible()
+            && !self.help_visible
+            && !self.a11y_panel_visible
+            && !self.tour.is_active()
+            && !self.screens.consumes_text_input(screen)
+            && !matches!(screen, ScreenId::MousePlayground | ScreenId::LayoutLab);
+        if can_navigate {
+            match gesture {
+                SemanticEvent::Swipe {
+                    direction: SwipeDirection::Left,
+                    ..
+                } => return self.update(AppMsg::NextScreen),
+                SemanticEvent::Swipe {
+                    direction: SwipeDirection::Right,
+                    ..
+                } => return self.update(AppMsg::PrevScreen),
+                _ => {}
+            }
+        }
         Cmd::none()
     }
 
@@ -12175,6 +12232,87 @@ mod tests {
                 "'?' must still dismiss the global help overlay when open"
             );
         }
+    }
+
+    #[test]
+    fn on_gesture_tracks_events_and_navigates_on_horizontal_swipe() {
+        use ftui_core::semantic_event::{SemanticEvent, SwipeDirection};
+
+        let mut app = AppModel::new();
+        let start = app.current_screen;
+        let expected_next = start.next();
+        app.on_gesture(SemanticEvent::Swipe {
+            direction: SwipeDirection::Left,
+            distance: 12,
+            velocity: 60.0,
+        });
+        assert_eq!(app.gesture_count(), 1);
+        assert!(matches!(
+            app.last_gesture(),
+            Some(SemanticEvent::Swipe { .. })
+        ));
+        assert_eq!(app.current_screen, expected_next);
+
+        app.on_gesture(SemanticEvent::Swipe {
+            direction: SwipeDirection::Right,
+            distance: 12,
+            velocity: 60.0,
+        });
+        assert_eq!(app.gesture_count(), 2);
+        assert_eq!(app.current_screen, start);
+
+        // Overlays (e.g. help overlay) suppress swipe screen-switching.
+        app.help_visible = true;
+        app.on_gesture(SemanticEvent::Swipe {
+            direction: SwipeDirection::Left,
+            distance: 12,
+            velocity: 60.0,
+        });
+        assert_eq!(app.gesture_count(), 3);
+        assert_eq!(app.current_screen, start);
+        app.help_visible = false;
+
+        // MousePlayground suppresses swipe screen-switching so local gestures stay uninterrupted.
+        app.current_screen = ScreenId::MousePlayground;
+        app.on_gesture(SemanticEvent::Swipe {
+            direction: SwipeDirection::Left,
+            distance: 12,
+            velocity: 60.0,
+        });
+        assert_eq!(app.gesture_count(), 4);
+        assert_eq!(app.current_screen, ScreenId::MousePlayground);
+    }
+
+    #[test]
+    fn search_screens_accept_bracketed_paste_events() {
+        use ftui_core::event::PasteEvent;
+
+        let mut app = AppModel::new();
+
+        // Shakespeare search bar accepts Event::Paste and updates live matches.
+        app.current_screen = ScreenId::Shakespeare;
+        app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('/')))));
+        app.update(AppMsg::from(Event::Paste(PasteEvent::bracketed(
+            "Hamlet\n",
+        ))));
+        assert!(
+            app.screens.consumes_text_input(ScreenId::Shakespeare),
+            "Shakespeare search remains focused after paste"
+        );
+
+        // LogSearch accepts Event::Paste in Search mode.
+        app.current_screen = ScreenId::LogSearch;
+        app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('/')))));
+        app.update(AppMsg::from(Event::Paste(PasteEvent::bracketed(
+            "ERROR\r\n",
+        ))));
+        assert_eq!(app.screens.log_search.current_query(), "ERROR");
+
+        // VirtualizedSearch accepts Event::Paste in Search focus.
+        app.current_screen = ScreenId::VirtualizedSearch;
+        app.update(AppMsg::from(Event::Key(KeyEvent::new(KeyCode::Char('/')))));
+        app.update(AppMsg::from(Event::Paste(PasteEvent::bracketed("alpha\n"))));
+        assert_eq!(app.screens.virtualized_search.current_query(), "alpha");
     }
 }
 

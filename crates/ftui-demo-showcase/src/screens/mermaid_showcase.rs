@@ -4182,6 +4182,16 @@ impl Screen for MermaidShowcaseScreen {
         if let Event::Mouse(mouse) = event {
             return self.handle_mouse(mouse.kind, mouse.x, mouse.y);
         }
+        if let Event::Paste(paste) = event {
+            if self.state.mode == ShowcaseMode::Search {
+                let clean: String = paste.text.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    self.state.search_query.push_str(&clean);
+                    self.recompute_search_matches();
+                }
+            }
+            return Cmd::None;
+        }
         if let Event::Key(key) = event
             && let Some(action) = self.handle_key(key)
         {

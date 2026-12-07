@@ -135,6 +135,8 @@ pub use evidence_telemetry::{
 pub use ftui_a11y::AccessibilityPreferences;
 pub use ftui_a11y::tree::{A11yTree, ScreenReaderAnnouncement, ScreenReaderPolicy};
 pub use ftui_backend::{BackendEventSource, BackendFeatures};
+pub use ftui_core::gesture::{GestureConfig, GestureRecognizer};
+pub use ftui_core::semantic_event::{SemanticEvent, SwipeDirection};
 #[cfg(all(feature = "native-backend", unix))]
 pub use ftui_tty::TtyBackend;
 pub use input_macro::{

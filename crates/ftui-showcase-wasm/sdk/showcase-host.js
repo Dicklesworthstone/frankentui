@@ -398,6 +398,9 @@ export async function mountShowcase({
   rows: explicitRows = 0,
   frames: maxFrames = 0,
   accessibility = true,
+  onAccessibilityUpdate = null,
+  locale = null,
+  gestures = false,
   RunnerClass = null,
 } = {}) {
   if (!container) {
@@ -447,8 +450,48 @@ export async function mountShowcase({
   let destroyed = false;
   const runner = new ShowcaseRunner(geometry.cols, geometry.rows);
 
-  if (accessibility && typeof runner.setAccessibilityEnabled === "function") {
-    runner.setAccessibilityEnabled(true);
+  if (typeof runner.setAccessibilityEnabled === "function") {
+    runner.setAccessibilityEnabled(Boolean(accessibility));
+  }
+
+  let latestAccessibilityUpdate = null;
+  function drainAccessibilityUpdate() {
+    if (!accessibility || typeof runner.takeAccessibilityUpdateJson !== "function") {
+      return null;
+    }
+    const raw = runner.takeAccessibilityUpdateJson();
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      latestAccessibilityUpdate = parsed;
+      if (typeof onAccessibilityUpdate === "function") {
+        onAccessibilityUpdate(parsed);
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  let explicitLocale = Boolean(locale);
+  const resolvedInitialLocale =
+    locale || doc?.documentElement?.lang || win.navigator?.language || null;
+  if (resolvedInitialLocale && typeof runner.setLocale === "function") {
+    runner.setLocale(String(resolvedInitialLocale));
+  }
+  const onLanguageChange = () => {
+    if (destroyed || explicitLocale || typeof runner.setLocale !== "function") return;
+    const nextLocale = doc?.documentElement?.lang || win.navigator?.language;
+    if (nextLocale) {
+      runner.setLocale(String(nextLocale));
+    }
+  };
+  if (!explicitLocale && typeof runner.setLocale === "function" && typeof win.addEventListener === "function") {
+    win.addEventListener("languagechange", onLanguageChange);
+  }
+
+  if (gestures && typeof runner.setGesturesEnabled === "function") {
+    runner.setGesturesEnabled(true);
   }
 
   const mediaCleanups = [];
@@ -482,6 +525,7 @@ export async function mountShowcase({
 
   runner.init();
   applyPatchesToGrid(gridState, runner.takeFlatPatches());
+  drainAccessibilityUpdate();
 
   const events = [];
   function recordDprZoom(geo) {
@@ -656,6 +700,7 @@ export async function mountShowcase({
     const s = runner.step();
     if (s.rendered) {
       applyPatchesToGrid(gridState, runner.takeFlatPatches());
+      drainAccessibilityUpdate();
     }
     drainClipboardRequests();
     return s;
@@ -690,6 +735,32 @@ export async function mountShowcase({
     stats: () => runner.patchStats(),
     logs: () => Array.from(runner.takeLogs()),
     geometry: () => ({ ...geometry }),
+    accessibilityUpdate: () => latestAccessibilityUpdate,
+    setLocale: (tag) => {
+      if (!destroyed && typeof runner.setLocale === "function") {
+        explicitLocale = true;
+        win.removeEventListener?.("languagechange", onLanguageChange);
+        runner.setLocale(String(tag));
+      }
+    },
+    locale: () => (typeof runner.locale === "function" ? runner.locale() : null),
+    setGesturesEnabled: (enabled) => {
+      if (!destroyed && typeof runner.setGesturesEnabled === "function") {
+        runner.setGesturesEnabled(Boolean(enabled));
+      }
+    },
+    gesturesEnabled: () =>
+      typeof runner.gesturesEnabled === "function" ? Boolean(runner.gesturesEnabled()) : false,
+    gotoScreen: (index) =>
+      !destroyed && typeof runner.gotoScreen === "function"
+        ? Boolean(runner.gotoScreen(index))
+        : false,
+    gotoScreenSelector: (selector) =>
+      !destroyed && typeof runner.gotoScreenSelector === "function"
+        ? Boolean(runner.gotoScreenSelector(String(selector)))
+        : false,
+    screenSlugs: () =>
+      typeof runner.screenSlugs === "function" ? Array.from(runner.screenSlugs()) : [],
     recomputeMetrics,
     stepOnce,
     destroy() {
@@ -712,6 +783,7 @@ export async function mountShowcase({
         cleanup();
       }
       resizeObserver?.disconnect?.();
+      win.removeEventListener?.("languagechange", onLanguageChange);
       win.removeEventListener?.("resize", onWinResize);
       win.visualViewport?.removeEventListener?.("resize", onWinResize);
       win.visualViewport?.removeEventListener?.("scroll", onWinResize);
