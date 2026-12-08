@@ -129,6 +129,8 @@ pub struct QuakeEngine {
     attract_mode: bool,
     attract_wp: usize,
     attract_fire_cd: f32,
+    attract_stuck_timer: f32,
+    attract_last_pos: [f32; 2],
     /// World entities (torches, slipgate, monsters, pickups).
     entities: Vec<QuakeEntity>,
     /// Active flying rockets, nails, and monster bolts.
@@ -184,6 +186,8 @@ impl QuakeEngine {
             attract_mode: false,
             attract_wp: 0,
             attract_fire_cd: 1.4,
+            attract_stuck_timer: 0.0,
+            attract_last_pos: [0.0, 0.0],
             entities: Vec::new(),
             projectiles: Vec::new(),
             effects: Vec::new(),
@@ -197,15 +201,15 @@ impl QuakeEngine {
         }
     }
 
-    /// Load the procedural E1M1-style Slipgate Complex map with torches, Slipgate, and monsters.
-    pub fn load_test_map(&mut self) {
-        let map = map::generate_e1m1();
-        let (px, py, pz, pyaw) = map.player_start();
-        self.player.spawn(px, py, pz, pyaw);
+    /// Reset all transient combat, weapon, timer, and attract-mode state.
+    fn reset_run_state(&mut self) {
         self.player.health = 100;
         self.player.armor = 50;
+        self.weapon = 0; // Classic Super Shotgun
+        self.nail_side = 1.0;
         self.ammo = 50;
         self.kills = 0;
+        self.tick_accumulator = 0.0;
         self.fire_flash = 0.0;
         self.weapon_recoil = 0.0;
         self.fire_cooldown = 0.0;
@@ -219,6 +223,16 @@ impl QuakeEngine {
         self.wish_strafe = 0.0;
         self.attract_wp = 0;
         self.attract_fire_cd = 1.4;
+        self.attract_stuck_timer = 0.0;
+        self.attract_last_pos = [self.player.pos[0], self.player.pos[1]];
+    }
+
+    /// Load the procedural E1M1-style Slipgate Complex map with torches, Slipgate, and monsters.
+    pub fn load_test_map(&mut self) {
+        let map = map::generate_e1m1();
+        let (px, py, pz, pyaw) = map.player_start();
+        self.player.spawn(px, py, pz, pyaw);
+        self.reset_run_state();
         self.spawn_e1m1_entities();
         self.map = Some(map);
     }
@@ -251,11 +265,11 @@ impl QuakeEngine {
         push(236.0, 208.0, 44.0, QuakeSpriteKind::Torch, 999, 2);
         push(352.0, 78.0, 44.0, QuakeSpriteKind::Torch, 999, 3);
         push(352.0, 178.0, 44.0, QuakeSpriteKind::Torch, 999, 4);
-        // Central Hub courtyard torches framing the 4 pillars & shrine
-        push(544.0, -14.0, 20.0, QuakeSpriteKind::Torch, 999, 5);
-        push(736.0, -14.0, 20.0, QuakeSpriteKind::Torch, 999, 6);
-        push(544.0, 142.0, 20.0, QuakeSpriteKind::Torch, 999, 7);
-        push(736.0, 142.0, 20.0, QuakeSpriteKind::Torch, 999, 8);
+        // Central Hub courtyard torches mounted cleanly outside the 4 pillar faces
+        push(552.0, -48.0, 20.0, QuakeSpriteKind::Torch, 999, 5);
+        push(744.0, -48.0, 20.0, QuakeSpriteKind::Torch, 999, 6);
+        push(552.0, 144.0, 20.0, QuakeSpriteKind::Torch, 999, 7);
+        push(744.0, 144.0, 20.0, QuakeSpriteKind::Torch, 999, 8);
         // North & South chamber torches
         push(608.0, 560.0, 32.0, QuakeSpriteKind::Torch, 999, 9);
         push(608.0, -448.0, 92.0, QuakeSpriteKind::Torch, 999, 10);
@@ -295,23 +309,7 @@ impl QuakeEngine {
             self.load_test_map();
             return;
         }
-        self.player.health = 100;
-        self.player.armor = 50;
-        self.ammo = 50;
-        self.kills = 0;
-        self.fire_flash = 0.0;
-        self.weapon_recoil = 0.0;
-        self.fire_cooldown = 0.0;
-        self.hit_marker = 0.0;
-        self.pain_flash = 0.0;
-        self.pickup_flash = 0.0;
-        self.lava_flash = 0.0;
-        self.lava_tick = 0.0;
-        self.dead_timer = 0.0;
-        self.wish_fwd = 0.0;
-        self.wish_strafe = 0.0;
-        self.attract_wp = 0;
-        self.attract_fire_cd = 1.4;
+        self.reset_run_state();
         self.spawn_e1m1_entities();
     }
 
@@ -470,48 +468,97 @@ impl QuakeEngine {
 
     /// Drive a scenic live Quake Slipgate Complex demo patrol until player input.
     fn step_attract_mode(&mut self, dt_f: f32) {
-        const WAYPOINTS: [(f32, f32); 6] = [
+        const WAYPOINTS: [(f32, f32); 7] = [
             (240.0, 128.0),
             (490.0, 128.0),
             (510.0, 64.0),
             (720.0, 32.0),
             (960.0, 32.0),
+            (740.0, 180.0), // Clear north route past Hub Shrine and pillars
             (510.0, 128.0),
         ];
+
+        let moved = ((self.player.pos[0] - self.attract_last_pos[0]).powi(2)
+            + (self.player.pos[1] - self.attract_last_pos[1]).powi(2))
+        .sqrt();
+        if moved > 14.0 {
+            self.attract_last_pos = [self.player.pos[0], self.player.pos[1]];
+            self.attract_stuck_timer = 0.0;
+        } else {
+            self.attract_stuck_timer += dt_f;
+            if self.attract_stuck_timer > 4.0 {
+                self.attract_wp = (self.attract_wp + 1) % WAYPOINTS.len();
+                self.attract_stuck_timer = 0.0;
+                self.attract_last_pos = [self.player.pos[0], self.player.pos[1]];
+            }
+        }
+
         let (wx, wy) = WAYPOINTS[self.attract_wp % WAYPOINTS.len()];
         let dx = wx - self.player.pos[0];
         let dy = wy - self.player.pos[1];
         if (dx * dx + dy * dy).sqrt() < 48.0 {
             self.attract_wp = (self.attract_wp + 1) % WAYPOINTS.len();
+            self.attract_stuck_timer = 0.0;
         }
-        let desired_yaw = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
-        let mut diff = desired_yaw - self.player.yaw;
-        if diff > std::f32::consts::PI {
-            diff -= std::f32::consts::TAU;
-        } else if diff < -std::f32::consts::PI {
-            diff += std::f32::consts::TAU;
-        }
-        self.player.look(
-            diff.clamp(-1.7 * dt_f, 1.7 * dt_f),
-            -self.player.pitch * (dt_f * 4.0).min(1.0),
-        );
-        let fwd = self.player.forward();
-        let blocked_by_monster = self.entities.iter().any(|e| {
+
+        let eye = self.player.eye_pos();
+        let cy = self.player.yaw.cos();
+        let sy = self.player.yaw.sin();
+
+        // Check for a live monster directly blocking our path with clear 3D LOS.
+        let mut blocking_monster: Option<(f32, [f32; 3])> = None;
+        for e in &self.entities {
             if !e.alive
                 || !matches!(
                     e.kind,
                     QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
                 )
             {
-                return false;
+                continue;
             }
-            let edx = e.x - self.player.pos[0];
-            let edy = e.y - self.player.pos[1];
-            let d_fwd = edx * fwd[0] + edy * fwd[1];
-            let d_side = (-edx * fwd[1] + edy * fwd[0]).abs();
-            d_fwd > 0.0 && d_fwd < 145.0 && d_side < 58.0
-        });
-        self.wish_fwd = if blocked_by_monster {
+            let edx = e.x - eye[0];
+            let edy = e.y - eye[1];
+            let edz = (e.z + 28.0) - eye[2];
+            let d_fwd = edx * cy + edy * sy;
+            let d_side = (-edx * sy + edy * cy).abs();
+            if d_fwd <= 8.0 || d_fwd >= 145.0 || d_side >= 58.0 || edz.abs() > 110.0 {
+                continue;
+            }
+            let dist = (edx * edx + edy * edy + edz * edz).sqrt().max(1.0);
+            let has_los = self.map.as_ref().is_none_or(|m| {
+                m.raycast(eye, [edx / dist, edy / dist, edz / dist], dist) > dist - 14.0
+            });
+            if has_los && blocking_monster.is_none_or(|(best_d, _)| dist < best_d) {
+                blocking_monster = Some((dist, [e.x, e.y, e.z + 28.0]));
+            }
+        }
+
+        let (desired_yaw, desired_pitch) = if let Some((_, target)) = blocking_monster {
+            let tdx = target[0] - eye[0];
+            let tdy = target[1] - eye[1];
+            let tdz = target[2] - eye[2];
+            let horiz = (tdx * tdx + tdy * tdy).sqrt().max(1.0);
+            // Positive pitch looks DOWN in quake/player.rs (`forward.z = -sin(pitch)`).
+            (
+                tdy.atan2(tdx).rem_euclid(std::f32::consts::TAU),
+                (-tdz).atan2(horiz).clamp(-0.65, 0.65),
+            )
+        } else {
+            (dy.atan2(dx).rem_euclid(std::f32::consts::TAU), 0.0)
+        };
+
+        let mut diff = desired_yaw - self.player.yaw;
+        if diff > std::f32::consts::PI {
+            diff -= std::f32::consts::TAU;
+        } else if diff < -std::f32::consts::PI {
+            diff += std::f32::consts::TAU;
+        }
+        let turn_rate = if blocking_monster.is_some() { 3.0 } else { 1.7 };
+        let pitch_step = (desired_pitch - self.player.pitch) * (dt_f * 5.0).min(1.0);
+        self.player
+            .look(diff.clamp(-turn_rate * dt_f, turn_rate * dt_f), pitch_step);
+
+        self.wish_fwd = if blocking_monster.is_some() {
             0.0
         } else if diff.abs() < 0.65 {
             0.55
@@ -522,23 +569,42 @@ impl QuakeEngine {
 
         self.attract_fire_cd = (self.attract_fire_cd - dt_f).max(0.0);
         if self.attract_fire_cd <= 0.0 {
-            let has_monster = self.entities.iter().any(|e| {
+            let fwd = self.player.forward();
+            let mut best_target_dist: Option<f32> = None;
+            for e in &self.entities {
                 if !e.alive
                     || !matches!(
                         e.kind,
                         QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
                     )
                 {
-                    return false;
+                    continue;
                 }
-                let edx = e.x - self.player.pos[0];
-                let edy = e.y - self.player.pos[1];
-                let d_fwd = edx * fwd[0] + edy * fwd[1];
-                let d_side = (-edx * fwd[1] + edy * fwd[0]).abs();
-                d_fwd > 40.0 && d_fwd < 420.0 && d_side < 44.0
-            });
-            if has_monster {
-                self.weapon = if (self.frame / 90).is_multiple_of(2) {
+                let edx = e.x - eye[0];
+                let edy = e.y - eye[1];
+                let edz = (e.z + 28.0) - eye[2];
+                let along = edx * fwd[0] + edy * fwd[1] + edz * fwd[2];
+                if along <= 8.0 || along >= 420.0 {
+                    continue;
+                }
+                let sx = edx - fwd[0] * along;
+                let sy_off = edy - fwd[1] * along;
+                let sz = edz - fwd[2] * along;
+                let perp = (sx * sx + sy_off * sy_off).sqrt();
+                if perp > (along * 0.11).max(20.0) || sz.abs() > (along * 0.12).max(34.0) {
+                    continue;
+                }
+                let dist = (edx * edx + edy * edy + edz * edz).sqrt().max(1.0);
+                let has_los = self.map.as_ref().is_none_or(|m| {
+                    m.raycast(eye, [edx / dist, edy / dist, edz / dist], dist) > dist - 14.0
+                });
+                if has_los && best_target_dist.is_none_or(|bd| along < bd) {
+                    best_target_dist = Some(along);
+                }
+            }
+            if let Some(target_dist) = best_target_dist {
+                // Avoid point-blank rocket self-damage when a monster is close.
+                self.weapon = if target_dist >= 120.0 && (self.frame / 90).is_multiple_of(2) {
                     2
                 } else {
                     0
@@ -565,14 +631,23 @@ impl QuakeEngine {
             let seg_dy = ny - p.y;
             let seg_dz = nz - p.z;
             let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy + seg_dz * seg_dz).sqrt();
+            let dir = if seg_len > 1e-4 {
+                [seg_dx / seg_len, seg_dy / seg_len, seg_dz / seg_len]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
 
-            let hit_wall = seg_len > 1e-4
-                && self.map.as_ref().is_some_and(|m| {
-                    let dir = [seg_dx / seg_len, seg_dy / seg_len, seg_dz / seg_len];
-                    m.raycast([p.x, p.y, p.z], dir, seg_len + 6.0) <= seg_len + 4.0
-                });
+            let wall_d = if seg_len > 1e-4 {
+                self.map
+                    .as_ref()
+                    .map_or(f32::MAX, |m| m.raycast([p.x, p.y, p.z], dir, seg_len + 6.0))
+            } else {
+                f32::MAX
+            };
+            let hit_wall = wall_d <= seg_len + 4.0;
+            let max_hit_t = seg_len.min(wall_d.max(0.0));
 
-            let mut hit_entity: Option<usize> = None;
+            let mut hit_entity: Option<(usize, f32)> = None;
             if p.from_player {
                 for (ei, ent) in self.entities.iter().enumerate() {
                     if !ent.alive
@@ -583,28 +658,71 @@ impl QuakeEngine {
                     {
                         continue;
                     }
-                    let dx = nx - ent.x;
-                    let dy = ny - ent.y;
-                    let dz = nz - (ent.z + 28.0);
-                    if dx * dx + dy * dy < 28.0 * 28.0 && dz.abs() < 34.0 {
-                        hit_entity = Some(ei);
-                        break;
+                    let proj = if seg_len > 1e-4 {
+                        ((ent.x - p.x) * dir[0]
+                            + (ent.y - p.y) * dir[1]
+                            + ((ent.z + 28.0) - p.z) * dir[2])
+                            .clamp(0.0, max_hit_t)
+                    } else {
+                        0.0
+                    };
+                    let cx = p.x + dir[0] * proj;
+                    let cy = p.y + dir[1] * proj;
+                    let cz = p.z + dir[2] * proj;
+                    let dx = cx - ent.x;
+                    let dy = cy - ent.y;
+                    let dz = cz - (ent.z + 28.0);
+                    if proj < wall_d
+                        && dx * dx + dy * dy < 28.0 * 28.0
+                        && dz.abs() < 34.0
+                        && hit_entity.is_none_or(|(_, bt)| proj < bt)
+                    {
+                        hit_entity = Some((ei, proj));
                     }
                 }
             }
 
-            let hit_player = !p.from_player && {
-                let dx = nx - self.player.pos[0];
-                let dy = ny - self.player.pos[1];
-                let dz = nz - (self.player.pos[2] + 30.0);
-                dx * dx + dy * dy < 24.0 * 24.0 && dz.abs() < 34.0
+            let hit_player_t = if !p.from_player {
+                let proj = if seg_len > 1e-4 {
+                    ((self.player.pos[0] - p.x) * dir[0]
+                        + (self.player.pos[1] - p.y) * dir[1]
+                        + ((self.player.pos[2] + 30.0) - p.z) * dir[2])
+                        .clamp(0.0, max_hit_t)
+                } else {
+                    0.0
+                };
+                let cx = p.x + dir[0] * proj;
+                let cy = p.y + dir[1] * proj;
+                let cz = p.z + dir[2] * proj;
+                let dx = cx - self.player.pos[0];
+                let dy = cy - self.player.pos[1];
+                let dz = cz - (self.player.pos[2] + 30.0);
+                if proj < wall_d && dx * dx + dy * dy < 24.0 * 24.0 && dz.abs() < 34.0 {
+                    Some(proj)
+                } else {
+                    None
+                }
+            } else {
+                None
             };
 
-            if hit_entity.is_some() || hit_player || hit_wall || p.life <= 0.0 {
-                if p.splash_radius > 0.0 {
-                    explosions.push((p.x, p.y, p.z, p.damage, p.splash_radius));
+            if hit_entity.is_some() || hit_player_t.is_some() || hit_wall || p.life <= 0.0 {
+                let impact_t = if let Some((_, t)) = hit_entity {
+                    t
+                } else if let Some(t) = hit_player_t {
+                    t
+                } else if hit_wall {
+                    (wall_d - 3.0).clamp(0.0, seg_len)
                 } else {
-                    if let Some(ei) = hit_entity {
+                    seg_len
+                };
+                let ix = p.x + dir[0] * impact_t;
+                let iy = p.y + dir[1] * impact_t;
+                let iz = p.z + dir[2] * impact_t;
+                if p.splash_radius > 0.0 {
+                    explosions.push((ix, iy, iz, p.damage, p.splash_radius));
+                } else {
+                    if let Some((ei, _)) = hit_entity {
                         self.hit_marker = 1.0;
                         self.entities[ei].hit_flash = 1.0;
                         self.entities[ei].alerted = true;
@@ -613,13 +731,13 @@ impl QuakeEngine {
                             self.entities[ei].alive = false;
                             self.kills += 1;
                         }
-                    } else if hit_player {
+                    } else if hit_player_t.is_some() {
                         player_dmg += p.damage;
                     }
                     self.effects.push(QuakeEffect {
-                        x: p.x,
-                        y: p.y,
-                        z: p.z,
+                        x: ix,
+                        y: iy,
+                        z: iz,
                         kind: QuakeSpriteKind::Spark,
                         progress: 0.0,
                         speed: 4.5,
@@ -648,7 +766,7 @@ impl QuakeEngine {
                 progress: 0.0,
                 speed: 2.6,
             });
-            // Rocket splash damage to monsters
+            // Rocket splash damage to monsters (occluded by solid walls/pillars)
             for ent in &mut self.entities {
                 if !ent.alive
                     || !matches!(
@@ -663,33 +781,47 @@ impl QuakeEngine {
                 let dz = (ent.z + 28.0) - ez;
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                 if dist < radius {
-                    let falloff = (1.0 - dist / radius).clamp(0.2, 1.0);
-                    self.hit_marker = 1.0;
-                    ent.hit_flash = 1.0;
-                    ent.alerted = true;
-                    ent.hp -= (dmg as f32 * falloff) as i32;
-                    if ent.hp <= 0 {
-                        ent.alive = false;
-                        self.kills += 1;
+                    let clear = dist < 24.0
+                        || self.map.as_ref().is_none_or(|m| {
+                            m.raycast([ex, ey, ez], [dx / dist, dy / dist, dz / dist], dist)
+                                > dist - 14.0
+                        });
+                    if clear {
+                        let falloff = (1.0 - dist / radius).clamp(0.2, 1.0);
+                        self.hit_marker = 1.0;
+                        ent.hit_flash = 1.0;
+                        ent.alerted = true;
+                        ent.hp -= (dmg as f32 * falloff) as i32;
+                        if ent.hp <= 0 {
+                            ent.alive = false;
+                            self.kills += 1;
+                        }
                     }
                 }
             }
-            // Classic Quake rocket-jump impulse + self-splash damage
+            // Classic Quake rocket-jump impulse + self-splash damage (occluded by walls)
             let pdx = self.player.pos[0] - ex;
             let pdy = self.player.pos[1] - ey;
             let pdz = (self.player.pos[2] + 24.0) - ez;
             let pdist = (pdx * pdx + pdy * pdy + pdz * pdz).sqrt();
             if pdist < radius {
-                let falloff = (1.0 - pdist / radius).clamp(0.0, 1.0);
-                let inv = 1.0 / pdist.max(1.0);
-                let push = 380.0 * falloff;
-                self.player.vel[0] += pdx * inv * push;
-                self.player.vel[1] += pdy * inv * push;
-                self.player.vel[2] += (pdz * inv * push + 220.0 * falloff).max(0.0);
-                if self.player.vel[2] > 60.0 {
-                    self.player.on_ground = false;
+                let clear = pdist < 24.0
+                    || self.map.as_ref().is_none_or(|m| {
+                        m.raycast([ex, ey, ez], [pdx / pdist, pdy / pdist, pdz / pdist], pdist)
+                            > pdist - 14.0
+                    });
+                if clear {
+                    let falloff = (1.0 - pdist / radius).clamp(0.0, 1.0);
+                    let inv = 1.0 / pdist.max(1.0);
+                    let push = 380.0 * falloff;
+                    self.player.vel[0] += pdx * inv * push;
+                    self.player.vel[1] += pdy * inv * push;
+                    self.player.vel[2] += (pdz * inv * push + 220.0 * falloff).max(0.0);
+                    if self.player.vel[2] > 60.0 {
+                        self.player.on_ground = false;
+                    }
+                    self.apply_player_damage((24.0 * falloff) as i32);
                 }
-                self.apply_player_damage((24.0 * falloff) as i32);
             }
         }
     }
@@ -794,7 +926,11 @@ impl QuakeEngine {
             }
 
             ent.attack_cooldown -= dt_f;
-            if has_los && ent.attack_cooldown <= 0.0 && dist < 480.0 {
+            let in_attack_range = match ent.kind {
+                QuakeSpriteKind::Fiend => horiz < 96.0 && dz.abs() < 56.0,
+                _ => dist < 480.0,
+            };
+            if has_los && ent.attack_cooldown <= 0.0 && in_attack_range {
                 ent.attack_timer = 0.35;
                 match ent.kind {
                     QuakeSpriteKind::Ogre => {
@@ -833,9 +969,7 @@ impl QuakeEngine {
                     }
                     QuakeSpriteKind::Fiend => {
                         ent.attack_cooldown = 1.6;
-                        if horiz < 96.0 {
-                            self.apply_player_damage(10);
-                        }
+                        self.apply_player_damage(10);
                     }
                     _ => {}
                 }
@@ -875,6 +1009,61 @@ impl QuakeEngine {
         if let Some(map) = self.map.take() {
             self.sprite_buf.clear();
             self.light_buf.clear();
+
+            // Prioritize dynamic explosions & flying rockets ahead of static ambient
+            // torches/lava so bright combat flashes are never dropped by light caps.
+            for fx in &self.effects {
+                self.sprite_buf.push(QuakeSprite {
+                    x: fx.x,
+                    y: fx.y,
+                    z: fx.z,
+                    kind: fx.kind,
+                    alive: true,
+                    hit_flash: 0.0,
+                    progress: fx.progress,
+                    light: 1.0,
+                    anim_phase: 0.0,
+                    attacking: false,
+                });
+                if matches!(fx.kind, QuakeSpriteKind::Explosion) {
+                    let s = (1.0 - fx.progress) * 1.25;
+                    self.light_buf.push(QuakeLight {
+                        x: fx.x,
+                        y: fx.y,
+                        z: fx.z,
+                        r: 1.05 * s,
+                        g: 0.52 * s,
+                        b: 0.14 * s,
+                        radius: 300.0,
+                    });
+                }
+            }
+
+            for p in &self.projectiles {
+                self.sprite_buf.push(QuakeSprite {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    kind: p.kind,
+                    alive: true,
+                    hit_flash: 0.0,
+                    progress: 0.0,
+                    light: 1.0,
+                    anim_phase: 0.0,
+                    attacking: false,
+                });
+                if matches!(p.kind, QuakeSpriteKind::Rocket) {
+                    self.light_buf.push(QuakeLight {
+                        x: p.x,
+                        y: p.y,
+                        z: p.z,
+                        r: 0.95,
+                        g: 0.48,
+                        b: 0.12,
+                        radius: 210.0,
+                    });
+                }
+            }
 
             // Lava chamber fiery molten under-glow lights
             let lava_pulse = 0.88 + 0.14 * (time * 3.1).sin();
@@ -938,59 +1127,6 @@ impl QuakeEngine {
                     anim_phase: ent.anim_phase,
                     attacking: ent.attack_timer > 0.0,
                 });
-            }
-
-            for p in &self.projectiles {
-                self.sprite_buf.push(QuakeSprite {
-                    x: p.x,
-                    y: p.y,
-                    z: p.z,
-                    kind: p.kind,
-                    alive: true,
-                    hit_flash: 0.0,
-                    progress: 0.0,
-                    light: 1.0,
-                    anim_phase: 0.0,
-                    attacking: false,
-                });
-                if matches!(p.kind, QuakeSpriteKind::Rocket) {
-                    self.light_buf.push(QuakeLight {
-                        x: p.x,
-                        y: p.y,
-                        z: p.z,
-                        r: 0.95,
-                        g: 0.48,
-                        b: 0.12,
-                        radius: 210.0,
-                    });
-                }
-            }
-
-            for fx in &self.effects {
-                self.sprite_buf.push(QuakeSprite {
-                    x: fx.x,
-                    y: fx.y,
-                    z: fx.z,
-                    kind: fx.kind,
-                    alive: true,
-                    hit_flash: 0.0,
-                    progress: fx.progress,
-                    light: 1.0,
-                    anim_phase: 0.0,
-                    attacking: false,
-                });
-                if matches!(fx.kind, QuakeSpriteKind::Explosion) {
-                    let s = (1.0 - fx.progress) * 1.25;
-                    self.light_buf.push(QuakeLight {
-                        x: fx.x,
-                        y: fx.y,
-                        z: fx.z,
-                        r: 1.05 * s,
-                        g: 0.52 * s,
-                        b: 0.14 * s,
-                        radius: 300.0,
-                    });
-                }
             }
 
             self.renderer.render_scene(
@@ -1170,14 +1306,33 @@ impl QuakeEngine {
                 }
             }
             1 => {
-                // Perforator Nailgun: fast alternating twin-barrel bolts
-                let side = self.nail_side * 5.0;
+                // Perforator Nailgun: fast alternating twin-barrel bolts, clamped
+                // against nearby walls so shots never spawn past corner geometry.
+                let side = self.nail_side * 4.0;
                 self.nail_side = -self.nail_side;
                 let speed = 560.0;
+                let desired = [
+                    fwd[0] * 12.0 + right[0] * side,
+                    fwd[1] * 12.0 + right[1] * side,
+                    fwd[2] * 12.0 - 4.0,
+                ];
+                let dlen =
+                    (desired[0] * desired[0] + desired[1] * desired[1] + desired[2] * desired[2])
+                        .sqrt()
+                        .max(1e-4);
+                let safe_d = self.map.as_ref().map_or(dlen, |m| {
+                    (m.raycast(
+                        eye,
+                        [desired[0] / dlen, desired[1] / dlen, desired[2] / dlen],
+                        dlen + 2.0,
+                    ) - 2.0)
+                        .clamp(0.0, dlen)
+                });
+                let scale = safe_d / dlen;
                 self.projectiles.push(QuakeProjectile {
-                    x: eye[0] + fwd[0] * 14.0 + right[0] * side,
-                    y: eye[1] + fwd[1] * 14.0 + right[1] * side,
-                    z: eye[2] + fwd[2] * 14.0 - 4.0,
+                    x: eye[0] + desired[0] * scale,
+                    y: eye[1] + desired[1] * scale,
+                    z: eye[2] + desired[2] * scale,
                     vx: fwd[0] * speed,
                     vy: fwd[1] * speed,
                     vz: fwd[2] * speed,
@@ -1191,10 +1346,14 @@ impl QuakeEngine {
             _ => {
                 // Quake Rocket Launcher: dynamic-lit flying rocket with radial splash + rocket jump!
                 let speed = 440.0;
+                let safe_d = self
+                    .map
+                    .as_ref()
+                    .map_or(12.0, |m| (m.raycast(eye, fwd, 14.0) - 2.0).clamp(0.0, 12.0));
                 self.projectiles.push(QuakeProjectile {
-                    x: eye[0] + fwd[0] * 16.0,
-                    y: eye[1] + fwd[1] * 16.0,
-                    z: eye[2] + fwd[2] * 16.0 - 4.0,
+                    x: eye[0] + fwd[0] * safe_d,
+                    y: eye[1] + fwd[1] * safe_d,
+                    z: eye[2] + fwd[2] * safe_d - 3.0,
                     vx: fwd[0] * speed,
                     vy: fwd[1] * speed,
                     vz: fwd[2] * speed,
@@ -1447,7 +1606,7 @@ impl QuakeEngine {
         }
 
         let radius = ((w.min(h) as f32) * 0.18 * intensity).max(2.0);
-        let rad_u = radius.ceil() as u32;
+        let rad_u = ((radius * 1.05).ceil() as u32).max(2);
 
         for y in my.saturating_sub(rad_u)..h.min(my.saturating_add(rad_u)) {
             for x in mx.saturating_sub(rad_u)..w.min(mx.saturating_add(rad_u)) {
@@ -1690,12 +1849,12 @@ impl Default for QuakeEngine {
     }
 }
 
-/// Draw a clipped Bresenham line inside `[clip_x0..=clip_x1] × [clip_y0..=clip_y1]`.
+/// Draw a Cohen-Sutherland clipped Bresenham line inside `[clip_x0..=clip_x1] × [clip_y0..=clip_y1]`.
 #[allow(clippy::too_many_arguments)]
 fn draw_line_fb_clipped(
     fb: &mut QuakeFramebuffer,
-    mut x0: i32,
-    mut y0: i32,
+    x0: i32,
+    y0: i32,
     x1: i32,
     y1: i32,
     clip_x0: u32,
@@ -1704,31 +1863,121 @@ fn draw_line_fb_clipped(
     clip_y1: u32,
     color: PackedRgba,
 ) {
-    let dx = (x1 - x0).abs();
-    let dy = -(y1 - y0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx + dy;
+    let min_x = clip_x0 as f32;
+    let min_y = clip_y0 as f32;
+    let max_x = clip_x1 as f32;
+    let max_y = clip_y1 as f32;
+    let outcode = |x: f32, y: f32| -> u8 {
+        let mut c = 0u8;
+        if x < min_x {
+            c |= 1;
+        } else if x > max_x {
+            c |= 2;
+        }
+        if y < min_y {
+            c |= 4;
+        } else if y > max_y {
+            c |= 8;
+        }
+        c
+    };
+
+    let mut fx0 = x0 as f32;
+    let mut fy0 = y0 as f32;
+    let mut fx1 = x1 as f32;
+    let mut fy1 = y1 as f32;
+    let mut c0 = outcode(fx0, fy0);
+    let mut c1 = outcode(fx1, fy1);
+
+    for _ in 0..8 {
+        if (c0 | c1) == 0 {
+            break;
+        }
+        if (c0 & c1) != 0 {
+            return;
+        }
+        let out = if c0 != 0 { c0 } else { c1 };
+        let dx = fx1 - fx0;
+        let dy = fy1 - fy0;
+        let (nx, ny) = if (out & 8) != 0 {
+            (
+                if dy.abs() > 1e-6 {
+                    fx0 + dx * (max_y - fy0) / dy
+                } else {
+                    fx0
+                },
+                max_y,
+            )
+        } else if (out & 4) != 0 {
+            (
+                if dy.abs() > 1e-6 {
+                    fx0 + dx * (min_y - fy0) / dy
+                } else {
+                    fx0
+                },
+                min_y,
+            )
+        } else if (out & 2) != 0 {
+            (
+                max_x,
+                if dx.abs() > 1e-6 {
+                    fy0 + dy * (max_x - fx0) / dx
+                } else {
+                    fy0
+                },
+            )
+        } else {
+            (
+                min_x,
+                if dx.abs() > 1e-6 {
+                    fy0 + dy * (min_x - fx0) / dx
+                } else {
+                    fy0
+                },
+            )
+        };
+        if out == c0 {
+            fx0 = nx;
+            fy0 = ny;
+            c0 = outcode(fx0, fy0);
+        } else {
+            fx1 = nx;
+            fy1 = ny;
+            c1 = outcode(fx1, fy1);
+        }
+    }
+    if (c0 | c1) != 0 {
+        return;
+    }
+
     let cx0 = clip_x0 as i32;
     let cy0 = clip_y0 as i32;
     let cx1 = clip_x1 as i32;
     let cy1 = clip_y1 as i32;
-    let max_steps = (dx.max(-dy) + 1).min(512);
+    let mut ix0 = (fx0.round() as i32).clamp(cx0, cx1);
+    let mut iy0 = (fy0.round() as i32).clamp(cy0, cy1);
+    let ix1 = (fx1.round() as i32).clamp(cx0, cx1);
+    let iy1 = (fy1.round() as i32).clamp(cy0, cy1);
+
+    let dx = (ix1 - ix0).abs();
+    let dy = -(iy1 - iy0).abs();
+    let sx = if ix0 < ix1 { 1 } else { -1 };
+    let sy = if iy0 < iy1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let max_steps = dx.max(-dy) + 1;
     for _ in 0..max_steps {
-        if x0 >= cx0 && x0 <= cx1 && y0 >= cy0 && y0 <= cy1 {
-            fb.set_pixel(x0 as u32, y0 as u32, color);
-        }
-        if x0 == x1 && y0 == y1 {
+        fb.set_pixel(ix0 as u32, iy0 as u32, color);
+        if ix0 == ix1 && iy0 == iy1 {
             break;
         }
         let e2 = 2 * err;
         if e2 >= dy {
             err += dy;
-            x0 += sx;
+            ix0 += sx;
         }
         if e2 <= dx {
             err += dx;
-            y0 += sy;
+            iy0 += sy;
         }
     }
 }
@@ -2342,21 +2591,24 @@ mod tests {
     fn rocket_launcher_fires_projectile_and_rocket_jumps() {
         let mut engine = QuakeEngine::default();
         engine.set_weapon(2); // Rocket Launcher
-        engine.player.pitch = -1.35; // aim straight down at feet
+        // Positive pitch tilts forward.z downward in quake/player.rs.
+        engine.player.pitch = 1.35;
         engine.jump();
         engine.fire();
         assert_eq!(engine.projectiles.len(), 1);
-        for _ in 0..25 {
+        let mut max_z = engine.player.pos[2];
+        for _ in 0..35 {
             engine.update(1.0 / 60.0);
+            max_z = max_z.max(engine.player.pos[2]);
         }
         assert!(
             engine.projectiles.is_empty(),
             "rocket fired at feet should detonate"
         );
+        // Normal jump apex is 270^2 / (2 * 800) ≈ 45.6; rocket-jump must clearly exceed it.
         assert!(
-            engine.player.pos[2] > 20.0,
-            "rocket explosion near feet should rocket-jump player upward, pos={:?}",
-            engine.player.pos
+            max_z > 55.0,
+            "rocket explosion near feet should rocket-jump player well above normal jump apex, max_z={max_z}"
         );
     }
 
@@ -2378,5 +2630,50 @@ mod tests {
         );
         engine.engage_player_control();
         assert!(!engine.is_attract_mode());
+    }
+
+    #[test]
+    fn quake_stepping_off_bridge_falls_smoothly_without_hovering() {
+        let mut engine = QuakeEngine::default();
+        // Place player just off the south rim of the +32 lava bridge (east of the x=1024..1088
+        // escape stairs, right next to the rim WallSeg at y=-32 whose ceil_z=14).
+        engine.player.pos = [1180.0, -34.0, 32.0];
+        engine.player.vel = [0.0, 0.0, 0.0];
+        engine.player.on_ground = false;
+        for _ in 0..90 {
+            engine.update(1.0 / 60.0);
+        }
+        assert!(
+            engine.player.pos[2] < -40.0,
+            "stepping off tall bridge rim should fall smoothly to lava pit floor (-64), got z={}",
+            engine.player.pos[2]
+        );
+    }
+
+    #[test]
+    fn quake_raycast_hits_raised_platform_horizontally() {
+        let engine = QuakeEngine::default();
+        let map = engine.map.as_ref().unwrap();
+        // Level horizontal ray at z = 20 aimed straight at Hub Shrine west face (x = 600, z = -32..32)
+        let d = map.raycast([500.0, 64.0, 20.0], [1.0, 0.0, 0.0], 400.0);
+        assert!(
+            (d - 100.0).abs() < 4.0,
+            "level horizontal ray should hit Hub Shrine side at dist ~100, got {d}"
+        );
+    }
+
+    #[test]
+    fn quake_attract_mode_progresses_past_entry_grunt() {
+        let mut engine = QuakeEngine::default();
+        engine.set_attract_mode(true);
+        let mut max_x = engine.player.pos[0];
+        for _ in 0..480 {
+            engine.update(1.0 / 60.0);
+            max_x = max_x.max(engine.player.pos[0]);
+        }
+        assert!(
+            max_x > 340.0,
+            "Quake attract mode should engage entry grunt and advance into hub, max_x={max_x}"
+        );
     }
 }

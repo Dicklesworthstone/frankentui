@@ -669,8 +669,29 @@ let hasSelection = false;           // a non-empty selection is on screen
 let lastGeometrySignature = "";
 
 const runner = new ShowcaseRunner(currentCols, currentRows);
-if (URL_LOCALE && typeof runner.setLocale === "function") {
-  runner.setLocale(URL_LOCALE);
+if (typeof runner.setLocale === "function") {
+  const initialLocale =
+    URL_LOCALE ||
+    (navigator.language || "").trim() ||
+    (document.documentElement?.lang || "").trim() ||
+    null;
+  if (initialLocale) {
+    try {
+      runner.setLocale(initialLocale);
+    } catch (_) {}
+  }
+  if (!URL_LOCALE && typeof window.addEventListener === "function") {
+    window.addEventListener("languagechange", () => {
+      const nextLocale =
+        (navigator.language || "").trim() ||
+        (document.documentElement?.lang || "").trim();
+      if (nextLocale) {
+        try {
+          runner.setLocale(nextLocale);
+        } catch (_) {}
+      }
+    });
+  }
 }
 if (URL_GESTURES && typeof runner.setGesturesEnabled === "function") {
   runner.setGesturesEnabled(true);

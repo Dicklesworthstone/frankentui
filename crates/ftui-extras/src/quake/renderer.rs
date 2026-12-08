@@ -96,6 +96,8 @@ pub struct QuakeRenderer {
     pub stats: RenderStats,
     /// Cached face centroids (computed once from static geometry).
     face_centroids: Vec<[f32; 3]>,
+    /// Geometry signature for `face_centroids` cache invalidation.
+    face_cache_sig: (usize, usize, [u32; 3], [u32; 3]),
     /// Reusable face-order buffer (avoids per-frame allocation).
     face_order_buf: Vec<(usize, f32)>,
     /// Reusable sprite sort buffer (avoids per-frame allocation).
@@ -131,6 +133,7 @@ impl QuakeRenderer {
             pixel_aspect: 1.0,
             stats: RenderStats::default(),
             face_centroids: Vec::new(),
+            face_cache_sig: (0, 0, [0; 3], [0; 3]),
             face_order_buf: Vec::new(),
             sprite_order_buf: Vec::new(),
             view_verts_buf: Vec::new(),
@@ -184,8 +187,18 @@ impl QuakeRenderer {
         self.stats = RenderStats::default();
         fb.clear_depth();
 
+        // Hor+ FOV guard: prevent narrow mailslot VFOV on wide/short terminals while keeping 1:1 aspect.
+        // Computed before drawing the pitched backdrop so sky/floor horizon stays locked to 3D geometry.
+        let max_proj_y = self.half_height / (31.0_f32.to_radians()).tan();
+        let raw_proj_y = self.projection * self.pixel_aspect;
+        let (proj_x, proj_y) = if raw_proj_y > max_proj_y && self.pixel_aspect > 0.01 {
+            (max_proj_y / self.pixel_aspect, max_proj_y)
+        } else {
+            (self.projection, raw_proj_y)
+        };
+
         // Draw pitch-aware sky/floor background (overwrites every pixel, no pixel clear needed).
-        self.draw_background_pitched(fb, player.pitch);
+        self.draw_background_pitched(fb, player.pitch, proj_y);
 
         // Build view matrix from player
         let eye = player.eye_pos();
@@ -200,8 +213,17 @@ impl QuakeRenderer {
             right[0] * fwd[1] - right[1] * fwd[0],
         ];
 
-        // Lazily compute face centroids once (static geometry).
-        if self.face_centroids.len() != map.faces.len() {
+        // Lazily compute face centroids once per distinct map geometry signature.
+        let first_v = map
+            .vertices
+            .first()
+            .map_or([0; 3], |v| [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]);
+        let last_v = map
+            .vertices
+            .last()
+            .map_or([0; 3], |v| [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]);
+        let sig = (map.faces.len(), map.vertices.len(), first_v, last_v);
+        if self.face_centroids.len() != map.faces.len() || self.face_cache_sig != sig {
             self.face_centroids.clear();
             for face in &map.faces {
                 if face.vertex_indices.is_empty() {
@@ -226,6 +248,7 @@ impl QuakeRenderer {
                     self.face_centroids.push([0.0, 0.0, 0.0]);
                 }
             }
+            self.face_cache_sig = sig;
         }
 
         // Sort faces by distance using cached centroids and reusable buffer.
@@ -247,14 +270,6 @@ impl QuakeRenderer {
             .sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
 
         let fog_range = FOG_END - FOG_START;
-        // Hor+ FOV guard: prevent narrow mailslot VFOV on wide/short terminals while keeping 1:1 aspect
-        let max_proj_y = self.half_height / (31.0_f32.to_radians()).tan();
-        let raw_proj_y = self.projection * self.pixel_aspect;
-        let (proj_x, proj_y) = if raw_proj_y > max_proj_y && self.pixel_aspect > 0.01 {
-            (max_proj_y / self.pixel_aspect, max_proj_y)
-        } else {
-            (self.projection, raw_proj_y)
-        };
         let extra_light = extra_light.clamp(0.0, 1.0);
 
         // Use index-based iteration to avoid borrow conflict with self.
@@ -518,7 +533,7 @@ impl QuakeRenderer {
             g: 0.0,
             b: 0.0,
             radius: 1.0,
-        }; 8];
+        }; 16];
         let mut nearby_count = 0usize;
         for l in lights {
             if nearby_count >= nearby_lights.len() {
@@ -659,14 +674,49 @@ impl QuakeRenderer {
         sprites: &[QuakeSprite],
         lights: &[QuakeLight],
     ) {
+        let sprite_dims = |s: &QuakeSprite| -> (f32, f32, f32, bool) {
+            match s.kind {
+                QuakeSpriteKind::Torch => (18.0, 38.0, 19.0, false),
+                QuakeSpriteKind::Slipgate => (76.0, 92.0, 46.0, true),
+                QuakeSpriteKind::Grunt => {
+                    if s.alive {
+                        (34.0, 56.0, 28.0, true)
+                    } else {
+                        (44.0, 16.0, 8.0, true)
+                    }
+                }
+                QuakeSpriteKind::Ogre => {
+                    if s.alive {
+                        (46.0, 62.0, 31.0, true)
+                    } else {
+                        (52.0, 18.0, 9.0, true)
+                    }
+                }
+                QuakeSpriteKind::Fiend => {
+                    if s.alive {
+                        (44.0, 46.0, 23.0, true)
+                    } else {
+                        (48.0, 16.0, 8.0, true)
+                    }
+                }
+                QuakeSpriteKind::HealthPack => (24.0, 18.0, 11.0, true),
+                QuakeSpriteKind::AmmoBox => (24.0, 20.0, 11.0, true),
+                QuakeSpriteKind::Rocket => (18.0, 18.0, 0.0, false),
+                QuakeSpriteKind::Nail => (8.0, 8.0, 0.0, false),
+                QuakeSpriteKind::Explosion => (68.0, 68.0, 0.0, false),
+                QuakeSpriteKind::Spark => (14.0, 14.0, 0.0, false),
+            }
+        };
+
         self.sprite_order_buf.clear();
         for (i, s) in sprites.iter().enumerate() {
+            let (_bw, _bh, center_offset_z, _grounded) = sprite_dims(s);
             let dx = s.x - eye[0];
             let dy = s.y - eye[1];
-            let dz = s.z - eye[2];
-            let vz = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
-            if vz > NEAR_CLIP + 4.0 {
-                self.sprite_order_buf.push((i, vz));
+            let dz = (s.z + center_offset_z) - eye[2];
+            let cz = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+            if cz > NEAR_CLIP + 4.0 {
+                self.sprite_order_buf.push((i, cz));
             }
         }
         self.sprite_order_buf
@@ -679,37 +729,7 @@ impl QuakeRenderer {
         for idx_i in 0..self.sprite_order_buf.len() {
             let (s_idx, _vz) = self.sprite_order_buf[idx_i];
             let s = sprites[s_idx];
-            let (base_w, base_h, center_offset_z) = match s.kind {
-                QuakeSpriteKind::Torch => (18.0, 38.0, 19.0),
-                QuakeSpriteKind::Slipgate => (76.0, 92.0, 46.0),
-                QuakeSpriteKind::Grunt => {
-                    if s.alive {
-                        (34.0, 56.0, 28.0)
-                    } else {
-                        (44.0, 16.0, 8.0)
-                    }
-                }
-                QuakeSpriteKind::Ogre => {
-                    if s.alive {
-                        (46.0, 62.0, 31.0)
-                    } else {
-                        (52.0, 18.0, 9.0)
-                    }
-                }
-                QuakeSpriteKind::Fiend => {
-                    if s.alive {
-                        (44.0, 46.0, 23.0)
-                    } else {
-                        (48.0, 16.0, 8.0)
-                    }
-                }
-                QuakeSpriteKind::HealthPack => (24.0, 18.0, 11.0),
-                QuakeSpriteKind::AmmoBox => (24.0, 20.0, 11.0),
-                QuakeSpriteKind::Rocket => (18.0, 18.0, 0.0),
-                QuakeSpriteKind::Nail => (8.0, 8.0, 0.0),
-                QuakeSpriteKind::Explosion => (68.0, 68.0, 0.0),
-                QuakeSpriteKind::Spark => (14.0, 14.0, 0.0),
-            };
+            let (base_w, base_h, center_offset_z, grounded) = sprite_dims(&s);
 
             let hover = if matches!(
                 s.kind,
@@ -726,7 +746,10 @@ impl QuakeRenderer {
             let vy = dx * up[0] + dy * up[1] + dz * up[2];
             let cz = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
             let min_cz = match s.kind {
-                QuakeSpriteKind::Rocket | QuakeSpriteKind::Nail | QuakeSpriteKind::Spark => 18.0,
+                QuakeSpriteKind::Rocket
+                | QuakeSpriteKind::Nail
+                | QuakeSpriteKind::Spark
+                | QuakeSpriteKind::Explosion => 14.0,
                 _ => 34.0,
             };
             if cz <= min_cz {
@@ -736,8 +759,9 @@ impl QuakeRenderer {
             let inv_z = 1.0 / cz;
             let sx = self.half_width + vx * proj_x * inv_z;
             let sy = self.half_height - vy * proj_y * inv_z;
+            let raw_spr_h = base_h * proj_y * inv_z;
             let mut spr_w = base_w * proj_x * inv_z;
-            let mut spr_h = base_h * proj_y * inv_z;
+            let mut spr_h = raw_spr_h;
             let max_h = match s.kind {
                 QuakeSpriteKind::Explosion => height as f32 * 0.48,
                 QuakeSpriteKind::Slipgate => height as f32 * 0.82,
@@ -753,11 +777,18 @@ impl QuakeRenderer {
             }
 
             let left_x = sx - spr_w * 0.5;
-            let top_y = sy - spr_h * 0.5;
+            // Anchor grounded sprites (monsters, Slipgate, pickups) to their projected
+            // floor contact `bottom_y` so height clamping never levitates them off floors.
+            let (top_y, bottom_y) = if grounded {
+                let bottom = sy + raw_spr_h * 0.5;
+                (bottom - spr_h, bottom)
+            } else {
+                (sy - spr_h * 0.5, sy + spr_h * 0.5)
+            };
             let x0 = (left_x.floor() as i32).max(0);
             let x1 = ((sx + spr_w * 0.5).ceil() as i32).min(width);
             let y0 = (top_y.floor() as i32).max(0);
-            let y1 = ((sy + spr_h * 0.5).ceil() as i32).min(height);
+            let y1 = (bottom_y.ceil() as i32).min(height);
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
@@ -833,7 +864,7 @@ impl QuakeRenderer {
     }
 
     /// Draw the sky and floor background using cached per-row colors, shifted by camera pitch.
-    fn draw_background_pitched(&mut self, fb: &mut QuakeFramebuffer, pitch: f32) {
+    fn draw_background_pitched(&mut self, fb: &mut QuakeFramebuffer, pitch: f32, proj_y: f32) {
         // Cache base per-row gradient colors (dimensions-dependent, static otherwise).
         if self.bg_cache_dims != (self.width, self.height) {
             let horizon = self.height / 2;
@@ -865,8 +896,9 @@ impl QuakeRenderer {
         let row_width = self.width as usize;
         // In quake/player.rs, positive pitch looks DOWN (forward.z = -sin(pitch)),
         // so positive pitch pushes the horizon UP on screen (smaller y).
-        let pitch_shift = (pitch.tan() * self.projection * self.pixel_aspect)
-            .clamp(-(self.height as f32), self.height as f32) as i32;
+        // Uses the Hor+-clamped `proj_y` so horizon motion matches 3D geometry 1:1.
+        let pitch_shift =
+            (pitch.tan() * proj_y).clamp(-(self.height as f32), self.height as f32) as i32;
 
         if pitch_shift == 0 {
             for y in 0..self.height {

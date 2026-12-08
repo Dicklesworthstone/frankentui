@@ -160,10 +160,12 @@ pub struct VisualEffectsScreen {
     header_text_buf: RefCell<String>,
     /// Active FPS movement input state (WASD).
     fps_input: FpsInputState,
-    /// Last mouse position for FPS-style mouse look.
-    fps_last_mouse: Option<(u16, u16)>,
+    /// Armed mouse drag button + last cell position for FPS-style mouse look.
+    fps_active_mouse: Option<(MouseButton, u16, u16)>,
     /// Cumulative mouse drag cells since button down (<= 2 still fires on left-click release).
     fps_mouse_drag_dist: u32,
+    /// Last rendered FPS canvas viewport for pointer bounds & touch drag-handle hit tests.
+    fps_canvas_area: Cell<Rect>,
     /// Mouse sensitivity for FPS-style mouse look.
     fps_mouse_sensitivity: f32,
     /// Render mode for FPS effects (HalfBlock = crisp 2-pixel-per-cell color, Block, Braille).
@@ -174,11 +176,12 @@ pub struct VisualEffectsScreen {
     deterministic_tick_ms: u64,
 }
 
-/// Initial tap hold decay in ticks (~150ms at 60Hz) for crisp short steps on non-Kitty terminals.
-const FPS_TAP_DECAY_TICKS: u8 = 9;
-/// Extended repeat hold decay in ticks (~470ms at 60Hz) once `KeyEventKind::Repeat` arrives,
-/// bridging typical OS key-repeat delays smoothly without hitching.
-const FPS_REPEAT_DECAY_TICKS: u8 = 28;
+/// Initial hold window in ticks (~333ms at 60Hz) on non-Kitty terminals,
+/// bridging typical 250-500ms OS initial key-repeat delays without hitching.
+const FPS_INITIAL_HOLD_TICKS: u8 = 20;
+/// Continuation hold window in ticks (~167ms at 60Hz) once repeats are streaming,
+/// so releasing a key stops crisply without runaway coasting.
+const FPS_CONTINUATION_HOLD_TICKS: u8 = 10;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct FpsInputState {
@@ -191,6 +194,7 @@ struct FpsInputState {
     pitch_up: bool,
     pitch_down: bool,
     seen_key_release: bool,
+    look_stepped_this_tick: bool,
     fwd_ttl: u8,
     back_ttl: u8,
     left_ttl: u8,
@@ -3159,7 +3163,7 @@ impl DoomE1M1State {
         self.engine.update(dt_secs);
     }
 
-    fn hud_summary(&self, mode: Mode) -> String {
+    fn hud_summary(&self, mode: Mode, width: u16) -> String {
         let mode_label = match mode {
             Mode::HalfBlock => "HalfBlock",
             Mode::Block => "Quadrant",
@@ -3176,6 +3180,23 @@ impl DoomE1M1State {
             (false, true) => " RUN",
             (false, false) => "",
         };
+        if width < 96 {
+            let short_mode = match mode {
+                Mode::HalfBlock => "Half",
+                Mode::Block => "Quad",
+                Mode::Braille => "Brl",
+            };
+            return format!(
+                " DOOM │{demo_tag} HP{:>3} A{:>3} │ {}({}) │ K{}/{} │ {} │ [1-3]Gun [F]Fire [M]Map [B]",
+                self.engine.player.health,
+                self.engine.player.armor,
+                self.engine.weapon_name(),
+                self.engine.ammo,
+                self.engine.kills,
+                self.engine.total_enemies,
+                short_mode,
+            );
+        }
         format!(
             " DOOM E1M1 │{demo_tag} HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [1-3]Gun [F]Fire [M]Map [B]Mode [R]Rst",
             self.engine.player.health,
@@ -3299,7 +3320,7 @@ impl QuakeE1M1State {
         self.engine.update(dt_secs);
     }
 
-    fn hud_summary(&self, mode: Mode) -> String {
+    fn hud_summary(&self, mode: Mode, width: u16) -> String {
         let mode_label = match mode {
             Mode::HalfBlock => "HalfBlock",
             Mode::Block => "Quadrant",
@@ -3316,6 +3337,23 @@ impl QuakeE1M1State {
             (false, true) => " RUN",
             (false, false) => "",
         };
+        if width < 96 {
+            let short_mode = match mode {
+                Mode::HalfBlock => "Half",
+                Mode::Block => "Quad",
+                Mode::Braille => "Brl",
+            };
+            return format!(
+                " QUAKE │{demo_tag} HP{:>3} A{:>3} │ {}({}) │ K{}/{} │ {} │ [1-3]Gun [F]Fire [M]Map [B]",
+                self.engine.player.health,
+                self.engine.player.armor,
+                self.engine.weapon_name(),
+                self.engine.ammo,
+                self.engine.kills,
+                self.engine.total_enemies,
+                short_mode,
+            );
+        }
         format!(
             " QUAKE E1M1 │{demo_tag} HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [1-3]Gun [F]Fire [M]Map [B]Mode [R]Rst",
             self.engine.player.health,
@@ -4004,8 +4042,9 @@ impl Default for VisualEffectsScreen {
             markdown_panel_cache: RefCell::new(None),
             header_text_buf: RefCell::new(String::with_capacity(196)),
             fps_input: FpsInputState::default(),
-            fps_last_mouse: None,
+            fps_active_mouse: None,
             fps_mouse_drag_dist: 0,
+            fps_canvas_area: Cell::new(Rect::default()),
             fps_mouse_sensitivity: 0.032,
             fps_render_mode: Mode::HalfBlock,
             deterministic_mode: false,
@@ -4151,11 +4190,46 @@ impl VisualEffectsScreen {
         }
     }
 
+    /// Clear all held FPS movement/look/mouse inputs while preserving `seen_key_release`.
+    pub fn clear_fps_held_inputs(&mut self) {
+        let seen_release = self.fps_input.seen_key_release;
+        self.fps_input = FpsInputState {
+            seen_key_release: seen_release,
+            ..FpsInputState::default()
+        };
+        self.fps_active_mouse = None;
+        self.fps_mouse_drag_dist = 0;
+        if let Some(doom) = self.doom_e1m1.borrow_mut().as_mut() {
+            doom.set_wish_move(0.0, 0.0);
+        }
+        if let Some(quake) = self.quake_e1m1.borrow_mut().as_mut() {
+            quake.set_wish_move(0.0, 0.0);
+        }
+    }
+
+    /// Whether `(x, y)` sits inside the rendered Doom/Quake viewport (for touch drag-look).
+    pub fn is_fps_drag_handle_hit(&self, x: u16, y: u16) -> bool {
+        self.is_fps_active() && self.fps_canvas_area.get().contains(x, y)
+    }
+
+    /// Whether an FPS mouse-look drag is currently armed (must still receive `MouseUp`).
+    pub fn is_fps_mouse_drag_active(&self) -> bool {
+        self.is_fps_active() && self.fps_active_mouse.is_some()
+    }
+
+    /// Ensure the Guided Tour `"effects"`/`"textfx"` steps start in non-FPS Canvas mode
+    /// even if the user previously switched this screen to Doom or Quake.
+    pub(crate) fn ensure_non_fps_canvas_for_tour(&mut self) {
+        if self.is_fps_effect() || !matches!(self.demo_mode, DemoMode::Canvas) {
+            self.demo_mode = DemoMode::Canvas;
+            self.switch_effect(EffectType::Metaballs);
+        }
+    }
+
     fn switch_effect(&mut self, effect: EffectType) {
         self.effect = effect;
         reset_rand_state(effect_seed(effect));
-        self.fps_last_mouse = None;
-        self.fps_input = FpsInputState::default();
+        self.clear_fps_held_inputs();
         self.start_transition();
     }
 
@@ -4165,8 +4239,7 @@ impl VisualEffectsScreen {
         };
         self.effect = effect;
         reset_rand_state(effect_seed(effect));
-        self.fps_last_mouse = None;
-        self.fps_input = FpsInputState::default();
+        self.clear_fps_held_inputs();
         true
     }
 
@@ -4195,57 +4268,111 @@ impl VisualEffectsScreen {
 
     fn update_fps_input(&mut self, code: KeyCode, kind: KeyEventKind) {
         let is_down = matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat);
-        let decay = if matches!(kind, KeyEventKind::Repeat) {
-            FPS_REPEAT_DECAY_TICKS
-        } else {
-            FPS_TAP_DECAY_TICKS
-        };
+        let is_repeat = matches!(kind, KeyEventKind::Repeat);
         if matches!(kind, KeyEventKind::Release) {
             self.fps_input.seen_key_release = true;
         }
-        // On non-Kitty terminals (no Release events), turning/pitching applies a crisp
-        // discrete step directly on each Press/Repeat instead of latching for 16 ticks!
-        let discrete_look = !self.fps_input.seen_key_release || matches!(kind, KeyEventKind::Press);
+        let non_kitty = !self.fps_input.seen_key_release;
 
         match code {
             KeyCode::Char('w' | 'W') | KeyCode::Up => {
+                let hold = if is_repeat || self.fps_input.fwd_ttl > 0 {
+                    FPS_CONTINUATION_HOLD_TICKS
+                } else {
+                    FPS_INITIAL_HOLD_TICKS
+                };
                 self.fps_input.forward = is_down;
-                self.fps_input.fwd_ttl = if is_down { decay } else { 0 };
+                self.fps_input.fwd_ttl = if is_down { hold } else { 0 };
+                if is_down && non_kitty {
+                    self.fps_input.back = false;
+                    self.fps_input.back_ttl = 0;
+                }
             }
             KeyCode::Char('s' | 'S') | KeyCode::Down => {
+                let hold = if is_repeat || self.fps_input.back_ttl > 0 {
+                    FPS_CONTINUATION_HOLD_TICKS
+                } else {
+                    FPS_INITIAL_HOLD_TICKS
+                };
                 self.fps_input.back = is_down;
-                self.fps_input.back_ttl = if is_down { decay } else { 0 };
+                self.fps_input.back_ttl = if is_down { hold } else { 0 };
+                if is_down && non_kitty {
+                    self.fps_input.forward = false;
+                    self.fps_input.fwd_ttl = 0;
+                }
             }
             KeyCode::Char('a' | 'A') => {
+                let hold = if is_repeat || self.fps_input.left_ttl > 0 {
+                    FPS_CONTINUATION_HOLD_TICKS
+                } else {
+                    FPS_INITIAL_HOLD_TICKS
+                };
                 self.fps_input.strafe_left = is_down;
-                self.fps_input.left_ttl = if is_down { decay } else { 0 };
+                self.fps_input.left_ttl = if is_down { hold } else { 0 };
+                if is_down && non_kitty {
+                    self.fps_input.strafe_right = false;
+                    self.fps_input.right_ttl = 0;
+                }
             }
             KeyCode::Char('d' | 'D') => {
+                let hold = if is_repeat || self.fps_input.right_ttl > 0 {
+                    FPS_CONTINUATION_HOLD_TICKS
+                } else {
+                    FPS_INITIAL_HOLD_TICKS
+                };
                 self.fps_input.strafe_right = is_down;
-                self.fps_input.right_ttl = if is_down { decay } else { 0 };
+                self.fps_input.right_ttl = if is_down { hold } else { 0 };
+                if is_down && non_kitty {
+                    self.fps_input.strafe_left = false;
+                    self.fps_input.left_ttl = 0;
+                }
             }
             KeyCode::Left | KeyCode::Char('j' | 'J' | ',') => {
                 self.fps_input.turn_left = is_down;
-                if is_down && discrete_look {
+                let step = is_down
+                    && (non_kitty
+                        || (matches!(kind, KeyEventKind::Press) && !self.fps_input.turn_right));
+                if step {
                     self.apply_fps_look_step(1.0, 0.0);
+                    if !non_kitty {
+                        self.fps_input.look_stepped_this_tick = true;
+                    }
                 }
             }
             KeyCode::Right | KeyCode::Char('l' | 'L' | '.') => {
                 self.fps_input.turn_right = is_down;
-                if is_down && discrete_look {
+                let step = is_down
+                    && (non_kitty
+                        || (matches!(kind, KeyEventKind::Press) && !self.fps_input.turn_left));
+                if step {
                     self.apply_fps_look_step(-1.0, 0.0);
+                    if !non_kitty {
+                        self.fps_input.look_stepped_this_tick = true;
+                    }
                 }
             }
             KeyCode::Char('i' | 'I') | KeyCode::PageUp => {
                 self.fps_input.pitch_up = is_down;
-                if is_down && discrete_look {
+                let step = is_down
+                    && (non_kitty
+                        || (matches!(kind, KeyEventKind::Press) && !self.fps_input.pitch_down));
+                if step {
                     self.apply_fps_look_step(0.0, 1.0);
+                    if !non_kitty {
+                        self.fps_input.look_stepped_this_tick = true;
+                    }
                 }
             }
             KeyCode::Char('k' | 'K') | KeyCode::PageDown => {
                 self.fps_input.pitch_down = is_down;
-                if is_down && discrete_look {
+                let step = is_down
+                    && (non_kitty
+                        || (matches!(kind, KeyEventKind::Press) && !self.fps_input.pitch_up));
+                if step {
                     self.apply_fps_look_step(0.0, -1.0);
+                    if !non_kitty {
+                        self.fps_input.look_stepped_this_tick = true;
+                    }
                 }
             }
             _ => {}
@@ -4271,13 +4398,15 @@ impl VisualEffectsScreen {
         }
     }
 
-    fn apply_fps_movement(&mut self) {
+    fn apply_fps_movement(&mut self, update_stride: u8) {
         if !self.is_fps_effect() {
             return;
         }
+        let stride = update_stride.max(1);
+        let stride_f = f32::from(stride);
 
         // On terminals that do not emit KeyEventKind::Release, expire each movement
-        // direction independently so counter-strafing stays crisp and never sticks.
+        // direction compensated for `update_stride` so `Reduced` quality keeps identical feel.
         if !self.fps_input.seen_key_release {
             for (held, ttl) in [
                 (&mut self.fps_input.forward, &mut self.fps_input.fwd_ttl),
@@ -4292,7 +4421,7 @@ impl VisualEffectsScreen {
                 ),
             ] {
                 if *ttl > 0 {
-                    *ttl -= 1;
+                    *ttl = ttl.saturating_sub(stride);
                     if *ttl == 0 {
                         *held = false;
                     }
@@ -4308,13 +4437,17 @@ impl VisualEffectsScreen {
         let mut forward = (self.fps_input.forward as i8 - self.fps_input.back as i8) as f32;
         let mut strafe =
             (self.fps_input.strafe_right as i8 - self.fps_input.strafe_left as i8) as f32;
+        // Skip held look on the exact tick a Kitty Press already applied a crisp tap step.
+        let apply_held_look =
+            self.fps_input.seen_key_release && !self.fps_input.look_stepped_this_tick;
+        self.fps_input.look_stepped_this_tick = false;
         // Counter-clockwise yaw: +turn_left increases yaw, +turn_right decreases yaw.
-        let turn = if self.fps_input.seen_key_release {
+        let turn = if apply_held_look {
             (self.fps_input.turn_left as i8 - self.fps_input.turn_right as i8) as f32
         } else {
             0.0
         };
-        let pitch = if self.fps_input.seen_key_release {
+        let pitch = if apply_held_look {
             (self.fps_input.pitch_up as i8 - self.fps_input.pitch_down as i8) as f32
         } else {
             0.0
@@ -4331,7 +4464,10 @@ impl VisualEffectsScreen {
                 self.with_doom_mut(|doom| {
                     doom.set_wish_move(forward, strafe);
                     if turn != 0.0 || pitch != 0.0 {
-                        doom.look(turn * DOOM_HELD_TURN_RATE, pitch * DOOM_HELD_PITCH_RATE);
+                        doom.look(
+                            turn * DOOM_HELD_TURN_RATE * stride_f,
+                            pitch * DOOM_HELD_PITCH_RATE * stride_f,
+                        );
                     }
                 });
             }
@@ -4340,7 +4476,10 @@ impl VisualEffectsScreen {
                     quake.set_wish_move(forward, strafe);
                     if turn != 0.0 || pitch != 0.0 {
                         // In quake/player.rs, +pitch tilts forward.z downward, so negate pitch_up.
-                        quake.look(turn * QUAKE_HELD_TURN_RATE, -pitch * QUAKE_HELD_PITCH_RATE);
+                        quake.look(
+                            turn * QUAKE_HELD_TURN_RATE * stride_f,
+                            -pitch * QUAKE_HELD_PITCH_RATE * stride_f,
+                        );
                     }
                 });
             }
@@ -4402,11 +4541,14 @@ impl VisualEffectsScreen {
                 EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.toggle_minimap()),
                 _ => {}
             },
-            KeyCode::Char('r' | 'R' | 'g' | 'G') => match self.effect {
-                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.reset()),
-                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.reset()),
-                _ => {}
-            },
+            KeyCode::Char('r' | 'R' | 'g' | 'G') => {
+                self.clear_fps_held_inputs();
+                match self.effect {
+                    EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.reset()),
+                    EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.reset()),
+                    _ => {}
+                }
+            }
             KeyCode::Char('n' | 'N') => match self.effect {
                 EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.toggle_noclip()),
                 EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.toggle_noclip()),
@@ -4439,14 +4581,20 @@ impl VisualEffectsScreen {
     }
 
     fn handle_fps_mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
+        let canvas = self.fps_canvas_area.get();
         match kind {
-            MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => {
-                self.fps_last_mouse = Some((x, y));
+            MouseEventKind::Down(btn @ (MouseButton::Left | MouseButton::Right)) => {
+                if !canvas.is_empty() && !canvas.contains(x, y) {
+                    return;
+                }
+                self.fps_active_mouse = Some((btn, x, y));
                 self.fps_mouse_drag_dist = 0;
             }
-            // Only drag-look turns the camera (never bare hover MouseEventKind::Moved!).
-            MouseEventKind::Drag(_) => {
-                if let Some((lx, ly)) = self.fps_last_mouse {
+            // Only armed Left/Right drag-look turns the camera (never bare hover or Middle drag).
+            MouseEventKind::Drag(btn) => {
+                if let Some((active_btn, lx, ly)) = self.fps_active_mouse
+                    && active_btn == btn
+                {
                     let dx = i32::from(x) - i32::from(lx);
                     let dy = i32::from(y) - i32::from(ly);
                     if dx != 0 || dy != 0 {
@@ -4467,19 +4615,23 @@ impl VisualEffectsScreen {
                             _ => {}
                         }
                     }
+                    self.fps_active_mouse = Some((active_btn, x, y));
                 }
-                self.fps_last_mouse = Some((x, y));
             }
             MouseEventKind::Up(btn) => {
-                if btn == MouseButton::Left && self.fps_mouse_drag_dist <= 2 {
-                    match self.effect {
-                        EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
-                        EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
-                        _ => {}
+                if let Some((active_btn, _, _)) = self.fps_active_mouse
+                    && active_btn == btn
+                {
+                    if btn == MouseButton::Left && self.fps_mouse_drag_dist <= 2 {
+                        match self.effect {
+                            EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
+                            EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
+                            _ => {}
+                        }
                     }
+                    self.fps_active_mouse = None;
+                    self.fps_mouse_drag_dist = 0;
                 }
-                self.fps_last_mouse = None;
-                self.fps_mouse_drag_dist = 0;
             }
             MouseEventKind::ScrollUp => match self.effect {
                 EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.look(0.0, 0.06)),
@@ -4893,6 +5045,11 @@ impl Screen for VisualEffectsScreen {
     type Message = ();
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
+        if let Event::Focus(false) = event {
+            self.clear_fps_held_inputs();
+            return Cmd::None;
+        }
+
         if let Event::Mouse(mouse) = event
             && matches!(self.demo_mode, DemoMode::Canvas)
             && self.is_fps_effect()
@@ -4910,9 +5067,7 @@ impl Screen for VisualEffectsScreen {
                         DemoMode::Canvas => DemoMode::TextEffects,
                         DemoMode::TextEffects => DemoMode::Canvas,
                     };
-                    self.fps_last_mouse = None;
-                    self.fps_mouse_drag_dist = 0;
-                    self.fps_input = FpsInputState::default();
+                    self.clear_fps_held_inputs();
                     return Cmd::None;
                 }
 
@@ -4921,9 +5076,7 @@ impl Screen for VisualEffectsScreen {
                     && matches!(self.demo_mode, DemoMode::TextEffects)
                 {
                     self.demo_mode = DemoMode::Canvas;
-                    self.fps_last_mouse = None;
-                    self.fps_mouse_drag_dist = 0;
-                    self.fps_input = FpsInputState::default();
+                    self.clear_fps_held_inputs();
                     return Cmd::None;
                 }
             }
@@ -5090,14 +5243,20 @@ impl Screen for VisualEffectsScreen {
         header_text.push_str(self.effect.name());
 
         if self.is_fps_effect() {
-            header_text
-                .push_str(" │ WASD │ ←/→/Drag │ Space Jump │ F/Click Fire │ 1-3 Gun │ [ / ] FX");
-            let _ = write!(
-                &mut *header_text,
-                " │ {:.0} FPS ({:.1}ms)",
-                self.fps,
-                self.avg_frame_time_us / 1000.0
-            );
+            if header_area.width >= 96 {
+                header_text.push_str(
+                    " │ WASD │ ←/→/Drag │ Space Jump │ F/Click Fire │ 1-3 Gun │ [ / ] FX",
+                );
+                let _ = write!(
+                    &mut *header_text,
+                    " │ {:.0} FPS ({:.1}ms)",
+                    self.fps,
+                    self.avg_frame_time_us / 1000.0
+                );
+            } else {
+                header_text.push_str(" │ WASD │ ←/→/Drag │ F/Click │ 1-3 Gun │ [ / ] FX");
+                let _ = write!(&mut *header_text, " │ {:.0} FPS", self.fps);
+            }
         } else {
             header_text.push_str(" │ ←/→ Switch │ [t] Text FX");
             header_text.push_str(space_hint);
@@ -5126,6 +5285,7 @@ impl Screen for VisualEffectsScreen {
             width: area.width,
             height: canvas_height,
         };
+        self.fps_canvas_area.set(canvas_area);
         let hud_area = if show_fps_hud {
             Some(Rect {
                 x: area.x,
@@ -5276,7 +5436,7 @@ impl Screen for VisualEffectsScreen {
             if let Some(hud_rect) = hud_area {
                 let (hud_text, hud_style) = match self.effect {
                     EffectType::DoomE1M1 => (
-                        self.with_doom_mut(|doom| doom.hud_summary(mode)),
+                        self.with_doom_mut(|doom| doom.hud_summary(mode, hud_rect.width)),
                         if frame.degradation.apply_styling() {
                             Style::new()
                                 .bold()
@@ -5287,7 +5447,7 @@ impl Screen for VisualEffectsScreen {
                         },
                     ),
                     EffectType::QuakeE1M1 => (
-                        self.with_quake_mut(|quake| quake.hud_summary(mode)),
+                        self.with_quake_mut(|quake| quake.hud_summary(mode, hud_rect.width)),
                         if frame.degradation.apply_styling() {
                             Style::new()
                                 .bold()
@@ -5375,7 +5535,7 @@ impl Screen for VisualEffectsScreen {
         let update_this_frame =
             update_stride != 0 && (self.frame == 1 || self.frame.is_multiple_of(update_stride));
         if update_this_frame && matches!(self.demo_mode, DemoMode::Canvas) && self.is_fps_effect() {
-            self.apply_fps_movement();
+            self.apply_fps_movement(update_stride.min(u64::from(u8::MAX)) as u8);
         }
         let spin_update_stride = if update_stride == 0 {
             0
@@ -6292,5 +6452,55 @@ mod tests {
             let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char(']'))));
             assert_ne!(screen.effect, effect);
         }
+    }
+
+    #[test]
+    fn fps_mouse_arming_focus_clear_and_non_kitty_reverse_guards() {
+        use ftui_core::event::MouseEvent;
+
+        let mut screen = VisualEffectsScreen::default();
+        assert!(screen.set_effect_by_name("doom"));
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(100, 30, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 100, 30));
+
+        // 1. Unarmed Up(Left) must NOT fire Doom weapon.
+        let ammo_before = screen.with_doom_mut(|d| d.engine.ammo);
+        let _ = screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Up(MouseButton::Left),
+            50,
+            15,
+        )));
+        assert_eq!(screen.with_doom_mut(|d| d.engine.ammo), ammo_before);
+
+        // 2. Click on header row (y=0, outside canvas) must NOT fire.
+        let _ = screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            50,
+            0,
+        )));
+        let _ = screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Up(MouseButton::Left),
+            50,
+            0,
+        )));
+        assert_eq!(screen.with_doom_mut(|d| d.engine.ammo), ammo_before);
+
+        // 3. Non-Kitty W -> S clears W immediately (no opposite-key freeze).
+        let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('w'))));
+        let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('s'))));
+        assert!(!screen.fps_input.forward && screen.fps_input.back);
+
+        // 4. Switching effect or losing focus preserves seen_key_release and clears held keys.
+        let _ = screen.update(&Event::Key(
+            KeyEvent::new(KeyCode::Char('s')).with_kind(KeyEventKind::Release),
+        ));
+        assert!(screen.fps_input.seen_key_release);
+        let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('w'))));
+        let _ = screen.update(&Event::Focus(false));
+        assert!(!screen.fps_input.forward);
+        assert!(screen.fps_input.seen_key_release);
+        let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char(']'))));
+        assert!(screen.fps_input.seen_key_release);
     }
 }

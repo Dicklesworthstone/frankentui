@@ -1578,8 +1578,17 @@ impl ScreenStates {
 
     fn visual_effects_is_fps(&self) -> bool {
         self.visual_effects
-            .with_existing_mut(|screen| screen.is_fps_active())
+            .with_existing(|screen| screen.is_fps_active())
             .unwrap_or(false)
+    }
+
+    fn clear_fps_held_inputs(&self) {
+        let _ = self
+            .quake_easter_egg
+            .with_existing_mut(|screen| screen.clear_held_inputs());
+        let _ = self
+            .visual_effects
+            .with_existing_mut(|screen| screen.clear_fps_held_inputs());
     }
 
     #[cfg(test)]
@@ -1901,13 +1910,22 @@ enum VfxHarnessInput {
         kind: KeyEventKind,
         label: &'static str,
     },
-    MouseMove {
+    MouseDown {
+        button: MouseButton,
         x: u16,
         y: u16,
         label: &'static str,
     },
-    MouseDown {
+    MouseDrag {
         button: MouseButton,
+        x: u16,
+        y: u16,
+        label: &'static str,
+    },
+    MouseUp {
+        button: MouseButton,
+        x: u16,
+        y: u16,
         label: &'static str,
     },
 }
@@ -1916,19 +1934,23 @@ impl VfxHarnessInput {
     fn label(self) -> &'static str {
         match self {
             Self::Key { label, .. }
-            | Self::MouseMove { label, .. }
-            | Self::MouseDown { label, .. } => label,
+            | Self::MouseDown { label, .. }
+            | Self::MouseDrag { label, .. }
+            | Self::MouseUp { label, .. } => label,
         }
     }
 
     fn to_event(self) -> Event {
         match self {
             Self::Key { code, kind, .. } => Event::Key(KeyEvent::new(code).with_kind(kind)),
-            Self::MouseMove { x, y, .. } => {
-                Event::Mouse(MouseEvent::new(MouseEventKind::Moved, x, y))
+            Self::MouseDown { button, x, y, .. } => {
+                Event::Mouse(MouseEvent::new(MouseEventKind::Down(button), x, y))
             }
-            Self::MouseDown { button, .. } => {
-                Event::Mouse(MouseEvent::new(MouseEventKind::Down(button), 0, 0))
+            Self::MouseDrag { button, x, y, .. } => {
+                Event::Mouse(MouseEvent::new(MouseEventKind::Drag(button), x, y))
+            }
+            Self::MouseUp { button, x, y, .. } => {
+                Event::Mouse(MouseEvent::new(MouseEventKind::Up(button), x, y))
             }
         }
     }
@@ -1953,24 +1975,46 @@ const VFX_FPS_INPUT_SCRIPT: &[(u64, VfxHarnessInput)] = &[
     ),
     (
         3,
-        VfxHarnessInput::MouseMove {
-            x: 10,
-            y: 10,
+        VfxHarnessInput::MouseDown {
+            button: MouseButton::Left,
+            x: 20,
+            y: 12,
             label: "mouse_anchor",
         },
     ),
     (
         4,
-        VfxHarnessInput::MouseMove {
-            x: 20,
-            y: 12,
+        VfxHarnessInput::MouseDrag {
+            button: MouseButton::Left,
+            x: 30,
+            y: 14,
             label: "mouse_look",
+        },
+    ),
+    (
+        4,
+        VfxHarnessInput::MouseUp {
+            button: MouseButton::Left,
+            x: 30,
+            y: 14,
+            label: "mouse_release",
         },
     ),
     (
         5,
         VfxHarnessInput::MouseDown {
             button: MouseButton::Left,
+            x: 24,
+            y: 15,
+            label: "fire_down",
+        },
+    ),
+    (
+        5,
+        VfxHarnessInput::MouseUp {
+            button: MouseButton::Left,
+            x: 24,
+            y: 15,
             label: "fire",
         },
     ),
@@ -3713,6 +3757,12 @@ impl AppModel {
         self.tour_landing_start_step = clamped_start_step;
         self.tour.start(resume_screen, clamped_start_step, speed);
         self.current_screen = ScreenId::GuidedTour;
+        if self.tour.active_screen() == ScreenId::VisualEffects {
+            let _ = self
+                .screens
+                .visual_effects
+                .with_existing_mut(|s| s.ensure_non_fps_canvas_for_tour());
+        }
         self.screens.action_timeline.record_command_event(
             self.tick_count,
             "Start guided tour",
@@ -3819,6 +3869,12 @@ impl AppModel {
                 // started them - and to the screen they were aimed at.
                 self.release_tour_keys(from);
                 self.release_tour_pointer();
+                if to == ScreenId::VisualEffects {
+                    let _ = self
+                        .screens
+                        .visual_effects
+                        .with_existing_mut(|s| s.ensure_non_fps_canvas_for_tour());
+                }
                 let reason_label = match reason {
                     TourAdvanceReason::Auto => "auto",
                     TourAdvanceReason::ManualNext => "manual_next",
@@ -4091,6 +4147,25 @@ impl AppModel {
     }
 
     fn handle_msg(&mut self, msg: AppMsg, source: EventSource) -> Cmd<AppMsg> {
+        let prev_screen = self.display_screen();
+        let prev_palette = self.command_palette.is_visible();
+        let prev_help = self.help_visible;
+        let prev_a11y = self.a11y_panel_visible;
+        let prev_mouse_capture = self.mouse_capture_enabled;
+        let cmd = self.handle_msg_inner(msg, source);
+        let next_screen = self.display_screen();
+        let next_palette = self.command_palette.is_visible();
+        let modal_opened = (!prev_palette && next_palette)
+            || (!prev_help && self.help_visible)
+            || (!prev_a11y && self.a11y_panel_visible);
+        let mouse_capture_disabled = prev_mouse_capture && !self.mouse_capture_enabled;
+        if next_screen != prev_screen || modal_opened || mouse_capture_disabled {
+            self.screens.clear_fps_held_inputs();
+        }
+        cmd
+    }
+
+    fn handle_msg_inner(&mut self, msg: AppMsg, source: EventSource) -> Cmd<AppMsg> {
         match msg {
             AppMsg::Quit => Cmd::Quit,
             AppMsg::PanicSeam => {
@@ -5655,6 +5730,16 @@ impl AppModel {
                 .with_existing(|screen| screen.is_drag_handle_hit(x, y))
                 .unwrap_or(false),
             ScreenId::MousePlayground => self.screens.mouse_playground.is_drag_handle_hit(x, y),
+            ScreenId::QuakeEasterEgg => self
+                .screens
+                .quake_easter_egg
+                .with_existing(|screen| screen.is_drag_handle_hit(x, y))
+                .unwrap_or(false),
+            ScreenId::VisualEffects => self
+                .screens
+                .visual_effects
+                .with_existing(|screen| screen.is_fps_drag_handle_hit(x, y))
+                .unwrap_or(false),
             _ => false,
         }
     }
@@ -5747,6 +5832,21 @@ impl AppModel {
             && self.screens.dashboard.is_splitter_hit(mouse.x, mouse.y);
         let dashboard_splitter_active =
             current == ScreenId::Dashboard && self.screens.dashboard.is_splitter_drag_active();
+        let fps_mouse_drag_active = match current {
+            ScreenId::QuakeEasterEgg => self
+                .screens
+                .quake_easter_egg
+                .with_existing(screens::quake::QuakeEasterEggScreen::is_mouse_drag_active)
+                .unwrap_or(false),
+            ScreenId::VisualEffects => self
+                .screens
+                .visual_effects
+                .with_existing(
+                    screens::visual_effects::VisualEffectsScreen::is_fps_mouse_drag_active,
+                )
+                .unwrap_or(false),
+            _ => false,
+        };
         // Dashboard registers pane hit regions as "links" to other screens.
         // Treat these as click targets.
         // but do NOT treat them as chrome for hover-move consumption; the
@@ -5844,7 +5944,7 @@ impl AppModel {
                 let was_dragging = self.mouse_dispatcher.is_dragging();
                 let drag_hit = self.mouse_dispatcher.drag_hit_id();
 
-                if dashboard_splitter_active {
+                if dashboard_splitter_active || fps_mouse_drag_active {
                     self.suppress_next_swipe = true;
                 }
 
@@ -5871,10 +5971,11 @@ impl AppModel {
                     return MouseDispatchResult::Consumed;
                 }
 
-                // Dashboard splitter drags are tracked at screen level (not by
-                // the chrome drag state machine). While that gesture is active,
-                // always forward MouseUp so the screen can complete cleanup.
-                if dashboard_splitter_active {
+                // Screen-level drags (dashboard splitter or FPS mouse-look) are
+                // not tracked by the chrome drag state machine. While active,
+                // always forward MouseUp past chrome hit targets so the screen
+                // clears its armed drag state without firing stray chrome clicks.
+                if dashboard_splitter_active || fps_mouse_drag_active {
                     emit_mouse_jsonl(mouse, hit_id, "up_forward_splitter", None, current);
                     return MouseDispatchResult::NotConsumed;
                 }

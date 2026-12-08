@@ -1006,9 +1006,21 @@ impl Painter {
                     bl,
                     br,
                     if tl { self.color_at(px_x, px_y) } else { None },
-                    if tr { self.color_at(px_x + 1, px_y) } else { None },
-                    if bl { self.color_at(px_x, px_y + 1) } else { None },
-                    if br { self.color_at(px_x + 1, px_y + 1) } else { None },
+                    if tr {
+                        self.color_at(px_x + 1, px_y)
+                    } else {
+                        None
+                    },
+                    if bl {
+                        self.color_at(px_x, px_y + 1)
+                    } else {
+                        None
+                    },
+                    if br {
+                        self.color_at(px_x + 1, px_y + 1)
+                    } else {
+                        None
+                    },
                 )
             };
 
@@ -1019,7 +1031,10 @@ impl Painter {
         let bl = raw_bl && !c2.is_some_and(|c| c.a() == 0);
         let br = raw_br && !c3.is_some_and(|c| c.a() == 0);
 
-        if tl && tr && bl && br
+        if tl
+            && tr
+            && bl
+            && br
             && let (Some(c0), Some(c1), Some(c2), Some(c3)) = (c0, c1, c2, c3)
         {
             if c0 != c1 || c0 != c2 || c0 != c3 {
@@ -1154,18 +1169,6 @@ impl Painter {
             (false, true) => ('▄', bot_color, None),
             (true, true) => ('▀', top_color, bot_color),
         }
-    }
-
-    fn first_set_color(&self, coords: &[(i32, i32)]) -> Option<PackedRgba> {
-        for &(x, y) in coords {
-            if self.get(x, y)
-                && let Some(idx) = self.index(x, y)
-                && let Some(c) = self.colors[idx]
-            {
-                return Some(c);
-            }
-        }
-        None
     }
 
     fn color_at(&self, x: i32, y: i32) -> Option<PackedRgba> {
@@ -2301,5 +2304,36 @@ mod tests {
                 .any(|n| n.role == A11yRole::Label && n.name.as_deref() == Some("Borrowed plot")),
             "CanvasRef with aria_label must emit an a11y node"
         );
+    }
+
+    #[test]
+    fn block_cell_treats_transparent_subpixels_as_unlit() {
+        let mut p = Painter::new(2, 2, Mode::Block);
+        // All 4 transparent -> empty space, never a white-fg '█'
+        for y in 0..2 {
+            for x in 0..2 {
+                p.point_colored(x, y, PackedRgba::TRANSPARENT);
+            }
+        }
+        assert_eq!(p.block_cell(0, 0), (' ', None, None));
+
+        // 1 transparent (TL) + 3 opaque red -> '▟' with fg=RED and bg=None
+        let red = PackedRgba::rgb(220, 40, 30);
+        p.clear();
+        p.point_colored(0, 0, PackedRgba::TRANSPARENT);
+        p.point_colored(1, 0, red);
+        p.point_colored(0, 1, red);
+        p.point_colored(1, 1, red);
+        assert_eq!(p.block_cell(0, 0), ('▟', Some(red), None));
+
+        // All 4 opaque/semi-transparent same RGB with 1 differing alpha -> isolated cleanly
+        let hi = PackedRgba::rgba(100, 100, 100, 255);
+        let lo = PackedRgba::rgba(100, 100, 100, 64);
+        p.clear();
+        p.point_colored(0, 0, hi);
+        p.point_colored(1, 0, hi);
+        p.point_colored(0, 1, hi);
+        p.point_colored(1, 1, lo);
+        assert_eq!(p.block_cell(0, 0), ('▗', Some(lo), Some(hi)));
     }
 }

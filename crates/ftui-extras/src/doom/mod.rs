@@ -143,6 +143,10 @@ pub struct DoomEngine {
     attract_wp: usize,
     /// Cooldown between attract-mode demo shots.
     attract_fire_cd: f32,
+    /// Watchdog timer to advance attract waypoint if motion stalls.
+    attract_stuck_timer: f32,
+    /// Last sampled player position for attract stuck detection.
+    attract_last_pos: (f32, f32),
     /// Live runtime entities spawned from map things.
     entities: Vec<DoomEntity>,
     /// Active flying projectiles.
@@ -210,6 +214,8 @@ impl DoomEngine {
             attract_mode: false,
             attract_wp: 0,
             attract_fire_cd: 1.5,
+            attract_stuck_timer: 0.0,
+            attract_last_pos: (0.0, 0.0),
             entities: Vec::new(),
             projectiles: Vec::new(),
             puffs: Vec::new(),
@@ -226,6 +232,36 @@ impl DoomEngine {
             fb_width,
             fb_height,
         }
+    }
+
+    /// Reset all transient run/combat/timer state to clean spawn defaults.
+    fn reset_run_state(&mut self) {
+        self.player.pitch = 0.0;
+        self.player.health = 100;
+        self.player.armor = 50;
+        self.weapon = 1; // Iconic Doom Shotgun
+        self.ammo = 50;
+        self.kills = 0;
+        self.tick_accumulator = 0.0;
+        self.fire_flash = 0.0;
+        self.weapon_recoil = 0.0;
+        self.fire_cooldown = 0.0;
+        self.weapon_anim = 0.0;
+        self.hit_marker = 0.0;
+        self.pain_flash = 0.0;
+        self.pickup_flash = 0.0;
+        self.nukage_flash = 0.0;
+        self.nukage_tick = 0.0;
+        self.dead_timer = 0.0;
+        self.exit_reached = false;
+        self.wish_fwd = 0.0;
+        self.wish_strafe = 0.0;
+        self.attract_wp = 0;
+        self.attract_fire_cd = 1.5;
+        self.attract_stuck_timer = 0.0;
+        self.attract_last_pos = (self.player.x, self.player.y);
+        self.projectiles.clear();
+        self.puffs.clear();
     }
 
     /// Load a map from WAD data.
@@ -249,6 +285,7 @@ impl DoomEngine {
             }
         }
 
+        self.reset_run_state();
         self.spawn_entities_from_map(&map);
         self.map = Some(map);
         self.loaded_e1m1 = false;
@@ -261,11 +298,7 @@ impl DoomEngine {
         self.player.spawn(0.0, 0.0, 0.0);
         self.player.floor_z = 0.0;
         self.player.view_z = PLAYER_VIEW_HEIGHT;
-        self.player.pitch = 0.0;
-        self.player.health = 100;
-        self.player.armor = 50;
-        self.ammo = 50;
-        self.kills = 0;
+        self.reset_run_state();
         self.spawn_entities_from_map(&map);
         self.map = Some(map);
         self.loaded_e1m1 = false;
@@ -279,11 +312,7 @@ impl DoomEngine {
         let floor_z = map.point_sector(sx, sy).map_or(0.0, |s| s.floor_height);
         self.player.floor_z = floor_z;
         self.player.view_z = floor_z + PLAYER_VIEW_HEIGHT;
-        self.player.pitch = 0.0;
-        self.player.health = 100;
-        self.player.armor = 50;
-        self.ammo = 50;
-        self.kills = 0;
+        self.reset_run_state();
         self.spawn_entities_from_map(&map);
         self.map = Some(map);
         self.loaded_e1m1 = true;
@@ -301,11 +330,7 @@ impl DoomEngine {
             let floor_z = map.point_sector(sx, sy).map_or(0.0, |s| s.floor_height);
             self.player.floor_z = floor_z;
             self.player.view_z = floor_z + PLAYER_VIEW_HEIGHT;
-            self.player.pitch = 0.0;
-            self.player.health = 100;
-            self.player.armor = 50;
-            self.ammo = 50;
-            self.kills = 0;
+            self.reset_run_state();
             self.spawn_entities_from_map(&map);
             self.map = Some(map);
         } else if self.loaded_e1m1 {
@@ -313,23 +338,6 @@ impl DoomEngine {
         } else {
             self.load_test_map();
         }
-        self.fire_flash = 0.0;
-        self.weapon_recoil = 0.0;
-        self.fire_cooldown = 0.0;
-        self.weapon_anim = 0.0;
-        self.hit_marker = 0.0;
-        self.pain_flash = 0.0;
-        self.pickup_flash = 0.0;
-        self.nukage_flash = 0.0;
-        self.nukage_tick = 0.0;
-        self.dead_timer = 0.0;
-        self.exit_reached = false;
-        self.wish_fwd = 0.0;
-        self.wish_strafe = 0.0;
-        self.attract_wp = 0;
-        self.attract_fire_cd = 1.5;
-        self.projectiles.clear();
-        self.puffs.clear();
     }
 
     /// Enable or disable live attract-mode demo patrol.
@@ -540,43 +548,95 @@ impl DoomEngine {
             (0.0, 290.0),
         ];
 
+        // Watchdog: advance waypoint if position hasn't progressed significantly.
+        let moved = ((self.player.x - self.attract_last_pos.0).powi(2)
+            + (self.player.y - self.attract_last_pos.1).powi(2))
+        .sqrt();
+        if moved > 12.0 {
+            self.attract_last_pos = (self.player.x, self.player.y);
+            self.attract_stuck_timer = 0.0;
+        } else {
+            self.attract_stuck_timer += dt_f;
+            if self.attract_stuck_timer > 4.0 {
+                self.attract_wp = (self.attract_wp + 1) % WAYPOINTS.len();
+                self.attract_stuck_timer = 0.0;
+                self.attract_last_pos = (self.player.x, self.player.y);
+            }
+        }
+
         let (wx, wy) = WAYPOINTS[self.attract_wp % WAYPOINTS.len()];
         let dx = wx - self.player.x;
         let dy = wy - self.player.y;
         let dist = (dx * dx + dy * dy).sqrt();
         if dist < 44.0 {
             self.attract_wp = (self.attract_wp + 1) % WAYPOINTS.len();
+            self.attract_stuck_timer = 0.0;
         }
-
-        let desired_angle = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
-        let mut diff = desired_angle - self.player.angle;
-        if diff > std::f32::consts::PI {
-            diff -= std::f32::consts::TAU;
-        } else if diff < -std::f32::consts::PI {
-            diff += std::f32::consts::TAU;
-        }
-        let turn_step = diff.clamp(-1.8 * dt_f, 1.8 * dt_f);
-        self.player
-            .look(turn_step, -self.player.pitch * (dt_f * 4.0).min(1.0));
 
         let cos_a = self.player.angle.cos();
         let sin_a = self.player.angle.sin();
-        let close_ahead = self.entities.iter().any(|e| {
+        let eye_z = self.player.view_z;
+
+        // Check for a live enemy or barrel directly blocking the path with clear LOS.
+        let mut blocking_threat: Option<(f32, f32, f32)> = None;
+        for e in &self.entities {
             if !e.alive
                 || !matches!(
                     e.kind,
                     SpriteKind::Imp | SpriteKind::Trooper | SpriteKind::Barrel
                 )
             {
-                return false;
+                continue;
             }
             let edx = e.x - self.player.x;
             let edy = e.y - self.player.y;
             let fwd = edx * cos_a + edy * sin_a;
             let side = (-edx * sin_a + edy * cos_a).abs();
-            fwd > 10.0 && fwd < 125.0 && side < 48.0
-        });
-        self.wish_fwd = if close_ahead {
+            // Only hold ground for threats genuinely in our path (enemies or near barrels).
+            let max_side = if matches!(e.kind, SpriteKind::Barrel) {
+                22.0
+            } else {
+                44.0
+            };
+            if fwd <= 10.0 || fwd >= 125.0 || side >= max_side {
+                continue;
+            }
+            let horiz = (edx * edx + edy * edy).sqrt().max(1.0);
+            let target_z = e.z + 24.0;
+            let has_los = self.map.as_ref().is_none_or(|m| {
+                raycast_wall_3d(
+                    m,
+                    self.player.x,
+                    self.player.y,
+                    eye_z,
+                    edx / horiz,
+                    edy / horiz,
+                    (target_z - eye_z) / horiz,
+                ) > horiz - 12.0
+            });
+            if has_los && blocking_threat.is_none_or(|(best_d, _, _)| horiz < best_d) {
+                blocking_threat = Some((horiz, e.x, e.y));
+            }
+        }
+
+        let (aim_dx, aim_dy) = if let Some((_, tx, ty)) = blocking_threat {
+            (tx - self.player.x, ty - self.player.y)
+        } else {
+            (dx, dy)
+        };
+        let desired_angle = aim_dy.atan2(aim_dx).rem_euclid(std::f32::consts::TAU);
+        let mut diff = desired_angle - self.player.angle;
+        if diff > std::f32::consts::PI {
+            diff -= std::f32::consts::TAU;
+        } else if diff < -std::f32::consts::PI {
+            diff += std::f32::consts::TAU;
+        }
+        let turn_rate = if blocking_threat.is_some() { 3.2 } else { 1.8 };
+        let turn_step = diff.clamp(-turn_rate * dt_f, turn_rate * dt_f);
+        self.player
+            .look(turn_step, -self.player.pitch * (dt_f * 4.0).min(1.0));
+
+        self.wish_fwd = if blocking_threat.is_some() {
             0.0
         } else if diff.abs() < 0.65 {
             0.55
@@ -585,7 +645,9 @@ impl DoomEngine {
         };
         self.wish_strafe = 0.0;
 
-        // Occasionally blast an enemy or barrel directly in front of the demo camera
+        // Recompute facing after turning and fire when a visible target is inside hit cone.
+        let cos_a = self.player.angle.cos();
+        let sin_a = self.player.angle.sin();
         self.attract_fire_cd = (self.attract_fire_cd - dt_f).max(0.0);
         if self.attract_fire_cd <= 0.0 {
             let has_target = self.entities.iter().any(|e| {
@@ -601,7 +663,23 @@ impl DoomEngine {
                 let edy = e.y - self.player.y;
                 let fwd = edx * cos_a + edy * sin_a;
                 let side = (-edx * sin_a + edy * cos_a).abs();
-                fwd > 40.0 && fwd < 380.0 && side < 36.0
+                let hit_half_w = (fwd * 0.11).max(18.0);
+                if fwd <= 10.0 || fwd >= 380.0 || side > hit_half_w {
+                    return false;
+                }
+                let horiz = (edx * edx + edy * edy).sqrt().max(1.0);
+                let target_z = e.z + 24.0;
+                self.map.as_ref().is_none_or(|m| {
+                    raycast_wall_3d(
+                        m,
+                        self.player.x,
+                        self.player.y,
+                        eye_z,
+                        edx / horiz,
+                        edy / horiz,
+                        (target_z - eye_z) / horiz,
+                    ) > horiz - 12.0
+                })
             });
             if has_target {
                 self.fire();
@@ -610,7 +688,7 @@ impl DoomEngine {
         }
     }
 
-    /// Advance flying enemy fireballs against walls and the player.
+    /// Advance flying enemy fireballs against walls and the player with swept occlusion.
     fn step_projectiles(&mut self, dt_f: f32) {
         let mut damage_to_player = 0i32;
         let px = self.player.x;
@@ -624,44 +702,67 @@ impl DoomEngine {
             let nx = p.x + p.vx * dt_f;
             let ny = p.y + p.vy * dt_f;
             let nz = p.z + p.vz * dt_f;
+            let seg_dx = nx - p.x;
+            let seg_dy = ny - p.y;
+            let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy).sqrt();
 
-            let hit_wall = self.map.as_ref().is_some_and(|m| {
-                let seg_dx = nx - p.x;
-                let seg_dy = ny - p.y;
-                let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy).sqrt();
-                if seg_len < 1e-4 {
-                    return false;
-                }
-                let wall_d = raycast_wall_3d(
-                    m,
-                    p.x,
-                    p.y,
-                    p.z,
-                    seg_dx / seg_len,
-                    seg_dy / seg_len,
-                    (nz - p.z) / seg_len,
-                );
-                wall_d <= seg_len + 6.0
-            });
+            let wall_d = if seg_len > 1e-4 {
+                self.map.as_ref().map_or(f32::MAX, |m| {
+                    raycast_wall_3d(
+                        m,
+                        p.x,
+                        p.y,
+                        p.z,
+                        seg_dx / seg_len,
+                        seg_dy / seg_len,
+                        (nz - p.z) / seg_len,
+                    )
+                })
+            } else {
+                f32::MAX
+            };
+            let hit_wall = wall_d <= seg_len + 6.0;
 
-            let pdx = nx - px;
-            let pdy = ny - py;
-            let hit_player = pdx * pdx + pdy * pdy < 24.0 * 24.0 && (nz - pz_mid).abs() < 34.0;
+            // Swept segment-vs-cylinder test bounded strictly before any intervening wall.
+            let player_hit_pos = if seg_len > 1e-4 {
+                let dir_x = seg_dx / seg_len;
+                let dir_y = seg_dy / seg_len;
+                let dir_z = (nz - p.z) / seg_len;
+                let max_t = seg_len.min(wall_d.max(0.0));
+                let proj = ((px - p.x) * dir_x + (py - p.y) * dir_y).clamp(0.0, max_t);
+                let cx = p.x + dir_x * proj;
+                let cy = p.y + dir_y * proj;
+                let cz = p.z + dir_z * proj;
+                (proj < wall_d
+                    && (cx - px) * (cx - px) + (cy - py) * (cy - py) < 24.0 * 24.0
+                    && (cz - pz_mid).abs() < 34.0)
+                    .then_some((cx, cy, cz))
+            } else {
+                let pdx = nx - px;
+                let pdy = ny - py;
+                (pdx * pdx + pdy * pdy < 24.0 * 24.0 && (nz - pz_mid).abs() < 34.0)
+                    .then_some((nx, ny, nz))
+            };
 
-            if hit_player {
+            if let Some((hx, hy, hz)) = player_hit_pos {
                 damage_to_player += p.damage;
                 self.puffs.push(DoomPuff {
-                    x: nx,
-                    y: ny,
-                    z: nz,
+                    x: hx,
+                    y: hy,
+                    z: hz,
                     age: 0.0,
                 });
                 self.projectiles.swap_remove(i);
             } else if hit_wall || p.life <= 0.0 {
+                let impact_t = if seg_len > 1e-4 {
+                    (wall_d - 4.0).clamp(0.0, seg_len) / seg_len
+                } else {
+                    0.0
+                };
                 self.puffs.push(DoomPuff {
-                    x: p.x,
-                    y: p.y,
-                    z: p.z,
+                    x: p.x + seg_dx * impact_t,
+                    y: p.y + seg_dy * impact_t,
+                    z: p.z + (nz - p.z) * impact_t,
                     age: 0.0,
                 });
                 self.projectiles.swap_remove(i);
@@ -1137,10 +1238,11 @@ impl DoomEngine {
             self.ammo -= 1;
         }
 
-        // 3D wall-occluded hitscan respecting sector upper/lower wall steps
+        // 3D wall-occluded hitscan matching DoomRenderer's linear pitch shear
+        // (`horizon_y = half_height + player_pitch * v_proj`).
         let cos_a = self.player.angle.cos();
         let sin_a = self.player.angle.sin();
-        let pitch_slope = self.player.pitch.tan().clamp(-1.8, 1.8);
+        let pitch_slope = self.player.pitch;
         let eye_z = self.player.view_z;
         let wall_dist = self.map.as_ref().map_or(1000.0, |m| {
             raycast_wall_3d(
@@ -1359,28 +1461,30 @@ impl DoomEngine {
             return None;
         }
 
-        // Subtle idle breathing sway + crisp walk bob + recoil/pump offset
-        let idle_x = ((self.time as f32 * 1.9).sin() * (w as f32 * 0.005)) as i32;
-        let idle_y = ((self.time as f32 * 3.1).cos() * (h as f32 * 0.006)) as i32;
+        let gun_w = ((w as f32 * 0.24) as i32).clamp(10, 68);
+        let gun_h = ((h as f32 * 0.30) as i32).clamp(8, 56);
+
+        // Scale idle breathing, walk bob, and recoil relative to gun dimensions so
+        // tall viewports never push the weapon or muzzle flash off-screen.
+        let idle_x = ((self.time as f32 * 1.9).sin() * (gun_w as f32 * 0.025)) as i32;
+        let idle_y = ((self.time as f32 * 3.1).cos() * (gun_h as f32 * 0.025)) as i32;
         let bob_x =
-            (self.player.bob_phase.sin() * self.player.bob_amount * (w as f32 * 0.025)) as i32;
-        let bob_y =
-            (self.player.bob_phase.cos().abs() * self.player.bob_amount * (h as f32 * 0.03)) as i32;
-        let recoil_y = (self.weapon_recoil * (h as f32 * 0.10)) as i32;
+            (self.player.bob_phase.sin() * self.player.bob_amount * (gun_w as f32 * 0.11)) as i32;
+        let bob_y = (self.player.bob_phase.cos().abs()
+            * self.player.bob_amount
+            * (gun_h as f32 * 0.10)) as i32;
+        let recoil_y = (self.weapon_recoil * (gun_h as f32 * 0.32)) as i32;
         // Shotgun pump-rack tilts barrel slightly up/right mid-cycle
         let pump_wave = if self.weapon == 1 && self.weapon_anim > 0.0 && self.weapon_anim < 0.78 {
             ((self.weapon_anim / 0.78) * std::f32::consts::PI).sin()
         } else {
             0.0
         };
-        let pump_x = (pump_wave * (w as f32 * 0.03)) as i32;
-        let pump_y = -(pump_wave * (h as f32 * 0.04)) as i32;
+        let pump_x = (pump_wave * (gun_w as f32 * 0.13)) as i32;
+        let pump_y = -(pump_wave * (gun_h as f32 * 0.13)) as i32;
 
         let cx = (w as i32 / 2) + bob_x + idle_x + pump_x;
         let base_y = h as i32 + bob_y + idle_y + recoil_y + pump_y;
-
-        let gun_w = ((w as f32 * 0.24) as i32).clamp(10, 68);
-        let gun_h = ((h as f32 * 0.30) as i32).clamp(8, 56);
         let top_y = base_y - gun_h;
 
         let light = (0.82 + self.fire_flash * 0.38).min(1.25);
@@ -1524,7 +1628,7 @@ impl DoomEngine {
         }
         let intensity = self.fire_flash;
         let radius = ((w.min(h) as f32) * 0.20 * intensity).max(2.5);
-        let rad_u = (radius.ceil() as u32).max(2);
+        let rad_u = ((radius * 1.05).ceil() as u32).max(2);
 
         for y in my.saturating_sub(rad_u)..h.min(my.saturating_add(rad_u)) {
             for x in mx.saturating_sub(rad_u)..w.min(mx.saturating_add(rad_u)) {
@@ -1737,7 +1841,8 @@ impl Default for DoomEngine {
     }
 }
 
-/// 3D raycast against solid walls AND two-sided upper/lower wall steps at ray Z.
+/// 3D raycast against solid walls, two-sided upper/lower wall steps, and sector
+/// floor/ceiling planes at ray Z.
 fn raycast_wall_3d(
     map: &DoomMap,
     ox: f32,
@@ -1748,6 +1853,11 @@ fn raycast_wall_3d(
     dz_per_xy: f32,
 ) -> f32 {
     let mut best = 1000.0f32;
+    // Collect two-sided portal crossings along the ray to test intermediate
+    // sector floor/ceiling planes without heap allocation.
+    let mut crossings = [0.0f32; 32];
+    let mut cross_count = 0usize;
+
     for ld in &map.linedefs {
         if ld.v1 >= map.vertices.len() || ld.v2 >= map.vertices.len() {
             continue;
@@ -1767,7 +1877,9 @@ fn raycast_wall_3d(
         if t <= 0.1 || t >= best || !(0.0..=1.0).contains(&u) {
             continue;
         }
-        let blocks = if !ld.is_two_sided() || ld.is_blocking() {
+        // Two-sided lines with ML_BLOCKING still allow sight & shots through
+        // open windows/grates; only one-sided lines are unconditionally solid.
+        let blocks = if !ld.is_two_sided() {
             true
         } else if let (Some(f), Some(b)) = (
             ld.front_sector(&map.sidedefs),
@@ -1783,8 +1895,67 @@ fn raycast_wall_3d(
         };
         if blocks {
             best = t;
+        } else if dz_per_xy.abs() > 1e-4 {
+            if cross_count < crossings.len() {
+                crossings[cross_count] = t;
+                cross_count += 1;
+            } else {
+                // Keep the 32 closest portal crossings so nearer portals are
+                // never evicted by distant portals seen earlier in map order.
+                let mut farthest_idx = 0usize;
+                for idx in 1..crossings.len() {
+                    if crossings[idx] > crossings[farthest_idx] {
+                        farthest_idx = idx;
+                    }
+                }
+                if t < crossings[farthest_idx] {
+                    crossings[farthest_idx] = t;
+                }
+            }
         }
     }
+
+    // Intersect sector floor/ceiling planes along each span `[t0, t1]` for pitched rays.
+    if dz_per_xy.abs() > 1e-4 {
+        let mut valid_n = 0usize;
+        for i in 0..cross_count {
+            if crossings[i] < best {
+                crossings[valid_n] = crossings[i];
+                valid_n += 1;
+            }
+        }
+        crossings[..valid_n].sort_unstable_by(f32::total_cmp);
+
+        let mut span_start = 0.0f32;
+        for i in 0..=valid_n {
+            let span_end = if i < valid_n { crossings[i] } else { best };
+            if span_end <= span_start + 0.05 {
+                span_start = span_end;
+                continue;
+            }
+            let mid_t = 0.5 * (span_start + span_end);
+            if let Some(sec) = map.point_sector(ox + dx * mid_t, oy + dy * mid_t) {
+                let plane_z = if dz_per_xy < 0.0 {
+                    sec.floor_height
+                } else {
+                    sec.ceiling_height
+                };
+                let t_plane = (plane_z - oz) / dz_per_xy;
+                if t_plane <= span_start {
+                    best = span_start.max(0.1).min(best);
+                    break;
+                } else if t_plane <= span_end {
+                    let hit_t = t_plane.max(0.1);
+                    if hit_t < best {
+                        best = hit_t;
+                    }
+                    break;
+                }
+            }
+            span_start = span_end;
+        }
+    }
+
     best
 }
 
@@ -1820,12 +1991,12 @@ fn entity_collides_wall(map: &DoomMap, cx: f32, cy: f32, foot_z: f32) -> bool {
     false
 }
 
-/// Draw a clipped Bresenham line inside `[clip_x0..=clip_x1] × [clip_y0..=clip_y1]`.
+/// Draw a Cohen-Sutherland clipped Bresenham line inside `[clip_x0..=clip_x1] × [clip_y0..=clip_y1]`.
 #[allow(clippy::too_many_arguments)]
 fn draw_line_fb_clipped(
     fb: &mut DoomFramebuffer,
-    mut x0: i32,
-    mut y0: i32,
+    x0: i32,
+    y0: i32,
     x1: i32,
     y1: i32,
     clip_x0: u32,
@@ -1834,31 +2005,121 @@ fn draw_line_fb_clipped(
     clip_y1: u32,
     color: PackedRgba,
 ) {
-    let dx = (x1 - x0).abs();
-    let dy = -(y1 - y0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx + dy;
+    let min_x = clip_x0 as f32;
+    let min_y = clip_y0 as f32;
+    let max_x = clip_x1 as f32;
+    let max_y = clip_y1 as f32;
+    let outcode = |x: f32, y: f32| -> u8 {
+        let mut c = 0u8;
+        if x < min_x {
+            c |= 1;
+        } else if x > max_x {
+            c |= 2;
+        }
+        if y < min_y {
+            c |= 4;
+        } else if y > max_y {
+            c |= 8;
+        }
+        c
+    };
+
+    let mut fx0 = x0 as f32;
+    let mut fy0 = y0 as f32;
+    let mut fx1 = x1 as f32;
+    let mut fy1 = y1 as f32;
+    let mut c0 = outcode(fx0, fy0);
+    let mut c1 = outcode(fx1, fy1);
+
+    for _ in 0..8 {
+        if (c0 | c1) == 0 {
+            break;
+        }
+        if (c0 & c1) != 0 {
+            return;
+        }
+        let out = if c0 != 0 { c0 } else { c1 };
+        let dx = fx1 - fx0;
+        let dy = fy1 - fy0;
+        let (nx, ny) = if (out & 8) != 0 {
+            (
+                if dy.abs() > 1e-6 {
+                    fx0 + dx * (max_y - fy0) / dy
+                } else {
+                    fx0
+                },
+                max_y,
+            )
+        } else if (out & 4) != 0 {
+            (
+                if dy.abs() > 1e-6 {
+                    fx0 + dx * (min_y - fy0) / dy
+                } else {
+                    fx0
+                },
+                min_y,
+            )
+        } else if (out & 2) != 0 {
+            (
+                max_x,
+                if dx.abs() > 1e-6 {
+                    fy0 + dy * (max_x - fx0) / dx
+                } else {
+                    fy0
+                },
+            )
+        } else {
+            (
+                min_x,
+                if dx.abs() > 1e-6 {
+                    fy0 + dy * (min_x - fx0) / dx
+                } else {
+                    fy0
+                },
+            )
+        };
+        if out == c0 {
+            fx0 = nx;
+            fy0 = ny;
+            c0 = outcode(fx0, fy0);
+        } else {
+            fx1 = nx;
+            fy1 = ny;
+            c1 = outcode(fx1, fy1);
+        }
+    }
+    if (c0 | c1) != 0 {
+        return;
+    }
+
     let cx0 = clip_x0 as i32;
     let cy0 = clip_y0 as i32;
     let cx1 = clip_x1 as i32;
     let cy1 = clip_y1 as i32;
-    let max_steps = (dx.max(-dy) + 1).min(512);
+    let mut ix0 = (fx0.round() as i32).clamp(cx0, cx1);
+    let mut iy0 = (fy0.round() as i32).clamp(cy0, cy1);
+    let ix1 = (fx1.round() as i32).clamp(cx0, cx1);
+    let iy1 = (fy1.round() as i32).clamp(cy0, cy1);
+
+    let dx = (ix1 - ix0).abs();
+    let dy = -(iy1 - iy0).abs();
+    let sx = if ix0 < ix1 { 1 } else { -1 };
+    let sy = if iy0 < iy1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let max_steps = dx.max(-dy) + 1;
     for _ in 0..max_steps {
-        if x0 >= cx0 && x0 <= cx1 && y0 >= cy0 && y0 <= cy1 {
-            fb.set_pixel(x0 as u32, y0 as u32, color);
-        }
-        if x0 == x1 && y0 == y1 {
+        fb.set_pixel(ix0 as u32, iy0 as u32, color);
+        if ix0 == ix1 && iy0 == iy1 {
             break;
         }
         let e2 = 2 * err;
         if e2 >= dy {
             err += dy;
-            x0 += sx;
+            ix0 += sx;
         }
         if e2 <= dx {
             err += dx;
-            y0 += sy;
+            iy0 += sy;
         }
     }
 }
@@ -3544,5 +3805,46 @@ mod tests {
         );
         engine.engage_player_control();
         assert!(!engine.is_attract_mode());
+    }
+
+    #[test]
+    fn doom_attract_mode_progresses_past_entry_barrel_and_reset_clears_state() {
+        let mut engine = DoomEngine::new();
+        engine.load_e1m1_map();
+        engine.set_attract_mode(true);
+        let mut max_x = engine.player.x;
+        // 6 seconds of attract mode must clear the initial barrel/trooper and advance down the hall
+        for _ in 0..360 {
+            engine.update(1.0 / 60.0);
+            max_x = max_x.max(engine.player.x);
+        }
+        assert!(
+            max_x > 140.0,
+            "attract mode should not softlock at entry barrel, max_x={max_x}"
+        );
+
+        // Mutate transient run state and verify load_e1m1_map resets everything cleanly
+        engine.dead_timer = 1.5;
+        engine.exit_reached = true;
+        engine.weapon = 2;
+        engine.player.health = 0;
+        engine.load_e1m1_map();
+        assert_eq!(engine.dead_timer, 0.0);
+        assert!(!engine.exit_reached);
+        assert_eq!(engine.weapon, 1);
+        assert_eq!(engine.player.health, 100);
+    }
+
+    #[test]
+    fn doom_raycast_3d_stops_on_floor_and_ceiling_planes() {
+        let mut engine = DoomEngine::new();
+        engine.load_e1m1_map();
+        let map = engine.map.as_ref().unwrap();
+        // Steep downward ray from (0, 0, 41) with slope -1.0 must hit floor z=0 at t ~= 41
+        let d_floor = raycast_wall_3d(map, 0.0, 0.0, 41.0, 1.0, 0.0, -1.0);
+        assert!(
+            (d_floor - 41.0).abs() < 2.0,
+            "pitched downward ray should hit floor at dist ~41, got {d_floor}"
+        );
     }
 }

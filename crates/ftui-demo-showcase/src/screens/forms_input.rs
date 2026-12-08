@@ -23,6 +23,7 @@ use ftui_style::{Style, StyleFlags};
 use ftui_text::CursorPosition;
 use ftui_widgets::block::{Alignment, Block};
 use ftui_widgets::borders::{BorderType, Borders};
+use ftui_widgets::focus::{FocusId, FocusManager, FocusNode};
 use ftui_widgets::input::TextInput;
 use ftui_widgets::paragraph::Paragraph;
 use ftui_widgets::textarea::TextArea;
@@ -30,6 +31,11 @@ use ftui_widgets::{Badge, StatefulWidget, TextInputUndoExt, Widget};
 
 use super::{HelpEntry, Screen, form_arrow_keys};
 use crate::theme;
+
+const FOCUS_ID_FORM: FocusId = 0x464F_524D_0000_0001;
+const FOCUS_ID_SEARCH: FocusId = 0x464F_524D_0000_0002;
+const FOCUS_ID_PASSWORD: FocusId = 0x464F_524D_0000_0003;
+const FOCUS_ID_EDITOR: FocusId = 0x464F_524D_0000_0004;
 
 /// Which panel currently has keyboard focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +47,15 @@ enum FocusPanel {
 }
 
 impl FocusPanel {
+    const fn focus_id(self) -> FocusId {
+        match self {
+            Self::Form => FOCUS_ID_FORM,
+            Self::SearchInput => FOCUS_ID_SEARCH,
+            Self::PasswordInput => FOCUS_ID_PASSWORD,
+            Self::TextEditor => FOCUS_ID_EDITOR,
+        }
+    }
+
     fn next(self) -> Self {
         match self {
             Self::Form => Self::SearchInput,
@@ -129,6 +144,7 @@ struct UndoEntry {
 
 pub struct FormsInput {
     focus: FocusPanel,
+    focus_manager: FocusManager,
     form: Form,
     /// `RefCell` because `StatefulWidget::render` needs `&mut FormState`
     /// but `Screen::view` only has `&self`.
@@ -256,8 +272,23 @@ impl FormsInput {
             .with_style(Style::new().fg(theme::fg::PRIMARY))
             .with_focus(false);
 
+        let mut focus_manager = FocusManager::new();
+        focus_manager
+            .graph_mut()
+            .insert(FocusNode::new(FOCUS_ID_FORM, Rect::default()).with_tab_index(0));
+        focus_manager
+            .graph_mut()
+            .insert(FocusNode::new(FOCUS_ID_SEARCH, Rect::default()).with_tab_index(1));
+        focus_manager
+            .graph_mut()
+            .insert(FocusNode::new(FOCUS_ID_PASSWORD, Rect::default()).with_tab_index(2));
+        focus_manager
+            .graph_mut()
+            .insert(FocusNode::new(FOCUS_ID_EDITOR, Rect::default()).with_tab_index(3));
+
         let mut state = Self {
             focus: FocusPanel::Form,
+            focus_manager,
             form,
             form_state: RefCell::new(FormState::default()),
             search_input,
@@ -275,6 +306,7 @@ impl FormsInput {
             layout_password: Cell::new(Rect::default()),
         };
         state.apply_theme();
+        state.update_focus_states();
         state.form_state.borrow_mut().init_tracking(&state.form);
         state.update_form_validation(false);
         state.update_status();
@@ -352,6 +384,7 @@ impl FormsInput {
     }
 
     fn update_focus_states(&mut self) {
+        self.focus_manager.focus(self.focus.focus_id());
         self.form_state
             .borrow_mut()
             .set_panel_focused(self.focus == FocusPanel::Form);
@@ -772,63 +805,62 @@ impl FormsInput {
             .title_alignment(Alignment::Center)
             .style(border_style);
 
-        let inner = block.inner(area);
-        block.render(area, frame);
+        block.render_with_a11y_id(area, frame, FOCUS_ID_FORM, |inner, frame| {
+            if inner.is_empty() {
+                return;
+            }
 
-        if inner.is_empty() {
-            return;
-        }
+            let mut state = self.form_state.borrow_mut();
+            state.set_panel_focused(self.focus == FocusPanel::Form);
+            let show_header = inner.height >= 4;
+            let show_footer = inner.height >= 6;
 
-        let mut state = self.form_state.borrow_mut();
-        state.set_panel_focused(self.focus == FocusPanel::Form);
-        let show_header = inner.height >= 4;
-        let show_footer = inner.height >= 6;
+            let mut constraints = Vec::new();
+            if show_header {
+                constraints.push(Constraint::Fixed(1));
+            }
+            constraints.push(Constraint::Min(1));
+            if show_footer {
+                constraints.push(Constraint::Fixed(2));
+            }
 
-        let mut constraints = Vec::new();
-        if show_header {
-            constraints.push(Constraint::Fixed(1));
-        }
-        constraints.push(Constraint::Min(1));
-        if show_footer {
-            constraints.push(Constraint::Fixed(2));
-        }
+            let chunks = Flex::vertical().constraints(constraints).split(inner);
+            let mut idx = 0usize;
 
-        let chunks = Flex::vertical().constraints(constraints).split(inner);
-        let mut idx = 0usize;
+            if show_header {
+                self.render_form_summary(frame, chunks[idx], &state);
+                idx = idx.saturating_add(1);
+            }
 
-        if show_header {
-            self.render_form_summary(frame, chunks[idx], &state);
-            idx = idx.saturating_add(1);
-        }
+            if let Some(form_area) = chunks.get(idx) {
+                StatefulWidget::render(&self.form, *form_area, frame, &mut state);
+                idx = idx.saturating_add(1);
+            }
 
-        if let Some(form_area) = chunks.get(idx) {
-            StatefulWidget::render(&self.form, *form_area, frame, &mut state);
-            idx = idx.saturating_add(1);
-        }
-
-        let legend = "Legend: * required | red=error | green=valid | dim=disabled";
-        let hint = if state.submitted {
-            format!("Form submitted successfully!\n{legend}")
-        } else if state.cancelled {
-            format!("Form cancelled\n{legend}")
-        } else {
-            // Not Tab: the app takes it to switch screens.
-            format!(
-                "\u{2191}/\u{2193}: fields | \u{2190}/\u{2192}: value | Enter: submit | Esc: cancel\n{legend}"
-            )
-        };
-        let hint_style = if state.submitted {
-            Style::new().fg(theme::accent::SUCCESS)
-        } else if state.cancelled {
-            Style::new().fg(theme::accent::WARNING)
-        } else {
-            theme::muted()
-        };
-        if show_footer && let Some(footer_area) = chunks.get(idx) {
-            Paragraph::new(hint)
-                .style(hint_style)
-                .render(*footer_area, frame);
-        }
+            let legend = "Legend: * required | red=error | green=valid | dim=disabled";
+            let hint = if state.submitted {
+                format!("Form submitted successfully!\n{legend}")
+            } else if state.cancelled {
+                format!("Form cancelled\n{legend}")
+            } else {
+                // Not Tab: the app takes it to switch screens.
+                format!(
+                    "\u{2191}/\u{2193}: fields | \u{2190}/\u{2192}: value | Enter: submit | Esc: cancel\n{legend}"
+                )
+            };
+            let hint_style = if state.submitted {
+                Style::new().fg(theme::accent::SUCCESS)
+            } else if state.cancelled {
+                Style::new().fg(theme::accent::WARNING)
+            } else {
+                theme::muted()
+            };
+            if show_footer && let Some(footer_area) = chunks.get(idx) {
+                Paragraph::new(hint)
+                    .style(hint_style)
+                    .render(*footer_area, frame);
+            }
+        });
     }
 
     fn render_input_panel(&self, frame: &mut Frame, area: Rect) {
@@ -845,50 +877,85 @@ impl FormsInput {
             .title_alignment(Alignment::Center)
             .style(border_style);
 
-        let inner = block.inner(area);
-        block.render(area, frame);
+        block.render_with_children(area, frame, |inner, frame| {
+            if inner.is_empty() {
+                return;
+            }
 
-        if inner.is_empty() {
-            return;
-        }
+            let rows = Flex::vertical()
+                .constraints([Constraint::Fixed(1), Constraint::Fixed(1)])
+                .split(inner);
 
-        let rows = Flex::vertical()
-            .constraints([Constraint::Fixed(1), Constraint::Fixed(1)])
-            .split(inner);
+            let styles = theme::semantic_styles();
+            let search_style = if self.focus == FocusPanel::SearchInput {
+                styles.intent.info.badge_style.bold()
+            } else {
+                styles.intent.info.badge_style
+            };
+            let password_style = if self.focus == FocusPanel::PasswordInput {
+                styles.intent.warning.badge_style.bold()
+            } else {
+                styles.intent.warning.badge_style
+            };
 
-        let styles = theme::semantic_styles();
-        let search_style = if self.focus == FocusPanel::SearchInput {
-            styles.intent.info.badge_style.bold()
-        } else {
-            styles.intent.info.badge_style
-        };
-        let password_style = if self.focus == FocusPanel::PasswordInput {
-            styles.intent.warning.badge_style.bold()
-        } else {
-            styles.intent.warning.badge_style
-        };
+            // Search row
+            if !rows[0].is_empty() {
+                self.layout_search.set(rows[0]);
+                let cols = Flex::horizontal()
+                    .constraints([Constraint::Fixed(10), Constraint::Min(1)])
+                    .split(rows[0]);
+                let badge = Badge::new("Search").with_style(search_style);
+                let render_row = |frame: &mut Frame| {
+                    badge.render(cols[0], frame);
+                    Widget::render(&self.search_input, cols[1], frame);
+                };
+                if frame.a11y_enabled() {
+                    let bounds = rows[0].intersection(&frame.buffer.current_scissor());
+                    if !bounds.is_empty() {
+                        let scope = ftui_a11y::node::A11yNodeInfo::new(
+                            FOCUS_ID_SEARCH,
+                            ftui_a11y::node::A11yRole::Group,
+                            bounds,
+                        )
+                        .with_name("Search");
+                        frame.with_a11y_scope(scope, render_row);
+                    } else {
+                        render_row(frame);
+                    }
+                } else {
+                    render_row(frame);
+                }
+            }
 
-        // Search row
-        if !rows[0].is_empty() {
-            self.layout_search.set(rows[0]);
-            let cols = Flex::horizontal()
-                .constraints([Constraint::Fixed(10), Constraint::Min(1)])
-                .split(rows[0]);
-            let badge = Badge::new("Search").with_style(search_style);
-            badge.render(cols[0], frame);
-            Widget::render(&self.search_input, cols[1], frame);
-        }
-
-        // Password row
-        if rows.len() > 1 && !rows[1].is_empty() {
-            self.layout_password.set(rows[1]);
-            let cols = Flex::horizontal()
-                .constraints([Constraint::Fixed(10), Constraint::Min(1)])
-                .split(rows[1]);
-            let badge = Badge::new("Password").with_style(password_style);
-            badge.render(cols[0], frame);
-            Widget::render(&self.password_input, cols[1], frame);
-        }
+            // Password row
+            if rows.len() > 1 && !rows[1].is_empty() {
+                self.layout_password.set(rows[1]);
+                let cols = Flex::horizontal()
+                    .constraints([Constraint::Fixed(10), Constraint::Min(1)])
+                    .split(rows[1]);
+                let badge = Badge::new("Password").with_style(password_style);
+                let render_row = |frame: &mut Frame| {
+                    badge.render(cols[0], frame);
+                    Widget::render(&self.password_input, cols[1], frame);
+                };
+                if frame.a11y_enabled() {
+                    let bounds = rows[1].intersection(&frame.buffer.current_scissor());
+                    if !bounds.is_empty() {
+                        let scope = ftui_a11y::node::A11yNodeInfo::new(
+                            FOCUS_ID_PASSWORD,
+                            ftui_a11y::node::A11yRole::Group,
+                            bounds,
+                        )
+                        .with_name("Password");
+                        frame.with_a11y_scope(scope, render_row);
+                    } else {
+                        render_row(frame);
+                    }
+                } else {
+                    render_row(frame);
+                }
+            }
+        });
     }
 
     fn render_editor_panel(&self, frame: &mut Frame, area: Rect) {
@@ -905,14 +972,12 @@ impl FormsInput {
             .title_alignment(Alignment::Center)
             .style(border_style);
 
-        let inner = block.inner(area);
-        block.render(area, frame);
-
-        if inner.is_empty() {
-            return;
-        }
-
-        Widget::render(&self.textarea, inner, frame);
+        block.render_with_a11y_id(area, frame, FOCUS_ID_EDITOR, |inner, frame| {
+            if inner.is_empty() {
+                return;
+            }
+            Widget::render(&self.textarea, inner, frame);
+        });
     }
 }
 
@@ -920,6 +985,10 @@ impl Screen for FormsInput {
     type Message = Event;
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
+        if let Event::Focus(focused) = event {
+            self.focus_manager.apply_host_focus(*focused);
+            return Cmd::None;
+        }
         if let Event::Mouse(mouse) = event {
             let before = self.snapshot();
             let form = self.layout_form.get();
@@ -1177,6 +1246,8 @@ impl Screen for FormsInput {
         Paragraph::new(&*self.status_text)
             .style(Style::new().fg(theme::fg::MUTED).bg(theme::alpha::SURFACE))
             .render(main_chunks[1], frame);
+
+        self.focus_manager.sync_to_frame(frame);
     }
 
     fn keybindings(&self) -> Vec<HelpEntry> {
@@ -1612,6 +1683,13 @@ mod tests {
         assert_eq!(render_focused_id(&screen), Some(search_id));
 
         screen.update(&ctrl_press(KeyCode::Left));
+        assert_eq!(render_focused_id(&screen), Some(form_id));
+
+        // Host focus loss clears accessibility focus via FocusManager::sync_to_frame,
+        // and regaining focus restores it to the active panel's focused control.
+        screen.update(&Event::Focus(false));
+        assert_eq!(render_focused_id(&screen), None);
+        screen.update(&Event::Focus(true));
         assert_eq!(render_focused_id(&screen), Some(form_id));
     }
 

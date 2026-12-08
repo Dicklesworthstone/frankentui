@@ -153,7 +153,7 @@ impl Player {
             let wy = fwd[1] * nf + right[1] * ns;
             let wz = fwd[2] * nf;
             let wlen = (wx * wx + wy * wy + wz * wz).sqrt().max(1e-4);
-            let target = max_speed * 1.15;
+            let target = max_speed * 1.15 * mag.min(1.0);
             let blend = (dt * 12.0).min(1.0);
             self.vel[0] += ((wx / wlen) * target - self.vel[0]) * blend;
             self.vel[1] += ((wy / wlen) * target - self.vel[1]) * blend;
@@ -383,6 +383,65 @@ impl Player {
             if step_dz.abs() > 1e-6 {
                 if !map.point_in_solid(self.pos[0], self.pos[1], cand_z, PLAYER_RADIUS) {
                     self.pos[2] = cand_z;
+                } else if step_dz < 0.0 {
+                    // When stepping off a tall platform/step-pad rim whose perimeter WallSeg
+                    // begins at `ceil_z = z_top - STEPSIZE`, iteratively project `(nx, ny)`
+                    // clear of each blocking rim wall (preventing double-counting at corners)
+                    // so the player falls smoothly instead of hovering mid-air.
+                    let mut nx = self.pos[0];
+                    let mut ny = self.pos[1];
+                    for w in &map.walls {
+                        if cand_z >= w.ceil_z || cand_z + PLAYER_HEIGHT <= w.floor_z {
+                            continue;
+                        }
+                        if w.ceil_z > self.pos[2] + 1.0 {
+                            continue;
+                        }
+                        let sdx = w.x2 - w.x1;
+                        let sdy = w.y2 - w.y1;
+                        let len_sq = sdx * sdx + sdy * sdy;
+                        let t = if len_sq > 1e-8 {
+                            (((nx - w.x1) * sdx + (ny - w.y1) * sdy) / len_sq).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let cx = w.x1 + t * sdx;
+                        let cy = w.y1 + t * sdy;
+                        let ox = nx - cx;
+                        let oy = ny - cy;
+                        let d = (ox * ox + oy * oy).sqrt();
+                        if d < PLAYER_RADIUS {
+                            let need = PLAYER_RADIUS - d + 0.5;
+                            let (dir_x, dir_y) = if d > 1e-4 {
+                                (ox / d, oy / d)
+                            } else {
+                                let vlen =
+                                    (self.vel[0] * self.vel[0] + self.vel[1] * self.vel[1]).sqrt();
+                                if vlen > 1e-4 {
+                                    (self.vel[0] / vlen, self.vel[1] / vlen)
+                                } else if len_sq > 1e-8 {
+                                    let slen = len_sq.sqrt();
+                                    (-sdy / slen, sdx / slen)
+                                } else {
+                                    (1.0, 0.0)
+                                }
+                            };
+                            nx += dir_x * need;
+                            ny += dir_y * need;
+                        }
+                    }
+                    let push_len = ((nx - self.pos[0]).powi(2) + (ny - self.pos[1]).powi(2)).sqrt();
+                    if push_len > 1e-3 && push_len <= PLAYER_RADIUS + 4.0 {
+                        if !map.point_in_solid(nx, ny, cand_z, PLAYER_RADIUS) {
+                            self.pos[0] = nx;
+                            self.pos[1] = ny;
+                            self.pos[2] = cand_z;
+                        } else {
+                            self.vel[2] = 0.0;
+                        }
+                    } else {
+                        self.vel[2] = 0.0;
+                    }
                 } else {
                     self.vel[2] = 0.0;
                 }

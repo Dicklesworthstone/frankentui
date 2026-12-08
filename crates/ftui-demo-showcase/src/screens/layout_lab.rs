@@ -991,10 +991,10 @@ impl LayoutLab {
                     .bg(theme::alpha::SURFACE),
             );
         let inner = block.inner(area);
-        block.render(area, frame);
         self.pane_preview.set(inner);
 
         if inner.width < 8 || inner.height < 4 {
+            block.render(area, frame);
             self.record_splitter_diagnostics(&[]);
             Paragraph::new("Pane studio needs a bit more space.")
                 .style(theme::muted())
@@ -1003,12 +1003,14 @@ impl LayoutLab {
         }
 
         let Ok(layout) = self.pane_tree.solve_layout(inner) else {
+            block.render(area, frame);
             self.record_splitter_diagnostics(&[]);
             Paragraph::new("Pane layout solve failed.")
                 .style(Style::new().fg(theme::accent::ERROR))
                 .render(inner, frame);
             return;
         };
+        block.render_visual_only(area, frame);
         let splitters = collect_splitter_primitives(
             &self.pane_tree,
             &layout,
@@ -1018,58 +1020,63 @@ impl LayoutLab {
         );
         self.record_splitter_diagnostics(&splitters);
 
-        for node in self.pane_tree.nodes() {
-            let PaneNodeKind::Leaf(leaf) = &node.kind else {
-                continue;
-            };
-            let Some(rect) = layout.rect(node.id) else {
-                continue;
-            };
-            if rect.is_empty() {
-                continue;
-            }
-
-            let selected = self.pane_selection.selected.contains(&node.id);
-            let anchor = self.pane_selection.anchor == Some(node.id);
-            let active = self
-                .pane_active_gesture
-                .get()
-                .is_some_and(|gesture| gesture.leaf == node.id);
-            let accent = if active {
-                theme::accent::WARNING
-            } else if selected {
-                theme::accent::SUCCESS
-            } else {
-                theme::accent::ACCENT_9
-            };
-
-            let title = if anchor {
-                format!("*{} {}", node.id.get(), leaf.surface_key)
-            } else {
-                format!("{} {}", node.id.get(), leaf.surface_key)
-            };
-            let pane_block = Block::new()
-                .borders(Borders::ALL)
-                .border_type(if selected {
-                    BorderType::Double
+        let active_pane = self
+            .pane_active_gesture
+            .get()
+            .map(|gesture| gesture.leaf)
+            .or(self.pane_selection.anchor);
+        ftui_widgets::render_pane_workspace_scoped(
+            &self.pane_tree,
+            &layout,
+            area,
+            "Pane Studio",
+            &self.pane_selection.selected,
+            active_pane,
+            frame,
+            |pane_id, leaf, rect, frame| {
+                let selected = self.pane_selection.selected.contains(&pane_id);
+                let anchor = self.pane_selection.anchor == Some(pane_id);
+                let active = self
+                    .pane_active_gesture
+                    .get()
+                    .is_some_and(|gesture| gesture.leaf == pane_id);
+                let accent = if active {
+                    theme::accent::WARNING
+                } else if selected {
+                    theme::accent::SUCCESS
                 } else {
-                    BorderType::Rounded
-                })
-                .title(title.as_str())
-                .title_alignment(Alignment::Center)
-                .style(Style::new().fg(accent).bg(theme::alpha::SURFACE));
-            pane_block.render(rect, frame);
+                    theme::accent::ACCENT_9
+                };
 
-            let visual_rect = layout
-                .visual_rect(node.id)
-                .unwrap_or_else(|| pane_block.inner(rect));
-            if !visual_rect.is_empty() {
-                let pane_info = format!("{}x{}  @{},{}", rect.width, rect.height, rect.x, rect.y);
-                Paragraph::new(pane_info)
-                    .style(Style::new().fg(theme::fg::SECONDARY))
-                    .render(visual_rect, frame);
-            }
-        }
+                let title = if anchor {
+                    format!("*{} {}", pane_id.get(), leaf.surface_key)
+                } else {
+                    format!("{} {}", pane_id.get(), leaf.surface_key)
+                };
+                let pane_block = Block::new()
+                    .borders(Borders::ALL)
+                    .border_type(if selected {
+                        BorderType::Double
+                    } else {
+                        BorderType::Rounded
+                    })
+                    .title(title.as_str())
+                    .title_alignment(Alignment::Center)
+                    .style(Style::new().fg(accent).bg(theme::alpha::SURFACE));
+                pane_block.render_visual_only(rect, frame);
+
+                let visual_rect = layout
+                    .visual_rect(pane_id)
+                    .unwrap_or_else(|| pane_block.inner(rect));
+                if !visual_rect.is_empty() {
+                    let pane_info =
+                        format!("{}x{}  @{},{}", rect.width, rect.height, rect.x, rect.y);
+                    Paragraph::new(pane_info)
+                        .style(Style::new().fg(theme::fg::SECONDARY))
+                        .render(visual_rect, frame);
+                }
+            },
+        );
 
         if let Some(cluster_bounds) = layout.cluster_bounds(&self.pane_selection.selected) {
             let cluster_rect = cluster_bounds.intersection(&inner);
@@ -5579,6 +5586,49 @@ mod proptests {
             };
 
             prop_assert_eq!(checksum_a, checksum_b, "Render should be deterministic");
+        }
+    }
+
+    #[test]
+    fn pane_studio_emits_scoped_workspace_and_leaf_a11y_hierarchy() {
+        use ftui_a11y::tree::A11yTreeBuilder;
+        use ftui_render::grapheme_pool::GraphemePool;
+
+        let lab = LayoutLab::new();
+        let mut pool = GraphemePool::new();
+        let mut builder = A11yTreeBuilder::new();
+        let area = Rect::new(0, 0, 60, 20);
+        let order = {
+            let mut frame = Frame::new(60, 20, &mut pool);
+            frame.set_a11y(&mut builder);
+            lab.render_embedded_pane_workspace(&mut frame, area);
+            frame.finish_a11y();
+            frame.take_a11y_order()
+        };
+        let tree = builder.build();
+        let workspace = order
+            .iter()
+            .filter_map(|id| tree.node(*id))
+            .find(|node| node.name.as_deref() == Some("Pane Studio"))
+            .expect("Pane Studio workspace container must exist");
+        assert!(
+            !workspace.children.is_empty(),
+            "Pane Studio container must parent visible leaf panes"
+        );
+        for &child_id in &workspace.children {
+            let pane = tree.node(child_id).expect("child pane node");
+            assert!(
+                pane.name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("Pane ")),
+                "unexpected pane child name: {:?}",
+                pane.name
+            );
+            assert!(
+                !pane.children.is_empty(),
+                "leaf pane {:?} must scope its inner widgets",
+                pane.name
+            );
         }
     }
 }

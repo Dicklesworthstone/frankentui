@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f32::consts::TAU;
 
 use ftui_core::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
@@ -134,11 +134,11 @@ const _: () = assert!(QUAKE_PLAY_MARGIN >= QUAKE_COLLISION_RADIUS);
 const QUAKE_MOVE_SPEED: f32 = 0.075;
 const QUAKE_STRAFE_SPEED: f32 = 0.065;
 const QUAKE_FRICTION: f32 = 0.85;
-/// Initial tap hold decay duration (seconds) on terminals without key-release events.
-const QUAKE_TAP_DECAY_SECS: f32 = 0.16;
-/// Extended repeat hold decay duration (seconds) once `KeyEventKind::Repeat` arrives,
-/// bridging typical 250–500ms OS key-repeat intervals cleanly without hitching.
-const QUAKE_REPEAT_DECAY_SECS: f32 = 0.48;
+/// Initial press hold window (seconds) on terminals without key-release events,
+/// bridging typical 250-500ms OS initial repeat delays without hitching.
+const QUAKE_INITIAL_HOLD_SECS: f32 = 0.34;
+/// Continuation hold window (seconds) once repeats are streaming, so letting go stops crisply.
+const QUAKE_CONTINUATION_HOLD_SECS: f32 = 0.16;
 
 /// Convert a raw Y-up OBJ vertex from `QUAKE_E1M1_VERTS` into right-handed Z-up
 /// world coordinates (`+X` right/east, `+Y` north, `+Z` up).
@@ -1217,21 +1217,25 @@ impl QuakeE1M1State {
         let (sy, cy) = self.player.yaw.sin_cos();
         let (sp, cp) = self.player.pitch.sin_cos();
         let fwd = Vec3::new(cy * cp, sy * cp, sp).normalized();
+        // Keep muzzle inside `QUAKE_COLLISION_RADIUS` (0.010) so pressing against a wall
+        // never spawns projectiles past the wall face.
         let muzzle = Vec3::new(
-            self.player.pos.x + fwd.x * 0.014,
-            self.player.pos.y + fwd.y * 0.014,
-            self.player.pos.z + fwd.z * 0.014 - 0.004,
+            self.player.pos.x + fwd.x * 0.0075,
+            self.player.pos.y + fwd.y * 0.0075,
+            self.player.pos.z + fwd.z * 0.0075 - 0.0025,
         );
 
         match self.weapon {
             0 => {
-                // Shotgun hitscan raycast -> spark burst on wall/floor impact
-                let hit = self.raycast_impact(muzzle, fwd, 0.75);
+                // Shotgun hitscan raycast from eye position -> spark burst on wall/floor impact
+                let hit = self.raycast_impact(self.player.pos, fwd, 0.75);
                 self.spawn_impact_burst(hit, false);
             }
             1 => {
                 // Nailgun: fast glowing bolt flying through the 3D mesh
-                if self.projectiles.len() < 24 {
+                if self.point_hits_world(muzzle) {
+                    self.spawn_impact_burst(self.player.pos + fwd * 0.003, false);
+                } else if self.projectiles.len() < 24 {
                     self.projectiles.push(E1M1Projectile {
                         pos: muzzle,
                         vel: fwd * 0.52,
@@ -1242,7 +1246,9 @@ impl QuakeE1M1State {
             }
             _ => {
                 // Rocket Launcher: glowing dynamic-lit rocket with radial blast + rocket jump!
-                if self.projectiles.len() < 24 {
+                if self.point_hits_world(muzzle) {
+                    self.spawn_impact_burst(self.player.pos + fwd * 0.003, true);
+                } else if self.projectiles.len() < 24 {
                     self.projectiles.push(E1M1Projectile {
                         pos: muzzle,
                         vel: fwd * 0.34,
@@ -1294,10 +1300,32 @@ impl QuakeE1M1State {
                 return true;
             }
         }
-        if let Some(floor_z) = self.ground_height_at(p.x, p.y, p.z)
-            && p.z <= floor_z + 0.002
-        {
-            return true;
+        // Direct thin-slab check against floor triangles around `p.z` so projectiles
+        // fly freely underneath overhead bridges/stairs without `QUAKE_STEP_HEIGHT` false hits.
+        let eps = 1e-3;
+        for tri in &self.floor_tris {
+            if p.x < tri.min_x || p.x > tri.max_x || p.y < tri.min_y || p.y > tri.max_y {
+                continue;
+            }
+            let w0 = cross2(
+                tri.v1.x - p.x,
+                tri.v1.y - p.y,
+                tri.v2.x - p.x,
+                tri.v2.y - p.y,
+            ) / tri.area;
+            let w1 = cross2(
+                tri.v2.x - p.x,
+                tri.v2.y - p.y,
+                tri.v0.x - p.x,
+                tri.v0.y - p.y,
+            ) / tri.area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -eps && w1 >= -eps && w2 >= -eps {
+                let tri_z = w0 * tri.v0.z + w1 * tri.v1.z + w2 * tri.v2.z;
+                if tri_z >= p.z - 0.004 && tri_z <= p.z + 0.002 {
+                    return true;
+                }
+            }
         }
         if let Some(ceil_z) = self.ceiling_height_at(p.x, p.y, p.z - 0.01)
             && p.z >= ceil_z - 0.002
@@ -1308,7 +1336,7 @@ impl QuakeE1M1State {
     }
 
     fn raycast_impact(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Vec3 {
-        let step = 0.008;
+        let step = 0.004;
         let steps = (max_dist / step) as usize;
         let mut prev = origin;
         for i in 1..=steps {
@@ -1391,7 +1419,9 @@ impl QuakeE1M1State {
             if p.life <= 0.0 {
                 continue;
             }
-            let substeps = 3;
+            let substeps = ((p.vel.len() * dt_secs) / (QUAKE_COLLISION_RADIUS * 0.35))
+                .ceil()
+                .clamp(1.0, 16.0) as usize;
             let step_dt = dt_secs / substeps as f32;
             for _ in 0..substeps {
                 let next = p.pos + p.vel * step_dt;
@@ -1425,9 +1455,13 @@ impl QuakeE1M1State {
             .ground_height_at(nx, ny, feet_z)
             .filter(|&g| grounded && (g - feet_z).abs() <= QUAKE_STEP_HEIGHT)
             .unwrap_or(feet_z);
-        // Reject moving into low crannies without standing headroom
+        if next_feet > feet_z + 1e-5 && self.collides(nx, ny, next_feet) {
+            return None;
+        }
+        // Reject moving into low crannies without standing headroom (with 1e-4 epsilon
+        // so ceiling-clamped f32 rounding never dead-stops horizontal air velocity).
         if let Some(ceil_z) = self.ceiling_height_at(nx, ny, next_feet)
-            && ceil_z - next_feet < QUAKE_BODY_HEIGHT
+            && ceil_z - next_feet < QUAKE_BODY_HEIGHT - 1e-4
         {
             return None;
         }
@@ -2386,8 +2420,9 @@ pub struct QuakeEasterEggScreen {
     s_ttl: f32,
     a_ttl: f32,
     d_ttl: f32,
-    last_mouse: Option<(u16, u16)>,
+    active_mouse_drag: Option<(MouseButton, u16, u16)>,
     drag_distance: u32,
+    last_canvas_area: Cell<Rect>,
 }
 
 impl Default for QuakeEasterEggScreen {
@@ -2416,9 +2451,35 @@ impl QuakeEasterEggScreen {
             s_ttl: 0.0,
             a_ttl: 0.0,
             d_ttl: 0.0,
-            last_mouse: None,
+            active_mouse_drag: None,
             drag_distance: 0,
+            last_canvas_area: Cell::new(Rect::default()),
         }
+    }
+
+    /// Clear all held movement/mouse state without resetting `seen_key_release`.
+    pub fn clear_held_inputs(&mut self) {
+        self.w_held = false;
+        self.s_held = false;
+        self.a_held = false;
+        self.d_held = false;
+        self.w_ttl = 0.0;
+        self.s_ttl = 0.0;
+        self.a_ttl = 0.0;
+        self.d_ttl = 0.0;
+        self.active_mouse_drag = None;
+        self.drag_distance = 0;
+        self.sync_move_axes();
+    }
+
+    /// Whether `(x, y)` sits inside the rendered 3D viewport (enables mobile touch drag-look).
+    pub fn is_drag_handle_hit(&self, x: u16, y: u16) -> bool {
+        self.last_canvas_area.get().contains(x, y)
+    }
+
+    /// Whether a viewport mouse-look drag is currently armed (must still receive `MouseUp`).
+    pub fn is_mouse_drag_active(&self) -> bool {
+        self.active_mouse_drag.is_some()
     }
 
     fn sync_move_axes(&self) {
@@ -2490,14 +2551,25 @@ impl Screen for QuakeEasterEggScreen {
     type Message = Event;
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
+        if let Event::Focus(false) = event {
+            self.clear_held_inputs();
+            return Cmd::None;
+        }
+
         if let Event::Mouse(mouse) = event {
+            let canvas = self.last_canvas_area.get();
             match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => {
-                    self.last_mouse = Some((mouse.x, mouse.y));
+                MouseEventKind::Down(btn @ (MouseButton::Left | MouseButton::Right)) => {
+                    if !canvas.is_empty() && !canvas.contains(mouse.x, mouse.y) {
+                        return Cmd::None;
+                    }
+                    self.active_mouse_drag = Some((btn, mouse.x, mouse.y));
                     self.drag_distance = 0;
                 }
-                MouseEventKind::Drag(_) => {
-                    if let Some((lx, ly)) = self.last_mouse {
+                MouseEventKind::Drag(btn) => {
+                    if let Some((active_btn, lx, ly)) = self.active_mouse_drag
+                        && active_btn == btn
+                    {
                         let dx = i32::from(mouse.x) - i32::from(lx);
                         let dy = i32::from(mouse.y) - i32::from(ly);
                         if dx != 0 || dy != 0 {
@@ -2509,19 +2581,19 @@ impl Screen for QuakeEasterEggScreen {
                                 .borrow_mut()
                                 .look(-(dx as f32) * 0.045, -(dy as f32) * 0.032);
                         }
+                        self.active_mouse_drag = Some((active_btn, mouse.x, mouse.y));
                     }
-                    self.last_mouse = Some((mouse.x, mouse.y));
                 }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    if self.drag_distance <= 2 {
-                        self.quake.borrow_mut().fire();
+                MouseEventKind::Up(btn) => {
+                    if let Some((active_btn, _, _)) = self.active_mouse_drag
+                        && active_btn == btn
+                    {
+                        if btn == MouseButton::Left && self.drag_distance <= 2 {
+                            self.quake.borrow_mut().fire();
+                        }
+                        self.active_mouse_drag = None;
+                        self.drag_distance = 0;
                     }
-                    self.last_mouse = None;
-                    self.drag_distance = 0;
-                }
-                MouseEventKind::Up(_) => {
-                    self.last_mouse = None;
-                    self.drag_distance = 0;
                 }
                 MouseEventKind::ScrollUp => self.quake.borrow_mut().look(0.0, 0.06),
                 MouseEventKind::ScrollDown => self.quake.borrow_mut().look(0.0, -0.06),
@@ -2531,62 +2603,96 @@ impl Screen for QuakeEasterEggScreen {
         }
 
         if let Event::Key(key) = event {
-            let decay = if matches!(key.kind, KeyEventKind::Repeat) {
-                QUAKE_REPEAT_DECAY_SECS
-            } else {
-                QUAKE_TAP_DECAY_SECS
-            };
+            let is_press = matches!(key.kind, KeyEventKind::Press);
+            let is_repeat = matches!(key.kind, KeyEventKind::Repeat);
+            let non_kitty = !self.seen_key_release && !self.explicit_key_release;
             match key.kind {
                 KeyEventKind::Press | KeyEventKind::Repeat => match key.code {
                     KeyCode::Char('w' | 'W') | KeyCode::Up => {
+                        let hold = if is_repeat || self.w_ttl > 0.0 {
+                            QUAKE_CONTINUATION_HOLD_SECS
+                        } else {
+                            QUAKE_INITIAL_HOLD_SECS
+                        };
                         self.w_held = true;
-                        self.w_ttl = decay;
+                        self.w_ttl = hold;
+                        if non_kitty {
+                            self.s_held = false;
+                            self.s_ttl = 0.0;
+                        }
                         self.sync_move_axes();
                     }
                     KeyCode::Char('s' | 'S') | KeyCode::Down => {
+                        let hold = if is_repeat || self.s_ttl > 0.0 {
+                            QUAKE_CONTINUATION_HOLD_SECS
+                        } else {
+                            QUAKE_INITIAL_HOLD_SECS
+                        };
                         self.s_held = true;
-                        self.s_ttl = decay;
+                        self.s_ttl = hold;
+                        if non_kitty {
+                            self.w_held = false;
+                            self.w_ttl = 0.0;
+                        }
                         self.sync_move_axes();
                     }
                     KeyCode::Char('a' | 'A') => {
+                        let hold = if is_repeat || self.a_ttl > 0.0 {
+                            QUAKE_CONTINUATION_HOLD_SECS
+                        } else {
+                            QUAKE_INITIAL_HOLD_SECS
+                        };
                         self.a_held = true;
-                        self.a_ttl = decay;
+                        self.a_ttl = hold;
+                        if non_kitty {
+                            self.d_held = false;
+                            self.d_ttl = 0.0;
+                        }
                         self.sync_move_axes();
                     }
                     KeyCode::Char('d' | 'D') => {
+                        let hold = if is_repeat || self.d_ttl > 0.0 {
+                            QUAKE_CONTINUATION_HOLD_SECS
+                        } else {
+                            QUAKE_INITIAL_HOLD_SECS
+                        };
                         self.d_held = true;
-                        self.d_ttl = decay;
+                        self.d_ttl = hold;
+                        if non_kitty {
+                            self.a_held = false;
+                            self.a_ttl = 0.0;
+                        }
                         self.sync_move_axes();
                     }
-                    // Left turns left (+yaw), Right turns right (-yaw) in right-handed Z-up.
-                    KeyCode::Left => self.quake.borrow_mut().look(0.095, 0.0),
-                    KeyCode::Right => self.quake.borrow_mut().look(-0.095, 0.0),
-                    // i/k/PgUp look up (+pitch); j/PgDn look down (-pitch).
-                    KeyCode::Char('i' | 'I' | 'k' | 'K') | KeyCode::PageUp => {
+                    // Unified with VisualEffectsScreen FPS bindings:
+                    // Left/J turn left (+yaw); Right/L turn right (-yaw);
+                    // I/PgUp look up (+pitch); K/PgDn look down (-pitch).
+                    KeyCode::Left | KeyCode::Char('j' | 'J') => {
+                        self.quake.borrow_mut().look(0.095, 0.0);
+                    }
+                    KeyCode::Right | KeyCode::Char('l' | 'L') => {
+                        self.quake.borrow_mut().look(-0.095, 0.0);
+                    }
+                    KeyCode::Char('i' | 'I') | KeyCode::PageUp => {
                         self.quake.borrow_mut().look(0.0, 0.07);
                     }
-                    KeyCode::Char('j' | 'J') | KeyCode::PageDown => {
+                    KeyCode::Char('k' | 'K') | KeyCode::PageDown => {
                         self.quake.borrow_mut().look(0.0, -0.07);
                     }
-                    KeyCode::Char(' ') => self.quake.borrow_mut().jump(),
                     KeyCode::Char('f' | 'F') | KeyCode::Enter => self.quake.borrow_mut().fire(),
-                    KeyCode::Char('1') => self.quake.borrow_mut().set_weapon(0),
-                    KeyCode::Char('2') => self.quake.borrow_mut().set_weapon(1),
-                    KeyCode::Char('3') => self.quake.borrow_mut().set_weapon(2),
-                    KeyCode::Char('e' | 'E') => self.quake.borrow_mut().cycle_weapon(),
-                    KeyCode::Char('m' | 'M') => self.quake.borrow_mut().toggle_minimap(),
-                    KeyCode::Char('b' | 'B') => self.cycle_render_mode(),
-                    KeyCode::Char('v' | 'V') => self.cycle_quality(),
-                    KeyCode::Char('r' | 'R') => {
+                    KeyCode::Char(' ') if is_press => self.quake.borrow_mut().jump(),
+                    KeyCode::Char('1') if is_press => self.quake.borrow_mut().set_weapon(0),
+                    KeyCode::Char('2') if is_press => self.quake.borrow_mut().set_weapon(1),
+                    KeyCode::Char('3') if is_press => self.quake.borrow_mut().set_weapon(2),
+                    KeyCode::Char('e' | 'E') if is_press => self.quake.borrow_mut().cycle_weapon(),
+                    KeyCode::Char('m' | 'M') if is_press => {
+                        self.quake.borrow_mut().toggle_minimap()
+                    }
+                    KeyCode::Char('b' | 'B') if is_press => self.cycle_render_mode(),
+                    KeyCode::Char('v' | 'V') if is_press => self.cycle_quality(),
+                    KeyCode::Char('r' | 'R') if is_press => {
                         self.quake.borrow_mut().respawn();
-                        self.w_held = false;
-                        self.s_held = false;
-                        self.a_held = false;
-                        self.d_held = false;
-                        self.w_ttl = 0.0;
-                        self.s_ttl = 0.0;
-                        self.a_ttl = 0.0;
-                        self.d_ttl = 0.0;
+                        self.clear_held_inputs();
                     }
                     _ => {}
                 },
@@ -2675,7 +2781,9 @@ impl Screen for QuakeEasterEggScreen {
             ])
             .split(area);
 
-        let header = if rows[0].width >= 96 {
+        self.last_canvas_area.set(rows[1]);
+
+        let header = if rows[0].width >= 98 {
             format!(
                 "WASD move │ ←/→/Drag look │ Space jump │ F/Click fire │ 1-3/E gun │ B[{}] │ M map │ R reset",
                 self.render_mode_label()
@@ -2732,11 +2840,11 @@ impl Screen for QuakeEasterEggScreen {
                 action: "Move / strafe",
             },
             HelpEntry {
-                key: "←/→ / Drag",
+                key: "←/→ / J/L / Drag",
                 action: "Look yaw",
             },
             HelpEntry {
-                key: "j/k / PgUp/Dn",
+                key: "I/K / PgUp/Dn",
                 action: "Look pitch",
             },
             HelpEntry {
@@ -3757,5 +3865,79 @@ mod tests {
     #[test]
     fn quality_off_renders_nothing() {
         assert_eq!(render_pixel_count(FxQuality::Off), 0);
+    }
+
+    #[test]
+    fn fps_input_and_mouse_guards_prevent_stale_fire_strobe_and_stuck_keys() {
+        use ftui_core::event::{KeyEvent, MouseEvent};
+
+        let mut screen = QuakeEasterEggScreen::new();
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+        let mut frame = Frame::new(100, 30, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 100, 30));
+
+        // 1. Unarmed Up(Left) must NOT fire weapon.
+        let ammo_before = screen.quake.borrow().ammo;
+        let _ = screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Up(MouseButton::Left),
+            50,
+            15,
+        )));
+        assert_eq!(screen.quake.borrow().ammo, ammo_before);
+
+        // 2. Click on header row (outside canvas) must NOT fire weapon.
+        let _ = screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            50,
+            0,
+        )));
+        let _ = screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Up(MouseButton::Left),
+            50,
+            0,
+        )));
+        assert_eq!(screen.quake.borrow().ammo, ammo_before);
+
+        // 3. Middle-button drag must NOT rotate camera yaw.
+        let yaw_before = screen.quake.borrow().player.yaw;
+        let _ = screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Drag(MouseButton::Middle),
+            20,
+            15,
+        )));
+        let _ = screen.update(&Event::Mouse(MouseEvent::new(
+            MouseEventKind::Drag(MouseButton::Middle),
+            35,
+            15,
+        )));
+        assert_eq!(screen.quake.borrow().player.yaw, yaw_before);
+
+        // 4. Repeat on toggle keys ('m', 'b', 'v') must NOT strobe toggles.
+        let map_before = screen.quake.borrow().show_minimap;
+        let mode_before = screen.render_mode;
+        let _ = screen.update(&Event::Key(
+            KeyEvent::new(KeyCode::Char('m')).with_kind(KeyEventKind::Repeat),
+        ));
+        let _ = screen.update(&Event::Key(
+            KeyEvent::new(KeyCode::Char('b')).with_kind(KeyEventKind::Repeat),
+        ));
+        assert_eq!(screen.quake.borrow().show_minimap, map_before);
+        assert_eq!(screen.render_mode, mode_before);
+
+        // 5. Non-Kitty opposite direction clears previous direction immediately (no freeze).
+        let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('w'))));
+        let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('s'))));
+        assert_eq!(screen.quake.borrow().move_fwd, -1.0);
+
+        // 6. Focus(false) clears held Kitty keys while preserving seen_key_release.
+        let _ = screen.update(&Event::Key(
+            KeyEvent::new(KeyCode::Char('s')).with_kind(KeyEventKind::Release),
+        ));
+        assert!(screen.seen_key_release);
+        let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('w'))));
+        assert_eq!(screen.quake.borrow().move_fwd, 1.0);
+        let _ = screen.update(&Event::Focus(false));
+        assert_eq!(screen.quake.borrow().move_fwd, 0.0);
+        assert!(screen.seen_key_release);
     }
 }

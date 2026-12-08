@@ -225,10 +225,11 @@ impl QuakeMap {
         false
     }
 
-    /// 3D raycast against wall segments and floor/ceiling bounds; returns hit distance.
+    /// 3D raycast against wall segments and exact polygon faces (walls, steps,
+    /// platforms, floors, and ceilings); returns closest hit distance in `(0.5, max_dist]`.
     pub fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_dist: f32) -> f32 {
         let mut best = max_dist;
-        // 1. Test against vertical collision wall segments
+        // 1. Test against vertical collision wall segments (covers synthetic maps without faces)
         let dx = dir[0];
         let dy = dir[1];
         for w in &self.walls {
@@ -250,10 +251,62 @@ impl QuakeMap {
             }
         }
 
-        // 2. Test against horizontal floor & ceiling planes along the ray
-        if dir[2].abs() > 1e-4 {
-            let step_count = 24usize;
-            let step_len = (best / step_count as f32).max(4.0);
+        // 2. Exact analytic ray-vs-polygon test against every map face (handles horizontal
+        // step risers, raised platforms, floors, and ceilings with zero step-march tunneling).
+        for face in &self.faces {
+            if face.vertex_indices.len() < 3 {
+                continue;
+            }
+            let i0 = face.vertex_indices[0];
+            if i0 >= self.vertices.len() {
+                continue;
+            }
+            let v0 = self.vertices[i0];
+            for tri in 1..(face.vertex_indices.len() - 1) {
+                let i1 = face.vertex_indices[tri];
+                let i2 = face.vertex_indices[tri + 1];
+                if i1 >= self.vertices.len() || i2 >= self.vertices.len() {
+                    continue;
+                }
+                let v1 = self.vertices[i1];
+                let v2 = self.vertices[i2];
+                // Möller–Trumbore (double-sided) ray-triangle intersection
+                let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+                let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+                let pvec = [
+                    dir[1] * e2[2] - dir[2] * e2[1],
+                    dir[2] * e2[0] - dir[0] * e2[2],
+                    dir[0] * e2[1] - dir[1] * e2[0],
+                ];
+                let det = e1[0] * pvec[0] + e1[1] * pvec[1] + e1[2] * pvec[2];
+                if det.abs() < 1e-6 {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let tvec = [origin[0] - v0[0], origin[1] - v0[1], origin[2] - v0[2]];
+                let u = (tvec[0] * pvec[0] + tvec[1] * pvec[1] + tvec[2] * pvec[2]) * inv_det;
+                if !(-1e-4..=1.0001).contains(&u) {
+                    continue;
+                }
+                let qvec = [
+                    tvec[1] * e1[2] - tvec[2] * e1[1],
+                    tvec[2] * e1[0] - tvec[0] * e1[2],
+                    tvec[0] * e1[1] - tvec[1] * e1[0],
+                ];
+                let v = (dir[0] * qvec[0] + dir[1] * qvec[1] + dir[2] * qvec[2]) * inv_det;
+                if v < -1e-4 || u + v > 1.0001 {
+                    continue;
+                }
+                let t = (e2[0] * qvec[0] + e2[1] * qvec[1] + e2[2] * qvec[2]) * inv_det;
+                if t > 0.5 && t < best {
+                    best = t;
+                }
+            }
+        }
+
+        // 3. Fallback for synthetic maps with rooms but no faces
+        if self.faces.is_empty() && !self.rooms.is_empty() && dir[2].abs() > 1e-4 {
+            let step_len = (best / 64.0).clamp(2.0, 12.0);
             let mut d = step_len;
             while d < best {
                 let px = origin[0] + dir[0] * d;
