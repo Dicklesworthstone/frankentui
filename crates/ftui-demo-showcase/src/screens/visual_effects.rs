@@ -3166,7 +3166,7 @@ impl DoomE1M1State {
             Mode::Braille => "Braille",
         };
         let demo_tag = if self.engine.is_attract_mode() {
-            " DEMO(WASD/Click) │"
+            " DEMO │"
         } else {
             ""
         };
@@ -3177,7 +3177,7 @@ impl DoomE1M1State {
             (false, false) => "",
         };
         format!(
-            " DOOM E1M1 │{demo_tag} HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [1-3/E]Gun [F]Fire [M]Map [B]Mode [R]Reset",
+            " DOOM E1M1 │{demo_tag} HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [1-3]Gun [F]Fire [M]Map [B]Mode [R]Rst",
             self.engine.player.health,
             self.engine.player.armor,
             self.engine.weapon_name(),
@@ -3306,7 +3306,7 @@ impl QuakeE1M1State {
             Mode::Braille => "Braille",
         };
         let demo_tag = if self.engine.is_attract_mode() {
-            " DEMO(WASD/Click) │"
+            " DEMO │"
         } else {
             ""
         };
@@ -3317,7 +3317,7 @@ impl QuakeE1M1State {
             (false, false) => "",
         };
         format!(
-            " QUAKE E1M1 │{demo_tag} HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [1-3/E]Gun [F]Fire [M]Map [B]Mode [R]Reset",
+            " QUAKE E1M1 │{demo_tag} HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [1-3]Gun [F]Fire [M]Map [B]Mode [R]Rst",
             self.engine.player.health,
             self.engine.player.armor,
             self.engine.weapon_name(),

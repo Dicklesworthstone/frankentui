@@ -936,16 +936,16 @@ impl QuakeE1M1State {
                 continue;
             }
             let phase = (torches.len() as f32) * 1.37;
-            // Alternate warm gothic amber torches and subtle cool slipgate accents
-            let rgb = if torches.len() % 5 == 4 {
-                [0.45, 0.75, 1.0]
-            } else {
-                [1.0, 0.62, 0.24]
-            };
+            // Warm gothic amber braziers mounted overhead so they illuminate corridors
+            // without sitting on the player's eye-level center crosshair.
+            let desired_z = z + QUAKE_EYE_HEIGHT * 1.72;
+            let torch_z = self.ceiling_height_at(x, y, z).map_or(desired_z, |ceil| {
+                desired_z.min((ceil - 0.008).max(z + QUAKE_EYE_HEIGHT * 1.05))
+            });
             torches.push(E1M1Light {
-                pos: Vec3::new(x, y, z + QUAKE_EYE_HEIGHT * 1.15),
+                pos: Vec3::new(x, y, torch_z),
                 radius: 0.26,
-                rgb,
+                rgb: [1.0, 0.62, 0.24],
                 phase,
             });
         }
@@ -2085,56 +2085,51 @@ impl QuakeE1M1State {
         let cx_f = w as f32 * 0.5;
         let cy_f = h as f32 * 0.5;
 
-        let mut draw_glow_disc = |pos: Vec3, world_r: f32, core: PackedRgba, halo: PackedRgba| {
-            let rel = pos - eye;
-            let cz = rel.dot(forward);
-            if cz <= near * 1.2 || cz > far {
-                return;
-            }
-            let sx = cx_f + rel.dot(right) * proj_x / cz;
-            let sy = cy_f - rel.dot(up) * proj_y / cz;
-            let rx = (world_r * proj_x / cz).clamp(1.0, 18.0);
-            let ry = (world_r * proj_y / cz).clamp(1.0, 18.0);
-            let x0 = (sx - rx).floor().max(0.0) as usize;
-            let x1 = (sx + rx).ceil().min((w.saturating_sub(1)) as f32) as usize;
-            let y0 = (sy - ry).floor().max(0.0) as usize;
-            let y1 = (sy + ry).ceil().min((h.saturating_sub(1)) as f32) as usize;
-            if x0 > x1 || y0 > y1 {
-                return;
-            }
-            for py in y0..=y1 {
-                let ny = (py as f32 + 0.5 - sy) / ry;
-                for px in x0..=x1 {
-                    let nx = (px as f32 + 0.5 - sx) / rx;
-                    let d2 = nx * nx + ny * ny;
-                    if d2 > 1.0 {
-                        continue;
-                    }
-                    let idx = py * w + px;
-                    if cz < self.depth[idx] {
-                        let col = if d2 < 0.38 { core } else { halo };
-                        painter.point_colored_sparse_at_index_in_bounds(idx, col);
+        let mut draw_glow_disc =
+            |pos: Vec3, world_r: f32, max_r: f32, core: PackedRgba, halo: PackedRgba| {
+                let rel = pos - eye;
+                let cz = rel.dot(forward);
+                if cz <= near * 1.5 || cz > far {
+                    return;
+                }
+                let sx = cx_f + rel.dot(right) * proj_x / cz;
+                let sy = cy_f - rel.dot(up) * proj_y / cz;
+                let rx = (world_r * proj_x / cz).clamp(1.0, max_r);
+                let ry = (world_r * proj_y / cz).clamp(1.0, max_r);
+                let x0 = (sx - rx).floor().max(0.0) as usize;
+                let x1 = (sx + rx).ceil().min((w.saturating_sub(1)) as f32) as usize;
+                let y0 = (sy - ry).floor().max(0.0) as usize;
+                let y1 = (sy + ry).ceil().min((h.saturating_sub(1)) as f32) as usize;
+                if x0 > x1 || y0 > y1 {
+                    return;
+                }
+                for py in y0..=y1 {
+                    let ny = (py as f32 + 0.5 - sy) / ry;
+                    for px in x0..=x1 {
+                        let nx = (px as f32 + 0.5 - sx) / rx;
+                        let d2 = nx * nx + ny * ny;
+                        if d2 > 1.0 {
+                            continue;
+                        }
+                        let idx = py * w + px;
+                        if cz < self.depth[idx] {
+                            let col = if d2 < 0.38 { core } else { halo };
+                            painter.point_colored_sparse_at_index_in_bounds(idx, col);
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        // Flickering sconce flames at chamber landmarks
+        // Flickering overhead sconce flames at chamber landmarks
         for t in &self.torches {
             let pulse = 0.85 + 0.15 * (time * 11.0 + t.phase).sin();
-            let is_cool = t.rgb[2] > t.rgb[0];
-            let (core, halo) = if is_cool {
-                (
-                    PackedRgba::rgb(185, 238, 255),
-                    PackedRgba::rgb(72, 165, 235),
-                )
-            } else {
-                (
-                    PackedRgba::rgb(255, 238, 130),
-                    PackedRgba::rgb(245, 128, 32),
-                )
-            };
-            draw_glow_disc(t.pos, 0.0085 * pulse, core, halo);
+            draw_glow_disc(
+                t.pos,
+                0.0042 * pulse,
+                4.0,
+                PackedRgba::rgb(255, 238, 130),
+                PackedRgba::rgb(245, 128, 32),
+            );
         }
 
         // Flying Rocket Launcher & Nailgun projectiles
@@ -2142,14 +2137,16 @@ impl QuakeE1M1State {
             if p.kind == 2 {
                 draw_glow_disc(
                     p.pos,
-                    0.011,
+                    0.0045,
+                    5.5,
                     PackedRgba::rgb(255, 245, 185),
                     PackedRgba::rgb(255, 118, 28),
                 );
             } else {
                 draw_glow_disc(
                     p.pos,
-                    0.0055,
+                    0.0028,
+                    3.0,
                     PackedRgba::rgb(255, 248, 190),
                     PackedRgba::rgb(235, 188, 64),
                 );
@@ -2165,7 +2162,7 @@ impl QuakeE1M1State {
                 (s.color.g() as f32 * fade * 0.72) as u8,
                 (s.color.b() as f32 * fade * 0.45) as u8,
             );
-            draw_glow_disc(s.pos, r, s.color, halo);
+            draw_glow_disc(s.pos, r, 9.0, s.color, halo);
         }
     }
 
@@ -2679,7 +2676,7 @@ impl Screen for QuakeEasterEggScreen {
             .split(area);
 
         let header = format!(
-            "WASD move │ ←/→/Drag look │ Space jump │ F/Click fire │ 1-3/E gun │ B[{}] │ M map │ R",
+            "WASD move │ ←/→/Drag look │ Space jump │ F/Click fire │ 1-3/E gun │ B[{}] │ M map │ R reset",
             self.render_mode_label()
         );
         Paragraph::new(header)
