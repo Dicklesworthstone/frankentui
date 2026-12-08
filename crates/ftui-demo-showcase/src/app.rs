@@ -1052,8 +1052,8 @@ pub struct ScreenStates {
     pub markdown_live_editor: screens::markdown_live_editor::MarkdownLiveEditor,
     /// Drag-and-drop interaction lab screen state.
     pub drag_drop: screens::drag_drop::DragDropDemo,
-    /// Quake E1M1 easter-egg screen state.
-    pub quake_easter_egg: screens::quake::QuakeEasterEggScreen,
+    /// Quake E1M1 easter-egg screen state (lazy init so AppModel::new skips OBJ mesh build).
+    quake_easter_egg: LazyScreen<screens::quake::QuakeEasterEggScreen>,
     /// Tracks whether each screen has errored during rendering.
     /// Indexed by `ScreenId::index()`.
     screen_errors: Vec<Option<String>>,
@@ -1109,7 +1109,7 @@ impl Default for ScreenStates {
             kanban_board: Default::default(),
             markdown_live_editor: Default::default(),
             drag_drop: Default::default(),
-            quake_easter_egg: Default::default(),
+            quake_easter_egg: LazyScreen::new(),
             screen_errors: vec![None; screens::screen_registry().len()],
             visual_effects_deterministic_tick_ms: None,
         }
@@ -1301,10 +1301,7 @@ macro_rules! dispatch_screen {
                 let $screen = &mut $self.drag_drop;
                 $body
             }
-            ScreenId::QuakeEasterEgg => {
-                let $screen = &mut $self.quake_easter_egg;
-                $body
-            }
+            ScreenId::QuakeEasterEgg => $self.quake_easter_egg_mut(|$screen| $body),
         }
     }};
 
@@ -1477,10 +1474,7 @@ macro_rules! dispatch_screen {
                 let $screen = &$self.drag_drop;
                 $body
             }
-            ScreenId::QuakeEasterEgg => {
-                let $screen = &$self.quake_easter_egg;
-                $body
-            }
+            ScreenId::QuakeEasterEgg => $self.quake_easter_egg_mut(|$screen| $body),
         }
     }};
 }
@@ -1568,6 +1562,31 @@ impl ScreenStates {
         )
     }
 
+    fn quake_easter_egg_mut<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut screens::quake::QuakeEasterEggScreen) -> R,
+    {
+        self.quake_easter_egg.with_mut(
+            screens::quake::QuakeEasterEggScreen::default,
+            |screen, init_ms| {
+                let memory_estimate = Some(std::mem::size_of_val(screen) as u64);
+                emit_screen_init_log(ScreenId::QuakeEasterEgg, init_ms, 0, memory_estimate);
+            },
+            f,
+        )
+    }
+
+    fn visual_effects_is_fps(&self) -> bool {
+        self.visual_effects
+            .with_existing_mut(|screen| screen.is_fps_active())
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    fn quake_camera_pose(&self) -> (f32, f32, f32) {
+        self.quake_easter_egg_mut(|screen| screen.camera_pose())
+    }
+
     fn set_visual_effects_deterministic_tick_ms(&mut self, tick_ms: u64) {
         self.visual_effects_deterministic_tick_ms = Some(tick_ms.max(1));
         let tick_ms = tick_ms.max(1);
@@ -1584,6 +1603,7 @@ impl ScreenStates {
             ScreenId::FileBrowser => self.file_browser.is_initialized(),
             ScreenId::VisualEffects => self.visual_effects.is_initialized(),
             ScreenId::SnapshotPlayer => self.snapshot_player.is_initialized(),
+            ScreenId::QuakeEasterEgg => self.quake_easter_egg.is_initialized(),
             _ => true,
         }
     }
@@ -3275,7 +3295,9 @@ impl AppModel {
         let text_input_active = self.screens.consumes_text_input(self.display_screen());
         let screen_owns_key = text_input_active
             || self.display_screen() == ScreenId::QuakeEasterEgg
-            || self.display_screen() == ScreenId::KanbanBoard;
+            || self.display_screen() == ScreenId::KanbanBoard
+            || (self.display_screen() == ScreenId::VisualEffects
+                && self.screens.visual_effects_is_fps());
         if text_input_active {
             contexts.push(self.text_input_context);
         }
@@ -3746,7 +3768,8 @@ impl AppModel {
         // Synthetic tour releases must not poison Quake's non-Kitty key-release detector.
         let suppress_quake_release = screen == ScreenId::QuakeEasterEgg;
         if suppress_quake_release {
-            self.screens.quake_easter_egg.set_explicit_key_release(true);
+            self.screens
+                .quake_easter_egg_mut(|s| s.set_explicit_key_release(true));
         }
         for input in held {
             let action = crate::tour::TourAction::released(0, input);
@@ -3755,9 +3778,10 @@ impl AppModel {
             }
         }
         if suppress_quake_release {
-            self.screens.quake_easter_egg.set_explicit_key_release(
-                self.tour.is_active() && !self.tour.is_paused() && self.tour.is_holding(),
-            );
+            let explicit =
+                self.tour.is_active() && !self.tour.is_paused() && self.tour.is_holding();
+            self.screens
+                .quake_easter_egg_mut(|s| s.set_explicit_key_release(explicit));
         }
     }
 
@@ -4110,13 +4134,15 @@ impl AppModel {
                 // Deliberately not handle_msg: see the variant's documentation.
                 let screen = self.display_screen();
                 if screen == ScreenId::QuakeEasterEgg {
-                    self.screens.quake_easter_egg.set_explicit_key_release(true);
+                    self.screens
+                        .quake_easter_egg_mut(|s| s.set_explicit_key_release(true));
                 }
                 let cmd = self.screens.update(screen, &event);
                 if screen == ScreenId::QuakeEasterEgg {
-                    self.screens.quake_easter_egg.set_explicit_key_release(
-                        self.tour.is_active() && !self.tour.is_paused() && self.tour.is_holding(),
-                    );
+                    let explicit =
+                        self.tour.is_active() && !self.tour.is_paused() && self.tour.is_holding();
+                    self.screens
+                        .quake_easter_egg_mut(|s| s.set_explicit_key_release(explicit));
                 }
                 cmd
             }
@@ -4421,12 +4447,13 @@ impl AppModel {
                 self.record_tick_timing();
                 if !self.a11y.reduced_motion {
                     if self.display_screen() == ScreenId::QuakeEasterEgg {
-                        self.screens.quake_easter_egg.set_tick_interval_ms(tick_ms);
-                        self.screens.quake_easter_egg.set_explicit_key_release(
-                            self.tour.is_active()
-                                && !self.tour.is_paused()
-                                && self.tour.is_holding(),
-                        );
+                        let explicit = self.tour.is_active()
+                            && !self.tour.is_paused()
+                            && self.tour.is_holding();
+                        self.screens.quake_easter_egg_mut(|s| {
+                            s.set_tick_interval_ms(tick_ms);
+                            s.set_explicit_key_release(explicit);
+                        });
                     }
                     self.screens.tick(self.display_screen(), self.tick_count);
                     if self.sinkhorn_morph_enabled {
@@ -9188,18 +9215,18 @@ mod tests {
             pump(&mut app, AppMsg::Tick);
         }
         app.tour.toggle_pause();
-        let at_pause = app.screens.quake_easter_egg.camera_pose();
+        let at_pause = app.screens.quake_camera_pose();
 
         // Momentum is real: releasing the key leaves the player coasting to a
         // stop under friction. What matters is that they *do* stop.
         for _ in 0..15 {
             pump(&mut app, AppMsg::Tick);
         }
-        let coasted = app.screens.quake_easter_egg.camera_pose();
+        let coasted = app.screens.quake_camera_pose();
         for _ in 0..15 {
             pump(&mut app, AppMsg::Tick);
         }
-        let settled = app.screens.quake_easter_egg.camera_pose();
+        let settled = app.screens.quake_camera_pose();
 
         let coast = ((coasted.0 - at_pause.0).powi(2) + (coasted.1 - at_pause.1).powi(2)).sqrt();
         let still_moving =
@@ -9746,7 +9773,7 @@ mod tests {
             let mut frame = Frame::new(120, 40, &mut pool);
             app.view(&mut frame);
             app.start_tour(quake_index, speed);
-            let before = app.screens.quake_easter_egg.camera_pose();
+            let before = app.screens.quake_camera_pose();
 
             // Run the step out, however many ticks that takes at this speed.
             let tick_ms = app.tick_interval_ms() as f64;
@@ -9755,7 +9782,7 @@ mod tests {
                 pump(&mut app, AppMsg::Tick);
             }
 
-            let after = app.screens.quake_easter_egg.camera_pose();
+            let after = app.screens.quake_camera_pose();
             let moved = ((after.0 - before.0).powi(2) + (after.1 - before.1).powi(2)).sqrt();
             assert!(
                 moved > 0.1,
@@ -9795,11 +9822,11 @@ mod tests {
         for _ in 0..coast_ticks {
             pump(&mut app, AppMsg::Tick);
         }
-        let before = app.screens.quake_easter_egg.camera_pose();
+        let before = app.screens.quake_camera_pose();
         for _ in 0..coast_ticks {
             pump(&mut app, AppMsg::Tick);
         }
-        let after = app.screens.quake_easter_egg.camera_pose();
+        let after = app.screens.quake_camera_pose();
         let drift = ((after.0 - before.0).powi(2) + (after.1 - before.1).powi(2)).sqrt();
         assert!(
             drift < 0.002,
@@ -9835,11 +9862,11 @@ mod tests {
         for _ in 0..coast_ticks {
             pump(&mut app, AppMsg::Tick);
         }
-        let before = app.screens.quake_easter_egg.camera_pose();
+        let before = app.screens.quake_camera_pose();
         for _ in 0..coast_ticks {
             pump(&mut app, AppMsg::Tick);
         }
-        let after = app.screens.quake_easter_egg.camera_pose();
+        let after = app.screens.quake_camera_pose();
         let drift = ((after.0 - before.0).powi(2) + (after.1 - before.1).powi(2)).sqrt();
         assert!(
             drift < 0.002,
@@ -10056,7 +10083,7 @@ mod tests {
         const WINDOWS: usize = 72;
         let tick_ms = app.tick_interval_ms().max(1);
         let ticks_per_window = ((100 + tick_ms / 2) / tick_ms).max(1) as usize;
-        let mut last = app.screens.quake_easter_egg.camera_pose();
+        let mut last = app.screens.quake_camera_pose();
         let mut frozen = 0;
         let mut run = 0;
         let mut longest = 0;
@@ -10064,7 +10091,7 @@ mod tests {
             for _ in 0..ticks_per_window {
                 pump(&mut app, AppMsg::Tick);
             }
-            let now = app.screens.quake_easter_egg.camera_pose();
+            let now = app.screens.quake_camera_pose();
             let moved = ((now.0 - last.0).powi(2) + (now.1 - last.1).powi(2)).sqrt();
             let raw_turn = (now.2 - last.2).abs();
             let turned = raw_turn.min(std::f32::consts::TAU - raw_turn);
@@ -10104,14 +10131,14 @@ mod tests {
         app.view(&mut frame);
         app.start_tour(quake_index, 1.0);
 
-        let before = app.screens.quake_easter_egg.camera_pose();
+        let before = app.screens.quake_camera_pose();
         // The step is 7.2s long; run enough ticks at the active frame rate to cover it.
         let tick_ms = app.tick_interval_ms().max(1);
         let ticks = (7200 / tick_ms).max(1) as usize;
         for _ in 0..ticks {
             pump(&mut app, AppMsg::Tick);
         }
-        let after = app.screens.quake_easter_egg.camera_pose();
+        let after = app.screens.quake_camera_pose();
         let moved = ((after.0 - before.0).powi(2) + (after.1 - before.1).powi(2)).sqrt();
         assert!(
             moved > 0.5,
@@ -10357,6 +10384,7 @@ mod tests {
             ScreenId::FileBrowser,
             ScreenId::VisualEffects,
             ScreenId::SnapshotPlayer,
+            ScreenId::QuakeEasterEgg,
         ];
 
         for screen in lazy_screens {
@@ -10391,6 +10419,7 @@ mod tests {
             ScreenId::FileBrowser,
             ScreenId::VisualEffects,
             ScreenId::SnapshotPlayer,
+            ScreenId::QuakeEasterEgg,
         ];
 
         for screen in screens {

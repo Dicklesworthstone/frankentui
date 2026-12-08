@@ -162,8 +162,8 @@ pub struct VisualEffectsScreen {
     fps_input: FpsInputState,
     /// Last mouse position for FPS-style mouse look.
     fps_last_mouse: Option<(u16, u16)>,
-    /// Whether the mouse moved while a button was held (distinguishes drag-look from click-to-fire).
-    fps_mouse_dragged: bool,
+    /// Cumulative mouse drag cells since button down (<= 2 still fires on left-click release).
+    fps_mouse_drag_dist: u32,
     /// Mouse sensitivity for FPS-style mouse look.
     fps_mouse_sensitivity: f32,
     /// Render mode for FPS effects (HalfBlock = crisp 2-pixel-per-cell color, Block, Braille).
@@ -174,8 +174,11 @@ pub struct VisualEffectsScreen {
     deterministic_tick_ms: u64,
 }
 
-/// Hold decay in ticks (~260ms at 60Hz) for terminals without KeyEventKind::Release.
-const FPS_HOLD_DECAY_TICKS: u8 = 16;
+/// Initial tap hold decay in ticks (~150ms at 60Hz) for crisp short steps on non-Kitty terminals.
+const FPS_TAP_DECAY_TICKS: u8 = 9;
+/// Extended repeat hold decay in ticks (~470ms at 60Hz) once `KeyEventKind::Repeat` arrives,
+/// bridging typical OS key-repeat delays smoothly without hitching.
+const FPS_REPEAT_DECAY_TICKS: u8 = 28;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct FpsInputState {
@@ -189,9 +192,9 @@ struct FpsInputState {
     pitch_down: bool,
     seen_key_release: bool,
     fwd_ttl: u8,
-    strafe_ttl: u8,
-    turn_ttl: u8,
-    pitch_ttl: u8,
+    back_ttl: u8,
+    left_ttl: u8,
+    right_ttl: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3040,27 +3043,32 @@ impl SpinLatticeState {
 }
 
 // =============================================================================
-// Doom E1M1 - First-person braille raycaster
+// Doom E1M1 - First-person BSP raycaster
 // =============================================================================
 
-const DOOM_MOVE_STEP: f32 = 0.95;
-const DOOM_STRAFE_STEP: f32 = 0.85;
-const DOOM_TURN_RATE: f32 = 0.065;
-const DOOM_PITCH_RATE: f32 = 0.045;
+const DOOM_TAP_TURN_STEP: f32 = 0.095;
+const DOOM_TAP_PITCH_STEP: f32 = 0.065;
+const DOOM_HELD_TURN_RATE: f32 = 0.055;
+const DOOM_HELD_PITCH_RATE: f32 = 0.038;
 
 /// Scale internal FPS framebuffer resolution smoothly by quality tier while
-/// always blitting at `stride = 1` so HalfBlock/Block/Braille render solidly
-/// with zero checkerboard holes.
+/// preserving viewport aspect ratio proportionally (no ultrawide horizontal stretch)
+/// and always blitting at `stride = 1` so HalfBlock/Block/Braille render solidly.
 fn fps_scaled_resolution(quality: FxQuality, width: u16, height: u16) -> Option<(u32, u32)> {
-    let (num, den, max_w, max_h) = match quality {
-        FxQuality::Full => (1u32, 1u32, 320u32, 200u32),
-        FxQuality::Reduced => (3, 4, 240, 150),
-        FxQuality::Minimal => (1, 2, 160, 100),
+    let (scale, max_w, max_h) = match quality {
+        FxQuality::Full => (1.0f32, 320.0f32, 200.0f32),
+        FxQuality::Reduced => (0.75f32, 240.0f32, 150.0f32),
+        FxQuality::Minimal => (0.50f32, 160.0f32, 100.0f32),
         FxQuality::Off => return None,
     };
-    let w = (u32::from(width) * num / den).clamp(32, max_w);
-    let h = (u32::from(height) * num / den).clamp(20, max_h);
-    Some((w, h))
+    let mut w = (f32::from(width) * scale).max(32.0);
+    let mut h = (f32::from(height) * scale).max(20.0);
+    // Clamp proportionally if either axis exceeds the quality budget so ultrawide
+    // terminals never distort aspect ratio.
+    let shrink = (max_w / w).min(max_h / h).min(1.0);
+    w = (w * shrink).round().max(32.0);
+    h = (h * shrink).round().max(20.0);
+    Some((w as u32, h as u32))
 }
 
 fn fps_pixel_aspect(mode: Mode) -> f32 {
@@ -3093,23 +3101,25 @@ impl Clone for DoomE1M1State {
 
 impl DoomE1M1State {
     fn look(&mut self, yaw: f32, pitch: f32) {
+        self.engine.engage_player_control();
         self.engine.look(yaw, pitch);
     }
 
     fn jump(&mut self) {
+        self.engine.engage_player_control();
         self.engine.jump();
     }
 
     fn fire(&mut self) {
+        self.engine.engage_player_control();
         self.engine.fire();
     }
 
-    fn move_forward(&mut self, amount: f32) {
-        self.engine.move_forward(amount);
-    }
-
-    fn strafe(&mut self, amount: f32) {
-        self.engine.strafe(amount);
+    fn set_wish_move(&mut self, forward: f32, strafe: f32) {
+        if forward.abs() > 0.01 || strafe.abs() > 0.01 {
+            self.engine.engage_player_control();
+        }
+        self.engine.set_wish_move(forward, strafe);
     }
 
     fn toggle_minimap(&mut self) {
@@ -3117,14 +3127,22 @@ impl DoomE1M1State {
     }
 
     fn toggle_noclip(&mut self) {
+        self.engine.engage_player_control();
         self.engine.toggle_noclip();
     }
 
     fn toggle_run(&mut self) {
+        self.engine.engage_player_control();
         self.engine.toggle_run();
     }
 
+    fn set_weapon(&mut self, weapon: u8) {
+        self.engine.engage_player_control();
+        self.engine.set_weapon(weapon);
+    }
+
     fn cycle_weapon(&mut self) {
+        self.engine.engage_player_control();
         let next = (self.engine.weapon + 1) % 3;
         self.engine.set_weapon(next);
     }
@@ -3133,15 +3151,24 @@ impl DoomE1M1State {
         self.engine.reset();
     }
 
-    fn update(&mut self) {
-        self.engine.update(1.0 / 60.0);
+    fn set_attract_mode(&mut self, enabled: bool) {
+        self.engine.set_attract_mode(enabled);
+    }
+
+    fn update_dt(&mut self, dt_secs: f64) {
+        self.engine.update(dt_secs);
     }
 
     fn hud_summary(&self, mode: Mode) -> String {
         let mode_label = match mode {
             Mode::HalfBlock => "HalfBlock",
-            Mode::Block => "Block",
+            Mode::Block => "Quadrant",
             Mode::Braille => "Braille",
+        };
+        let demo_tag = if self.engine.is_attract_mode() {
+            " DEMO(WASD/Click) │"
+        } else {
+            ""
         };
         let flags = match (self.engine.player.noclip, self.engine.player.running) {
             (true, true) => " NOCLIP RUN",
@@ -3150,7 +3177,7 @@ impl DoomE1M1State {
             (false, false) => "",
         };
         format!(
-            " DOOM E1M1 │ HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [F]Fire [E]Gun [Space]Jump [M]Map [R]Mode [[]/[]]FX",
+            " DOOM E1M1 │{demo_tag} HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [1-3/E]Gun [F]Fire [M]Map [B]Mode [R]Reset",
             self.engine.player.health,
             self.engine.player.armor,
             self.engine.weapon_name(),
@@ -3185,10 +3212,10 @@ impl DoomE1M1State {
 // Quake E1M1 - Real Quake-ported 3D engine wrapper
 // =============================================================================
 
-const QUAKE_MOVE_STEP: f32 = 0.45;
-const QUAKE_STRAFE_STEP: f32 = 0.40;
-const QUAKE_TURN_RATE: f32 = 0.06;
-const QUAKE_PITCH_RATE: f32 = 0.045;
+const QUAKE_TAP_TURN_STEP: f32 = 0.095;
+const QUAKE_TAP_PITCH_STEP: f32 = 0.065;
+const QUAKE_HELD_TURN_RATE: f32 = 0.055;
+const QUAKE_HELD_PITCH_RATE: f32 = 0.038;
 
 /// Quake E1M1 state wrapping the full face-based Quake engine.
 #[derive(Debug, Default)]
@@ -3204,23 +3231,30 @@ impl Clone for QuakeE1M1State {
 
 impl QuakeE1M1State {
     fn look(&mut self, yaw: f32, pitch: f32) {
+        self.engine.engage_player_control();
         self.engine.look(yaw, pitch);
     }
 
     fn jump(&mut self) {
+        self.engine.engage_player_control();
         self.engine.jump();
     }
 
     fn fire(&mut self) {
+        self.engine.engage_player_control();
         self.engine.fire();
     }
 
+    #[cfg(test)]
     fn move_forward(&mut self, amount: f32) {
         self.engine.move_forward(amount);
     }
 
-    fn strafe(&mut self, amount: f32) {
-        self.engine.strafe(amount);
+    fn set_wish_move(&mut self, forward: f32, strafe: f32) {
+        if forward.abs() > 0.01 || strafe.abs() > 0.01 {
+            self.engine.engage_player_control();
+        }
+        self.engine.set_wish_move(forward, strafe);
     }
 
     fn toggle_minimap(&mut self) {
@@ -3228,26 +3262,53 @@ impl QuakeE1M1State {
     }
 
     fn toggle_noclip(&mut self) {
+        self.engine.engage_player_control();
         self.engine.toggle_noclip();
     }
 
     fn toggle_run(&mut self) {
+        self.engine.engage_player_control();
         self.engine.toggle_run();
+    }
+
+    fn set_weapon(&mut self, weapon: u8) {
+        self.engine.engage_player_control();
+        self.engine.set_weapon(weapon);
+    }
+
+    fn cycle_weapon(&mut self) {
+        self.engine.engage_player_control();
+        let next = (self.engine.weapon + 1) % 3;
+        self.engine.set_weapon(next);
     }
 
     fn reset(&mut self) {
         self.engine.reset();
     }
 
+    fn set_attract_mode(&mut self, enabled: bool) {
+        self.engine.set_attract_mode(enabled);
+    }
+
+    #[cfg(test)]
     fn update(&mut self) {
         self.engine.update(1.0 / 60.0);
+    }
+
+    fn update_dt(&mut self, dt_secs: f64) {
+        self.engine.update(dt_secs);
     }
 
     fn hud_summary(&self, mode: Mode) -> String {
         let mode_label = match mode {
             Mode::HalfBlock => "HalfBlock",
-            Mode::Block => "Block",
+            Mode::Block => "Quadrant",
             Mode::Braille => "Braille",
+        };
+        let demo_tag = if self.engine.is_attract_mode() {
+            " DEMO(WASD/Click) │"
+        } else {
+            ""
         };
         let flags = match (self.engine.player.noclip, self.engine.player.running) {
             (true, true) => " NOCLIP RUN",
@@ -3256,13 +3317,13 @@ impl QuakeE1M1State {
             (false, false) => "",
         };
         format!(
-            " QUAKE E1M1 │ HP {:>3} │ ARM {:>3} │ SHELLS {:02} │ POS ({:.0},{:.0},{:.0}) │ {} │{flags} [F]Fire [Space]Jump [M]Map [R]Mode [[]/[]]FX",
+            " QUAKE E1M1 │{demo_tag} HP {:>3} │ ARM {:>3} │ {} ({:02}) │ KILLS {}/{} │ {} │{flags} [1-3/E]Gun [F]Fire [M]Map [B]Mode [R]Reset",
             self.engine.player.health,
             self.engine.player.armor,
+            self.engine.weapon_name(),
             self.engine.ammo,
-            self.engine.player.pos[0],
-            self.engine.player.pos[1],
-            self.engine.player.pos[2],
+            self.engine.kills,
+            self.engine.total_enemies,
             mode_label,
         )
     }
@@ -3944,8 +4005,8 @@ impl Default for VisualEffectsScreen {
             header_text_buf: RefCell::new(String::with_capacity(196)),
             fps_input: FpsInputState::default(),
             fps_last_mouse: None,
-            fps_mouse_dragged: false,
-            fps_mouse_sensitivity: 0.025,
+            fps_mouse_drag_dist: 0,
+            fps_mouse_sensitivity: 0.032,
             fps_render_mode: Mode::HalfBlock,
             deterministic_mode: false,
             deterministic_tick_ms: 0,
@@ -4037,7 +4098,11 @@ impl VisualEffectsScreen {
     {
         let mut guard = self.doom_e1m1.borrow_mut();
         if guard.is_none() {
-            *guard = Some(DoomE1M1State::default());
+            let mut state = DoomE1M1State::default();
+            if !self.deterministic_mode {
+                state.set_attract_mode(true);
+            }
+            *guard = Some(state);
         }
         f(guard.as_mut().expect("doom state should be initialized"))
     }
@@ -4048,7 +4113,11 @@ impl VisualEffectsScreen {
     {
         let mut guard = self.quake_e1m1.borrow_mut();
         if guard.is_none() {
-            *guard = Some(QuakeE1M1State::default());
+            let mut state = QuakeE1M1State::default();
+            if !self.deterministic_mode {
+                state.set_attract_mode(true);
+            }
+            *guard = Some(state);
         }
         f(guard.as_mut().expect("quake state should be initialized"))
     }
@@ -4068,6 +4137,10 @@ impl VisualEffectsScreen {
 
     fn is_fps_effect(&self) -> bool {
         matches!(self.effect, EffectType::DoomE1M1 | EffectType::QuakeE1M1)
+    }
+
+    pub(crate) fn is_fps_active(&self) -> bool {
+        matches!(self.demo_mode, DemoMode::Canvas) && self.is_fps_effect()
     }
 
     fn canvas_mode_for_effect(&self, _quality: FxQuality, _area_cells: usize) -> Mode {
@@ -4122,66 +4195,78 @@ impl VisualEffectsScreen {
 
     fn update_fps_input(&mut self, code: KeyCode, kind: KeyEventKind) {
         let is_down = matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat);
+        let decay = if matches!(kind, KeyEventKind::Repeat) {
+            FPS_REPEAT_DECAY_TICKS
+        } else {
+            FPS_TAP_DECAY_TICKS
+        };
         if matches!(kind, KeyEventKind::Release) {
             self.fps_input.seen_key_release = true;
         }
+        // On non-Kitty terminals (no Release events), turning/pitching applies a crisp
+        // discrete step directly on each Press/Repeat instead of latching for 16 ticks!
+        let discrete_look = !self.fps_input.seen_key_release || matches!(kind, KeyEventKind::Press);
+
         match code {
             KeyCode::Char('w' | 'W') | KeyCode::Up => {
                 self.fps_input.forward = is_down;
-                if is_down {
-                    self.fps_input.back = false;
-                    self.fps_input.fwd_ttl = FPS_HOLD_DECAY_TICKS;
-                }
+                self.fps_input.fwd_ttl = if is_down { decay } else { 0 };
             }
             KeyCode::Char('s' | 'S') | KeyCode::Down => {
                 self.fps_input.back = is_down;
-                if is_down {
-                    self.fps_input.forward = false;
-                    self.fps_input.fwd_ttl = FPS_HOLD_DECAY_TICKS;
-                }
+                self.fps_input.back_ttl = if is_down { decay } else { 0 };
             }
             KeyCode::Char('a' | 'A') => {
                 self.fps_input.strafe_left = is_down;
-                if is_down {
-                    self.fps_input.strafe_right = false;
-                    self.fps_input.strafe_ttl = FPS_HOLD_DECAY_TICKS;
-                }
+                self.fps_input.left_ttl = if is_down { decay } else { 0 };
             }
             KeyCode::Char('d' | 'D') => {
                 self.fps_input.strafe_right = is_down;
-                if is_down {
-                    self.fps_input.strafe_left = false;
-                    self.fps_input.strafe_ttl = FPS_HOLD_DECAY_TICKS;
-                }
+                self.fps_input.right_ttl = if is_down { decay } else { 0 };
             }
             KeyCode::Left | KeyCode::Char('j' | 'J' | ',') => {
                 self.fps_input.turn_left = is_down;
-                if is_down {
-                    self.fps_input.turn_right = false;
-                    self.fps_input.turn_ttl = FPS_HOLD_DECAY_TICKS;
+                if is_down && discrete_look {
+                    self.apply_fps_look_step(1.0, 0.0);
                 }
             }
             KeyCode::Right | KeyCode::Char('l' | 'L' | '.') => {
                 self.fps_input.turn_right = is_down;
-                if is_down {
-                    self.fps_input.turn_left = false;
-                    self.fps_input.turn_ttl = FPS_HOLD_DECAY_TICKS;
+                if is_down && discrete_look {
+                    self.apply_fps_look_step(-1.0, 0.0);
                 }
             }
             KeyCode::Char('i' | 'I') | KeyCode::PageUp => {
                 self.fps_input.pitch_up = is_down;
-                if is_down {
-                    self.fps_input.pitch_down = false;
-                    self.fps_input.pitch_ttl = FPS_HOLD_DECAY_TICKS;
+                if is_down && discrete_look {
+                    self.apply_fps_look_step(0.0, 1.0);
                 }
             }
             KeyCode::Char('k' | 'K') | KeyCode::PageDown => {
                 self.fps_input.pitch_down = is_down;
-                if is_down {
-                    self.fps_input.pitch_up = false;
-                    self.fps_input.pitch_ttl = FPS_HOLD_DECAY_TICKS;
+                if is_down && discrete_look {
+                    self.apply_fps_look_step(0.0, -1.0);
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn apply_fps_look_step(&mut self, turn_sign: f32, pitch_sign: f32) {
+        match self.effect {
+            EffectType::DoomE1M1 => self.with_doom_mut(|doom| {
+                doom.look(
+                    turn_sign * DOOM_TAP_TURN_STEP,
+                    pitch_sign * DOOM_TAP_PITCH_STEP,
+                );
+            }),
+            EffectType::QuakeE1M1 => self.with_quake_mut(|quake| {
+                // In quake/player.rs, negative pitch looks upward, positive pitch looks downward.
+                quake.look(
+                    turn_sign * QUAKE_TAP_TURN_STEP,
+                    -pitch_sign * QUAKE_TAP_PITCH_STEP,
+                );
+            }),
             _ => {}
         }
     }
@@ -4191,45 +4276,49 @@ impl VisualEffectsScreen {
             return;
         }
 
-        // On terminals that do not emit KeyEventKind::Release, expire latched
-        // movement axes cleanly after a short hold window so movement never sticks.
+        // On terminals that do not emit KeyEventKind::Release, expire each movement
+        // direction independently so counter-strafing stays crisp and never sticks.
         if !self.fps_input.seen_key_release {
-            if self.fps_input.fwd_ttl > 0 {
-                self.fps_input.fwd_ttl -= 1;
-                if self.fps_input.fwd_ttl == 0 {
-                    self.fps_input.forward = false;
-                    self.fps_input.back = false;
+            for (held, ttl) in [
+                (&mut self.fps_input.forward, &mut self.fps_input.fwd_ttl),
+                (&mut self.fps_input.back, &mut self.fps_input.back_ttl),
+                (
+                    &mut self.fps_input.strafe_left,
+                    &mut self.fps_input.left_ttl,
+                ),
+                (
+                    &mut self.fps_input.strafe_right,
+                    &mut self.fps_input.right_ttl,
+                ),
+            ] {
+                if *ttl > 0 {
+                    *ttl -= 1;
+                    if *ttl == 0 {
+                        *held = false;
+                    }
                 }
             }
-            if self.fps_input.strafe_ttl > 0 {
-                self.fps_input.strafe_ttl -= 1;
-                if self.fps_input.strafe_ttl == 0 {
-                    self.fps_input.strafe_left = false;
-                    self.fps_input.strafe_right = false;
-                }
-            }
-            if self.fps_input.turn_ttl > 0 {
-                self.fps_input.turn_ttl -= 1;
-                if self.fps_input.turn_ttl == 0 {
-                    self.fps_input.turn_left = false;
-                    self.fps_input.turn_right = false;
-                }
-            }
-            if self.fps_input.pitch_ttl > 0 {
-                self.fps_input.pitch_ttl -= 1;
-                if self.fps_input.pitch_ttl == 0 {
-                    self.fps_input.pitch_up = false;
-                    self.fps_input.pitch_down = false;
-                }
-            }
+            // Non-Kitty look is applied discretely on Press/Repeat, never latched across ticks.
+            self.fps_input.turn_left = false;
+            self.fps_input.turn_right = false;
+            self.fps_input.pitch_up = false;
+            self.fps_input.pitch_down = false;
         }
 
         let mut forward = (self.fps_input.forward as i8 - self.fps_input.back as i8) as f32;
         let mut strafe =
             (self.fps_input.strafe_right as i8 - self.fps_input.strafe_left as i8) as f32;
         // Counter-clockwise yaw: +turn_left increases yaw, +turn_right decreases yaw.
-        let turn = (self.fps_input.turn_left as i8 - self.fps_input.turn_right as i8) as f32;
-        let pitch = (self.fps_input.pitch_up as i8 - self.fps_input.pitch_down as i8) as f32;
+        let turn = if self.fps_input.seen_key_release {
+            (self.fps_input.turn_left as i8 - self.fps_input.turn_right as i8) as f32
+        } else {
+            0.0
+        };
+        let pitch = if self.fps_input.seen_key_release {
+            (self.fps_input.pitch_up as i8 - self.fps_input.pitch_down as i8) as f32
+        } else {
+            0.0
+        };
 
         let mag = (forward * forward + strafe * strafe).sqrt();
         if mag > 1.0 {
@@ -4240,28 +4329,18 @@ impl VisualEffectsScreen {
         match self.effect {
             EffectType::DoomE1M1 => {
                 self.with_doom_mut(|doom| {
-                    if forward != 0.0 {
-                        doom.move_forward(forward * DOOM_MOVE_STEP);
-                    }
-                    if strafe != 0.0 {
-                        doom.strafe(strafe * DOOM_STRAFE_STEP);
-                    }
+                    doom.set_wish_move(forward, strafe);
                     if turn != 0.0 || pitch != 0.0 {
-                        doom.look(turn * DOOM_TURN_RATE, pitch * DOOM_PITCH_RATE);
+                        doom.look(turn * DOOM_HELD_TURN_RATE, pitch * DOOM_HELD_PITCH_RATE);
                     }
                 });
             }
             EffectType::QuakeE1M1 => {
                 self.with_quake_mut(|quake| {
-                    if forward != 0.0 {
-                        quake.move_forward(forward * QUAKE_MOVE_STEP);
-                    }
-                    if strafe != 0.0 {
-                        quake.strafe(strafe * QUAKE_STRAFE_STEP);
-                    }
+                    quake.set_wish_move(forward, strafe);
                     if turn != 0.0 || pitch != 0.0 {
                         // In quake/player.rs, +pitch tilts forward.z downward, so negate pitch_up.
-                        quake.look(turn * QUAKE_TURN_RATE, -pitch * QUAKE_PITCH_RATE);
+                        quake.look(turn * QUAKE_HELD_TURN_RATE, -pitch * QUAKE_HELD_PITCH_RATE);
                     }
                 });
             }
@@ -4271,7 +4350,24 @@ impl VisualEffectsScreen {
 
     fn handle_fps_key(&mut self, code: KeyCode, kind: KeyEventKind) {
         self.update_fps_input(code, kind);
-        if !matches!(kind, KeyEventKind::Press) {
+        let is_press = matches!(kind, KeyEventKind::Press);
+        let is_repeat = matches!(kind, KeyEventKind::Repeat);
+        if !(is_press || is_repeat) {
+            return;
+        }
+
+        // Allow holding F/Enter to auto-fire rapid weapons (Chaingun / Nailgun)
+        // rate-limited by each engine's internal weapon cooldown.
+        if matches!(code, KeyCode::Char('f' | 'F') | KeyCode::Enter) {
+            match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
+                _ => {}
+            }
+            return;
+        }
+
+        if !is_press {
             return;
         }
 
@@ -4281,22 +4377,32 @@ impl VisualEffectsScreen {
                 EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.jump()),
                 _ => {}
             },
-            KeyCode::Char('f' | 'F') | KeyCode::Enter => match self.effect {
-                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
-                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
+            KeyCode::Char('1') => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.set_weapon(0)),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.set_weapon(0)),
                 _ => {}
             },
-            KeyCode::Char('e' | 'E') => {
-                if self.effect == EffectType::DoomE1M1 {
-                    self.with_doom_mut(|doom| doom.cycle_weapon());
-                }
-            }
+            KeyCode::Char('2') => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.set_weapon(1)),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.set_weapon(1)),
+                _ => {}
+            },
+            KeyCode::Char('3') => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.set_weapon(2)),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.set_weapon(2)),
+                _ => {}
+            },
+            KeyCode::Char('e' | 'E') => match self.effect {
+                EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.cycle_weapon()),
+                EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.cycle_weapon()),
+                _ => {}
+            },
             KeyCode::Char('m' | 'M') => match self.effect {
                 EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.toggle_minimap()),
                 EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.toggle_minimap()),
                 _ => {}
             },
-            KeyCode::Char('g' | 'G') => match self.effect {
+            KeyCode::Char('r' | 'R' | 'g' | 'G') => match self.effect {
                 EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.reset()),
                 EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.reset()),
                 _ => {}
@@ -4319,8 +4425,9 @@ impl VisualEffectsScreen {
                 let effect = self.effect.next();
                 self.switch_effect(effect);
             }
-            KeyCode::Char('r' | 'R') => {
-                // Cycle through crisp HalfBlock, chunky Block, and high-density Braille.
+            KeyCode::Char('b' | 'B') => {
+                // Unified across Doom, Quake VFX, and Quake Easter Egg:
+                // cycle HalfBlock -> 2x2 Quadrant Block -> Braille.
                 self.fps_render_mode = match self.fps_render_mode {
                     Mode::HalfBlock => Mode::Block,
                     Mode::Block => Mode::Braille,
@@ -4335,21 +4442,24 @@ impl VisualEffectsScreen {
         match kind {
             MouseEventKind::Down(MouseButton::Left | MouseButton::Right) => {
                 self.fps_last_mouse = Some((x, y));
-                self.fps_mouse_dragged = false;
+                self.fps_mouse_drag_dist = 0;
             }
-            MouseEventKind::Moved | MouseEventKind::Drag(_) => {
+            // Only drag-look turns the camera (never bare hover MouseEventKind::Moved!).
+            MouseEventKind::Drag(_) => {
                 if let Some((lx, ly)) = self.fps_last_mouse {
                     let dx = i32::from(x) - i32::from(lx);
                     let dy = i32::from(y) - i32::from(ly);
                     if dx != 0 || dy != 0 {
-                        self.fps_mouse_dragged = true;
+                        self.fps_mouse_drag_dist = self
+                            .fps_mouse_drag_dist
+                            .saturating_add(dx.unsigned_abs() + dy.unsigned_abs());
                         // Drag right turns right (-yaw). Drag down looks down:
                         // Doom (+pitch = up) => -pitch_delta; Quake (+pitch = down) => +pitch_delta.
                         let yaw_delta = -(dx as f32) * self.fps_mouse_sensitivity;
                         let pitch_mag = dy as f32 * self.fps_mouse_sensitivity * 0.75;
                         match self.effect {
                             EffectType::DoomE1M1 => {
-                                self.with_doom_mut(|doom| doom.look(yaw_delta, -pitch_mag))
+                                self.with_doom_mut(|doom| doom.look(yaw_delta, -pitch_mag));
                             }
                             EffectType::QuakeE1M1 => {
                                 self.with_quake_mut(|quake| quake.look(yaw_delta, pitch_mag));
@@ -4361,7 +4471,7 @@ impl VisualEffectsScreen {
                 self.fps_last_mouse = Some((x, y));
             }
             MouseEventKind::Up(btn) => {
-                if btn == MouseButton::Left && !self.fps_mouse_dragged {
+                if btn == MouseButton::Left && self.fps_mouse_drag_dist <= 2 {
                     match self.effect {
                         EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.fire()),
                         EffectType::QuakeE1M1 => self.with_quake_mut(|quake| quake.fire()),
@@ -4369,7 +4479,7 @@ impl VisualEffectsScreen {
                     }
                 }
                 self.fps_last_mouse = None;
-                self.fps_mouse_dragged = false;
+                self.fps_mouse_drag_dist = 0;
             }
             MouseEventKind::ScrollUp => match self.effect {
                 EffectType::DoomE1M1 => self.with_doom_mut(|doom| doom.look(0.0, 0.06)),
@@ -4793,13 +4903,15 @@ impl Screen for VisualEffectsScreen {
 
         if let Event::Key(KeyEvent { code, kind, .. }) = event {
             if matches!(kind, KeyEventKind::Press) {
-                // 't' toggles between Canvas and TextEffects modes
-                if matches!(code, KeyCode::Char('t')) {
+                // 't' toggles between Canvas and TextEffects modes (disabled during active
+                // Doom/Quake FPS gameplay so stray typing never kicks you out mid-game).
+                if matches!(code, KeyCode::Char('t')) && !self.is_fps_active() {
                     self.demo_mode = match self.demo_mode {
                         DemoMode::Canvas => DemoMode::TextEffects,
                         DemoMode::TextEffects => DemoMode::Canvas,
                     };
                     self.fps_last_mouse = None;
+                    self.fps_mouse_drag_dist = 0;
                     self.fps_input = FpsInputState::default();
                     return Cmd::None;
                 }
@@ -4810,6 +4922,7 @@ impl Screen for VisualEffectsScreen {
                 {
                     self.demo_mode = DemoMode::Canvas;
                     self.fps_last_mouse = None;
+                    self.fps_mouse_drag_dist = 0;
                     self.fps_input = FpsInputState::default();
                     return Cmd::None;
                 }
@@ -4977,22 +5090,26 @@ impl Screen for VisualEffectsScreen {
         header_text.push_str(self.effect.name());
 
         if self.is_fps_effect() {
-            header_text.push_str(
-                " │ WASD move │ ←/→/Mouse look │ Space jump │ F/Click fire │ [m] Map │ [r] Mode │ [[]/[]] Switch │ [t] Text FX",
+            header_text
+                .push_str(" │ WASD │ ←/→/Drag │ Space Jump │ F/Click Fire │ 1-3 Gun │ [ / ] FX");
+            let _ = write!(
+                &mut *header_text,
+                " │ {:.0} FPS ({:.1}ms)",
+                self.fps,
+                self.avg_frame_time_us / 1000.0
             );
         } else {
             header_text.push_str(" │ ←/→ Switch │ [t] Text FX");
             header_text.push_str(space_hint);
+            let _ = write!(
+                &mut *header_text,
+                " │ {:.1} FPS │ {:.1}ms avg │ {:.1}/{:.1}ms",
+                self.fps,
+                self.avg_frame_time_us / 1000.0,
+                self.min_frame_time_us / 1000.0,
+                self.max_frame_time_us / 1000.0
+            );
         }
-
-        let _ = write!(
-            &mut *header_text,
-            " │ {:.1} FPS │ {:.1}ms avg │ {:.1}/{:.1}ms",
-            self.fps,
-            self.avg_frame_time_us / 1000.0,
-            self.min_frame_time_us / 1000.0,
-            self.max_frame_time_us / 1000.0
-        );
 
         let header = Paragraph::new(header_text.as_str())
             .style(Style::new().bold().fg(PackedRgba::rgb(200, 200, 255)));
@@ -5424,12 +5541,14 @@ impl Screen for VisualEffectsScreen {
             }
             EffectType::DoomE1M1 => {
                 if update_this_frame {
-                    self.with_doom_mut(|doom| doom.update());
+                    let fps_dt = (1.0 / 60.0) * update_stride.max(1) as f64;
+                    self.with_doom_mut(|doom| doom.update_dt(fps_dt));
                 }
             }
             EffectType::QuakeE1M1 => {
                 if update_this_frame {
-                    self.with_quake_mut(|quake| quake.update());
+                    let fps_dt = (1.0 / 60.0) * update_stride.max(1) as f64;
+                    self.with_quake_mut(|quake| quake.update_dt(fps_dt));
                 }
             }
             EffectType::Metaballs | EffectType::Plasma => {}
@@ -5470,28 +5589,24 @@ impl Screen for VisualEffectsScreen {
                             action: "Fire weapon",
                         },
                         HelpEntry {
-                            key: "e",
-                            action: "Cycle Doom weapon",
+                            key: "1-3 / e",
+                            action: "Switch / cycle weapon",
                         },
                         HelpEntry {
                             key: "m",
                             action: "Toggle minimap",
                         },
                         HelpEntry {
-                            key: "r",
+                            key: "b",
                             action: "Cycle render mode",
                         },
                         HelpEntry {
-                            key: "g / n / x",
+                            key: "r / n / x",
                             action: "Reset / noclip / run",
                         },
                         HelpEntry {
                             key: "[ / ]",
                             action: "Switch effect",
-                        },
-                        HelpEntry {
-                            key: "t",
-                            action: "Text Effects mode",
                         },
                     ]
                 } else {
@@ -5553,13 +5668,18 @@ impl Screen for VisualEffectsScreen {
                 self.is_fps_effect()
                     && matches!(
                         key,
-                        'a' | 'A'
+                        '0'..='9'
+                            | 'a'
+                            | 'A'
+                            | 'b'
+                            | 'B'
                             | 'e'
                             | 'E'
                             | 'f'
                             | 'F'
                             | 'g'
                             | 'G'
+                            | 'H'
                             | 'i'
                             | 'I'
                             | 'j'
@@ -5574,6 +5694,7 @@ impl Screen for VisualEffectsScreen {
                             | 'N'
                             | 'r'
                             | 'R'
+                            | 't'
                             | 'x'
                             | 'X'
                     )
@@ -6020,12 +6141,98 @@ mod tests {
         };
         assert!(screen.consumes_key('a'));
         assert!(screen.consumes_key('A'));
+        assert!(screen.consumes_key('1'));
+        assert!(screen.consumes_key('H'));
+        assert!(screen.consumes_key('L'));
+
+        screen.effect = EffectType::Plasma;
+        assert!(!screen.consumes_key('a'));
         assert!(!screen.consumes_key('1'));
 
         screen.demo_mode = DemoMode::TextEffects;
         assert!(!screen.consumes_key('A'));
         assert!(!screen.consumes_key('a'));
         assert!(screen.consumes_key('1'));
+    }
+
+    #[test]
+    fn fps_controls_prevent_whip_turns_hover_hijack_and_unify_weapons() {
+        for effect in [EffectType::DoomE1M1, EffectType::QuakeE1M1] {
+            let mut screen = VisualEffectsScreen {
+                effect,
+                deterministic_mode: true,
+                ..Default::default()
+            };
+
+            // Hovering the mouse (Moved) must NEVER turn the camera.
+            let yaw_before = match effect {
+                EffectType::DoomE1M1 => screen.with_doom_mut(|d| d.engine.player.angle),
+                EffectType::QuakeE1M1 => screen.with_quake_mut(|q| q.engine.player.yaw),
+                _ => 0.0,
+            };
+            let _ = screen.update(&Event::Mouse(ftui_core::event::MouseEvent::new(
+                MouseEventKind::Moved,
+                40,
+                12,
+            )));
+            let _ = screen.update(&Event::Mouse(ftui_core::event::MouseEvent::new(
+                MouseEventKind::Moved,
+                80,
+                12,
+            )));
+            let yaw_after_hover = match effect {
+                EffectType::DoomE1M1 => screen.with_doom_mut(|d| d.engine.player.angle),
+                EffectType::QuakeE1M1 => screen.with_quake_mut(|q| q.engine.player.yaw),
+                _ => 0.0,
+            };
+            assert!(
+                (yaw_after_hover - yaw_before).abs() < 1e-5,
+                "{effect:?} hover Moved must not turn camera"
+            );
+
+            // Single tap Right must turn a crisp ~5.4° step (NOT a 55° whip-turn across 16 ticks!).
+            let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Right)));
+            for t in 1..=20 {
+                screen.tick(t);
+            }
+            let yaw_after_tap = match effect {
+                EffectType::DoomE1M1 => screen.with_doom_mut(|d| d.engine.player.angle),
+                EffectType::QuakeE1M1 => screen.with_quake_mut(|q| q.engine.player.yaw),
+                _ => 0.0,
+            };
+            let mut delta = (yaw_after_tap - yaw_before).abs();
+            if delta > std::f32::consts::PI {
+                delta = std::f32::consts::TAU - delta;
+            }
+            assert!(
+                delta > 0.05 && delta < 0.20,
+                "{effect:?} single Right tap should turn ~0.095 rad, got {delta:.3} rad"
+            );
+
+            // Keys 1/2/3 switch weapons in BOTH Doom and Quake; 'b' cycles render mode; 't' stays in Canvas.
+            let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('3'))));
+            let weapon = match effect {
+                EffectType::DoomE1M1 => screen.with_doom_mut(|d| d.engine.weapon),
+                EffectType::QuakeE1M1 => screen.with_quake_mut(|q| q.engine.weapon),
+                _ => 0,
+            };
+            assert_eq!(weapon, 2, "{effect:?} key '3' should select weapon slot 2");
+
+            let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('b'))));
+            assert_eq!(screen.fps_render_mode, Mode::Block);
+
+            let _ = screen.update(&Event::Key(KeyEvent::new(KeyCode::Char('t'))));
+            assert_eq!(
+                screen.demo_mode,
+                DemoMode::Canvas,
+                "{effect:?} stray 't' must not kick player into TextEffects"
+            );
+        }
+
+        // Proportional ultrawide viewport clamping preserves aspect ratio.
+        let (w, h) = fps_scaled_resolution(FxQuality::Full, 480, 120).expect("valid");
+        assert_eq!(w, 320);
+        assert_eq!(h, 80);
     }
 
     #[test]
