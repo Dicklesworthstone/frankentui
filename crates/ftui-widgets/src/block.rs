@@ -366,6 +366,35 @@ impl<'a> Block<'a> {
         self.render(area, frame);
         children(inner, frame);
     }
+
+    /// Render this block into `area` and invoke `children` with `self.inner(area)`
+    /// inside an accessibility scope whose `Group` node uses an explicit `node_id`
+    /// (for example a [`crate::FocusId`] owned by [`crate::FocusManager`]).
+    pub fn render_with_a11y_id<F>(&self, area: Rect, frame: &mut Frame, node_id: u64, children: F)
+    where
+        F: FnOnce(Rect, &mut Frame),
+    {
+        let inner = self.inner(area);
+        if !area.is_empty() && frame.a11y_enabled() {
+            crate::render_block_without_a11y(self, area, frame);
+            let mut nodes = ftui_a11y::Accessible::accessibility_nodes(self, area);
+            let mut container = nodes.pop().unwrap_or_else(|| {
+                ftui_a11y::node::A11yNodeInfo::new(node_id, ftui_a11y::node::A11yRole::Group, area)
+            });
+            container.id = node_id;
+            frame.with_a11y_scope(container, |frame| children(inner, frame));
+            return;
+        }
+        self.render(area, frame);
+        children(inner, frame);
+    }
+
+    /// Render this block's visual borders/title/background without emitting an
+    /// accessibility node (for callers that already wrap the area in an explicit
+    /// semantic container scope).
+    pub fn render_visual_only(&self, area: Rect, frame: &mut Frame) {
+        crate::render_block_without_a11y(self, area, frame);
+    }
 }
 
 impl Widget for Block<'_> {

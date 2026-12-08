@@ -22,6 +22,7 @@ use ftui_core::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, Mous
 use ftui_core::geometry::Rect;
 use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
+use ftui_text::display_width;
 
 /// A classified JSON token for rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -666,9 +667,52 @@ impl JsonView {
         is_cursor: bool,
         styling: bool,
     ) {
-        let max_x = area.right();
-        let mut x = area.x;
-        for token in tokens {
+        let rtl = frame.text_direction.is_rtl();
+        let (start_x, max_x, content_tokens) = if rtl {
+            // In RTL mode, anchor structural indentation to the right margin and
+            // right-align the formatted JSON line within the remaining span so
+            // nested levels step inward from the right edge while preserving
+            // readable JSON token order.
+            let mut leading_indent_w = 0usize;
+            let mut first_non_ws = 0usize;
+            for (idx, token) in tokens.iter().enumerate() {
+                match token {
+                    JsonToken::Whitespace(s) => {
+                        leading_indent_w = leading_indent_w.saturating_add(display_width(s));
+                        first_non_ws = idx + 1;
+                    }
+                    JsonToken::Newline => {
+                        first_non_ws = idx + 1;
+                    }
+                    _ => break,
+                }
+            }
+            let slice = &tokens[first_non_ws..];
+            let content_w: usize = slice
+                .iter()
+                .map(|token| match token {
+                    JsonToken::Key(s)
+                    | JsonToken::StringVal(s)
+                    | JsonToken::Number(s)
+                    | JsonToken::Literal(s)
+                    | JsonToken::Punctuation(s)
+                    | JsonToken::Whitespace(s)
+                    | JsonToken::Error(s) => display_width(s),
+                    JsonToken::Newline => 0,
+                })
+                .sum();
+            let indent_u16 = u16::try_from(leading_indent_w).unwrap_or(u16::MAX);
+            let content_right = area.right().saturating_sub(indent_u16).max(area.x);
+            let avail = usize::from(content_right.saturating_sub(area.x));
+            let content_w_u16 = u16::try_from(content_w.min(avail)).unwrap_or(u16::MAX);
+            let x = content_right.saturating_sub(content_w_u16);
+            (x, content_right, slice)
+        } else {
+            (area.x, area.right(), tokens)
+        };
+
+        let mut x = start_x;
+        for token in content_tokens {
             let (text, style) = match token {
                 JsonToken::Key(s) => (s.as_str(), self.key_style),
                 JsonToken::StringVal(s) => (s.as_str(), self.string_style),
@@ -874,7 +918,6 @@ impl Widget for JsonView {
             return;
         }
         let lines = self.formatted_lines();
-        let max_x = area.right();
 
         for (row_idx, tokens) in lines.iter().enumerate() {
             if row_idx >= area.height as usize {
@@ -882,26 +925,7 @@ impl Widget for JsonView {
             }
 
             let y = area.y.saturating_add(row_idx as u16);
-            let mut x = area.x;
-
-            for token in tokens {
-                let (text, style) = match token {
-                    JsonToken::Key(s) => (s.as_str(), self.key_style),
-                    JsonToken::StringVal(s) => (s.as_str(), self.string_style),
-                    JsonToken::Number(s) => (s.as_str(), self.number_style),
-                    JsonToken::Literal(s) => (s.as_str(), self.literal_style),
-                    JsonToken::Punctuation(s) => (s.as_str(), self.punct_style),
-                    JsonToken::Whitespace(s) => (s.as_str(), Style::default()),
-                    JsonToken::Error(s) => (s.as_str(), self.error_style),
-                    JsonToken::Newline => continue,
-                };
-
-                if deg.apply_styling() {
-                    x = draw_text_span(frame, x, y, text, style, max_x);
-                } else {
-                    x = draw_text_span(frame, x, y, text, Style::default(), max_x);
-                }
-            }
+            self.draw_line(frame, area, y, tokens, false, deg.apply_styling());
             if let Some(id) = self.hit_id {
                 frame.register_hit(
                     Rect::new(area.x, y, area.width, 1),
@@ -2148,5 +2172,71 @@ mod tests {
             bg,
             "cursor highlight must not leak past scissor"
         );
+    }
+
+    #[test]
+    fn rtl_anchors_indentation_to_right_edge_for_widget_and_stateful() {
+        let view = JsonView::new(r#"{"a": 1}"#).with_hit_id(HitId::new(88));
+        let area = Rect::new(0, 0, 20, 4);
+        let mut pool = ftui_render::grapheme_pool::GraphemePool::new();
+
+        // Stateless Widget::render in RTL:
+        // Row 0: `{` at column 19
+        // Row 1: `"a": 1` (width 6) indented 2 cells inward from right -> cols 12..18
+        // Row 2: `}` at column 19
+        let mut frame = Frame::with_hit_grid(20, 4, &mut pool);
+        frame.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        Widget::render(&view, area, &mut frame);
+
+        assert_eq!(
+            frame.buffer.get(19, 0).unwrap().content.as_char(),
+            Some('{')
+        );
+        let row1: String = (0..20)
+            .map(|x| {
+                frame
+                    .buffer
+                    .get(x, 1)
+                    .unwrap()
+                    .content
+                    .as_char()
+                    .unwrap_or(' ')
+            })
+            .collect();
+        assert_eq!(&row1[12..18], "\"a\": 1", "RTL row1={row1:?}");
+        assert_eq!(&row1[18..20], "  ", "RTL indent must sit at right margin");
+        assert_eq!(
+            frame.buffer.get(19, 2).unwrap().content.as_char(),
+            Some('}')
+        );
+        assert_eq!(
+            frame.hit_test(14, 1),
+            Some((HitId::new(88), HitRegion::Content, 1))
+        );
+
+        // StatefulWidget::render in RTL matches and preserves full-row cursor highlight.
+        let cursor_bg = PackedRgba::rgb(20, 40, 60);
+        let stateful_view =
+            JsonView::new(r#"{"a": 1}"#).with_cursor_style(Style::new().bg(cursor_bg));
+        let mut state = JsonViewState::new();
+        state.cursor_line = 1;
+        let mut sframe = Frame::new(20, 4, &mut pool);
+        sframe.set_text_direction(ftui_render::frame::TextDirection::Rtl);
+        StatefulWidget::render(&stateful_view, area, &mut sframe, &mut state);
+
+        assert_eq!(
+            sframe.buffer.get(19, 0).unwrap().content.as_char(),
+            Some('{')
+        );
+        assert_eq!(
+            sframe.buffer.get(12, 1).unwrap().content.as_char(),
+            Some('"')
+        );
+        assert_eq!(
+            sframe.buffer.get(17, 1).unwrap().content.as_char(),
+            Some('1')
+        );
+        assert_eq!(sframe.buffer.get(0, 1).unwrap().bg, cursor_bg);
+        assert_eq!(sframe.buffer.get(19, 1).unwrap().bg, cursor_bg);
     }
 }

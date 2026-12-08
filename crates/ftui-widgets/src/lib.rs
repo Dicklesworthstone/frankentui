@@ -296,7 +296,7 @@ pub use log_viewer::{LogViewer, LogViewerState, LogWrapMode, SearchConfig, Searc
 pub use paginator::{Paginator, PaginatorMode};
 pub use panel::Panel;
 pub use sparkline::{Sparkline, SparklineMarkers};
-pub use status_line::{StatusItem, StatusLine};
+pub use status_line::{StatusItem, StatusLine, StatusSection};
 pub use table::{ColumnSpec, Row, Table, TableState, Truncate};
 pub use tabs::{Tab, Tabs, TabsState};
 pub use virtualized::{
@@ -417,6 +417,91 @@ pub(crate) fn render_block_without_a11y(block: &block::Block<'_>, area: Rect, fr
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);
     }
+}
+
+/// Render a [`ftui_layout::PaneTree`] inside a semantic accessibility container,
+/// scoping every visible leaf pane under its own `A11yRole::Group` node.
+///
+/// When accessibility is enabled on `frame`, this opens an outer `Group` node
+/// for `workspace_area` (labelled by `workspace_title`) and invokes `render_leaf`
+/// for each visible [`ftui_layout::PaneNodeKind::Leaf`] inside a child `Group`
+/// scope carrying the leaf's `surface_key`, `selected` state, and `focused`
+/// state (`active_pane == Some(pane_id)`). When accessibility is disabled, it
+/// invokes `render_leaf` directly with zero extra overhead.
+#[allow(clippy::too_many_arguments)]
+pub fn render_pane_workspace_scoped<F>(
+    tree: &ftui_layout::PaneTree,
+    layout: &ftui_layout::PaneLayout,
+    workspace_area: Rect,
+    workspace_title: &str,
+    selected_panes: &std::collections::BTreeSet<ftui_layout::PaneId>,
+    active_pane: Option<ftui_layout::PaneId>,
+    frame: &mut Frame,
+    mut render_leaf: F,
+) where
+    F: FnMut(ftui_layout::PaneId, &ftui_layout::PaneLeaf, Rect, &mut Frame),
+{
+    let render_leaves = |frame: &mut Frame, render_leaf: &mut F, base_id: u64| {
+        for node in tree.nodes() {
+            let ftui_layout::PaneNodeKind::Leaf(leaf) = &node.kind else {
+                continue;
+            };
+            let Some(rect) = layout.rect(node.id) else {
+                continue;
+            };
+            if rect.is_empty() {
+                continue;
+            }
+            if frame.a11y_enabled() {
+                let leaf_id = base_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (node.id.get().wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let mut leaf_node = ftui_a11y::node::A11yNodeInfo::new(
+                    leaf_id,
+                    ftui_a11y::node::A11yRole::Group,
+                    rect,
+                )
+                .with_name(format!("Pane {} {}", node.id.get(), leaf.surface_key))
+                .with_description(format!("{}x{}", rect.width, rect.height));
+                leaf_node.state.selected = selected_panes.contains(&node.id);
+                leaf_node.state.focused = active_pane == Some(node.id);
+                frame.with_a11y_scope(leaf_node, |frame| {
+                    render_leaf(node.id, leaf, rect, frame);
+                });
+                continue;
+            }
+            render_leaf(node.id, leaf, rect, frame);
+        }
+    };
+
+    if frame.a11y_enabled() && !workspace_area.is_empty() {
+        let base_id = ftui_a11y::node::A11yNodeInfo::stable_id_for(
+            ftui_a11y::node::A11yRole::Group,
+            workspace_area,
+        );
+        let leaf_count = tree
+            .nodes()
+            .filter(|node| {
+                matches!(node.kind, ftui_layout::PaneNodeKind::Leaf(_))
+                    && layout.rect(node.id).is_some_and(|r| !r.is_empty())
+            })
+            .count();
+        let mut workspace = ftui_a11y::node::A11yNodeInfo::new(
+            base_id,
+            ftui_a11y::node::A11yRole::Group,
+            workspace_area,
+        )
+        .with_description(format!("{leaf_count} panes"));
+        let trimmed = workspace_title.trim();
+        if !trimmed.is_empty() {
+            workspace = workspace.with_name(trimmed);
+        }
+        frame.with_a11y_scope(workspace, |frame| {
+            render_leaves(frame, &mut render_leaf, base_id);
+        });
+        return;
+    }
+
+    render_leaves(frame, &mut render_leaf, 0);
 }
 
 /// Generate a deterministic accessibility node ID from a widget's bounding rect.

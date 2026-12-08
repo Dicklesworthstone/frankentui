@@ -3,11 +3,13 @@
 //! Cached widget wrapper with manual invalidation and optional cache keys.
 
 use crate::{StatefulWidget, Widget};
+use ftui_a11y::node::A11yNodeInfo;
+use ftui_a11y::tree::A11yTreeBuilder;
 use ftui_core::geometry::Rect;
 use ftui_render::budget::DegradationLevel;
 use ftui_render::buffer::Buffer;
 use ftui_render::cell::{Cell, GraphemeId};
-use ftui_render::frame::{Frame, TextDirection};
+use ftui_render::frame::{Frame, HitGrid, TextDirection};
 use ftui_render::grapheme_pool::GraphemePool;
 use ftui_render::link_registry::LinkRegistry;
 use std::collections::hash_map::DefaultHasher;
@@ -61,7 +63,7 @@ pub struct CachedWidget<W, K = NoCacheKey> {
     key: K,
 }
 
-/// Internal cached buffer.
+/// Internal cached buffer plus captured Frame side-channels.
 #[derive(Debug, Clone)]
 struct CachedBuffer {
     buffer: Buffer,
@@ -71,13 +73,29 @@ struct CachedBuffer {
     /// Local OSC 8 hyperlink URLs referenced by `buffer` so cache hits
     /// re-register and remap link IDs onto the live `Frame::links`.
     links: Vec<(u32, String)>,
+    /// Local hit grid captured when hit testing was enabled on the frame.
+    hit_grid: Option<HitGrid>,
+    /// Local accessibility nodes in document push order captured when a11y was enabled.
+    a11y_nodes: Vec<A11yNodeInfo>,
+    /// Explicit a11y focus target set inside the cached widget, if any.
+    a11y_explicit_focus: Option<Option<u64>>,
+    /// Local cursor position set by the cached widget, if any.
+    cursor_position: Option<(u16, u16)>,
+    /// Explicit cursor visibility override when the widget toggled cursor visibility.
+    cursor_visible: Option<bool>,
 }
 
 impl CachedBuffer {
+    #[allow(clippy::too_many_arguments)]
     fn from_parts(
         buffer: Buffer,
         pool: &GraphemePool,
         link_registry: Option<&LinkRegistry>,
+        hit_grid: Option<HitGrid>,
+        a11y_nodes: Vec<A11yNodeInfo>,
+        a11y_explicit_focus: Option<Option<u64>>,
+        cursor_position: Option<(u16, u16)>,
+        cursor_visible: Option<bool>,
     ) -> Self {
         let mut graphemes: Vec<(GraphemeId, String)> = Vec::new();
         let mut links: Vec<(u32, String)> = Vec::new();
@@ -100,6 +118,11 @@ impl CachedBuffer {
             buffer,
             graphemes,
             links,
+            hit_grid,
+            a11y_nodes,
+            a11y_explicit_focus,
+            cursor_position,
+            cursor_visible,
         }
     }
 
@@ -120,6 +143,8 @@ pub struct CachedWidgetState {
     last_degradation: Option<DegradationLevel>,
     last_text_direction: Option<TextDirection>,
     last_has_links: Option<bool>,
+    last_has_hit_grid: Option<bool>,
+    last_has_a11y: Option<bool>,
 }
 
 #[cfg(feature = "tracing")]
@@ -254,9 +279,13 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
         let degradation = frame.buffer.degradation;
         let text_direction = frame.text_direction;
         let has_links = frame.links.is_some();
+        let has_hit_grid = frame.hit_grid.is_some();
+        let has_a11y = frame.a11y_enabled();
         let context_changed = state.last_degradation != Some(degradation)
             || state.last_text_direction != Some(text_direction)
-            || state.last_has_links != Some(has_links);
+            || state.last_has_links != Some(has_links)
+            || state.last_has_hit_grid != Some(has_hit_grid)
+            || state.last_has_a11y != Some(has_a11y);
         let graphemes_stale = state
             .cache
             .as_ref()
@@ -287,22 +316,61 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
         if needs_render {
             let local_area = Rect::from_size(area.width, area.height);
             let mut local_links = has_links.then(LinkRegistry::new);
-            let buffer = {
-                // Create a temporary frame carrying the parent frame's rendering context.
+            let mut local_a11y = has_a11y.then(A11yTreeBuilder::new);
+            let (buffer, hit_grid, a11y_order, a11y_explicit_focus, cursor_pos, cursor_vis) = {
+                // Create a temporary frame carrying the parent frame's rendering context,
+                // hit testing, accessibility builder, and cursor state.
                 let mut cache_frame = Frame::new(area.width, area.height, frame.pool);
                 cache_frame.set_degradation(degradation);
                 cache_frame.set_text_direction(text_direction);
+                cache_frame.cursor_visible = frame.cursor_visible;
+                if has_hit_grid {
+                    cache_frame.enable_hit_testing();
+                }
                 if let Some(ref mut reg) = local_links {
                     cache_frame.set_links(reg);
                 }
+                if let Some(ref mut builder) = local_a11y {
+                    cache_frame.set_a11y(builder);
+                }
                 self.inner.render(local_area, &mut cache_frame);
-                cache_frame.buffer
+                let order = cache_frame.take_a11y_order();
+                let explicit_focus = cache_frame.a11y_explicit_focus();
+                let cursor_pos = cache_frame.cursor_position;
+                let cursor_vis = cache_frame.cursor_visible_override();
+                (
+                    cache_frame.buffer,
+                    cache_frame.hit_grid,
+                    order,
+                    explicit_focus,
+                    cursor_pos,
+                    cursor_vis,
+                )
             };
-            // Extract buffer plus grapheme/link snapshots for safe cache hits.
+            let a11y_nodes = if let Some(ref builder) = local_a11y {
+                a11y_order
+                    .into_iter()
+                    .filter_map(|id| {
+                        let mut node = builder.node(id)?.clone();
+                        // Parent links are preserved on `node.parent`; `Frame::finish_a11y`
+                        // rebuilds `children` cleanly on each replay.
+                        node.children.clear();
+                        Some(node)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Extract buffer plus grapheme, link, hit, a11y, and cursor snapshots for safe hits.
             state.cache = Some(CachedBuffer::from_parts(
                 buffer,
                 frame.pool,
                 local_links.as_ref(),
+                hit_grid,
+                a11y_nodes,
+                a11y_explicit_focus,
+                cursor_pos,
+                cursor_vis,
             ));
             state.last_area = Some(area);
             state.dirty = false;
@@ -310,6 +378,8 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             state.last_degradation = Some(degradation);
             state.last_text_direction = Some(text_direction);
             state.last_has_links = Some(has_links);
+            state.last_has_hit_grid = Some(has_hit_grid);
+            state.last_has_a11y = Some(has_a11y);
 
             #[cfg(feature = "tracing")]
             debug!(
@@ -360,6 +430,134 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
                         }
                     }
                 }
+            }
+
+            // Replay cached hit regions translated to `area` and clipped to parent scissor.
+            if let Some(ref cached_hits) = cache.hit_grid
+                && !clip.is_empty()
+            {
+                let parent_owner = frame.current_hit_owner();
+                if let Some(ref mut dest_hits) = frame.hit_grid {
+                    for y in clip.y..clip.bottom() {
+                        let ly = y - area.y;
+                        for x in clip.x..clip.right() {
+                            let lx = x - area.x;
+                            if let Some(src_cell) = cached_hits.get(lx, ly)
+                                && let Some(widget_id) = src_cell.widget_id
+                                && let Some(dest_cell) = dest_hits.get_mut(x, y)
+                            {
+                                dest_cell.widget_id = Some(widget_id);
+                                dest_cell.region = src_cell.region;
+                                dest_cell.data = src_cell.data;
+                                dest_cell.owner = src_cell.owner.or(parent_owner);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Replay cached accessibility nodes translated to `area`, tracking
+            // `local_id -> Option<assigned_id>` so parent links follow collision
+            // re-keying, clipped cached parents never leave dangling/hijacked
+            // parent pointers or leak zero-area children, and explicit focus
+            // remaps accurately without clobbering focus when clipped away.
+            if frame.a11y_enabled() {
+                let mut id_map: Vec<(u64, Option<u64>)> =
+                    Vec::with_capacity(cache.a11y_nodes.len());
+                let mut local_parent_of: Vec<(u64, Option<u64>)> =
+                    Vec::with_capacity(cache.a11y_nodes.len());
+
+                for cached_node in &cache.a11y_nodes {
+                    local_parent_of.push((cached_node.id, cached_node.parent));
+                    let mut node = cached_node.clone();
+
+                    if let Some(local_parent) = node.parent
+                        && let Some(&(_, mapped_parent)) =
+                            id_map.iter().rev().find(|(id, _)| *id == local_parent)
+                    {
+                        if let Some(assigned_parent) = mapped_parent {
+                            node.parent = Some(assigned_parent);
+                        } else if node.bounds.is_empty() {
+                            // Mirror `with_a11y_scope`: suppress zero-area children
+                            // whose enclosing cached container was clipped away.
+                            id_map.push((cached_node.id, None));
+                            continue;
+                        } else {
+                            // Walk up cached ancestors to the nearest unclipped one;
+                            // if all cached ancestors were clipped, clear `parent` so
+                            // `Frame::push_a11y` attaches to the live enclosing scope.
+                            let mut ancestor = local_parent;
+                            let mut resolved = None;
+                            let mut depth = 0usize;
+                            while depth < 256 {
+                                let Some(&(_, next_local)) =
+                                    local_parent_of.iter().rev().find(|(id, _)| *id == ancestor)
+                                else {
+                                    break;
+                                };
+                                let Some(next_id) = next_local else {
+                                    break;
+                                };
+                                if let Some(&(_, Some(assigned))) =
+                                    id_map.iter().rev().find(|(id, _)| *id == next_id)
+                                {
+                                    resolved = Some(assigned);
+                                    break;
+                                }
+                                ancestor = next_id;
+                                depth += 1;
+                            }
+                            node.parent = resolved;
+                        }
+                    }
+
+                    if !node.bounds.is_empty() {
+                        node.bounds = Rect::new(
+                            node.bounds.x.saturating_add(area.x),
+                            node.bounds.y.saturating_add(area.y),
+                            node.bounds.width,
+                            node.bounds.height,
+                        );
+                    }
+
+                    let assigned = frame.push_a11y_returning_id(node);
+                    id_map.push((cached_node.id, assigned));
+                }
+
+                if !clip.is_empty()
+                    && let Some(focus) = cache.a11y_explicit_focus
+                {
+                    match focus {
+                        None => frame.set_a11y_focused(None),
+                        Some(local_focus_id) => {
+                            if let Some(&(_, mapped)) =
+                                id_map.iter().rev().find(|(id, _)| *id == local_focus_id)
+                            {
+                                if let Some(assigned_focus) = mapped {
+                                    frame.set_a11y_focused(Some(assigned_focus));
+                                }
+                            } else {
+                                frame.set_a11y_focused(Some(local_focus_id));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Replay translated cursor state when inside the active clip region.
+            if let Some((cx, cy)) = cache.cursor_position {
+                let ax = cx.saturating_add(area.x);
+                let ay = cy.saturating_add(area.y);
+                if clip.contains(ax, ay) {
+                    frame.set_cursor(Some((ax, ay)));
+                    if let Some(vis) = cache.cursor_visible {
+                        frame.set_cursor_visible(vis);
+                    }
+                }
+            } else if let Some(vis) = cache.cursor_visible
+                && !clip.is_empty()
+            {
+                frame.set_cursor_visible(vis);
             }
         }
     }
@@ -925,6 +1123,144 @@ mod tests {
             assert_eq!(
                 links.get(visible_cell_link),
                 Some("https://visible.example")
+            );
+        }
+    }
+
+    #[test]
+    fn cached_widget_replays_hits_a11y_and_cursor_on_cache_hit() {
+        use ftui_a11y::node::A11yRole;
+        use ftui_render::frame::{HitId, HitRegion};
+
+        struct InteractiveWidget {
+            renders: Rc<CounterCell<u32>>,
+        }
+        impl Widget for InteractiveWidget {
+            fn render(&self, area: Rect, frame: &mut Frame) {
+                self.renders.set(self.renders.get() + 1);
+                if area.width < 4 || area.height < 2 {
+                    return;
+                }
+                frame.buffer.set(area.x, area.y, Cell::from_char('B'));
+                frame.register_hit(
+                    Rect::new(area.x, area.y, 2, 1),
+                    HitId::new(77),
+                    HitRegion::Button,
+                    42,
+                );
+                frame.register_hit(
+                    Rect::new(area.x + 2, area.y, 2, 1),
+                    HitId::new(78),
+                    HitRegion::Content,
+                    99,
+                );
+                let container = A11yNodeInfo::new(100, A11yRole::Group, area).with_name("Panel");
+                frame.with_a11y_scope(container, |f| {
+                    f.push_a11y(
+                        A11yNodeInfo::new(101, A11yRole::Button, Rect::new(area.x, area.y, 2, 1))
+                            .with_name("Save"),
+                    );
+                    f.push_a11y(
+                        A11yNodeInfo::new(
+                            102,
+                            A11yRole::Label,
+                            Rect::new(area.x + 2, area.y, 2, 1),
+                        )
+                        .with_name("Clipped"),
+                    );
+                });
+                frame.set_cursor(Some((area.x + 1, area.y)));
+            }
+        }
+
+        let renders = Rc::new(CounterCell::new(0));
+        let cached = CachedWidget::new(InteractiveWidget {
+            renders: renders.clone(),
+        });
+        let mut state = CachedWidgetState::new();
+        let mut pool = GraphemePool::new();
+        let area = Rect::new(3, 2, 4, 2);
+
+        // 1. Render without hit_grid/a11y first, then enable both -> must invalidate & re-render.
+        {
+            let mut f0 = Frame::new(10, 6, &mut pool);
+            cached.render(area, &mut f0, &mut state);
+            assert_eq!(renders.get(), 1);
+        }
+
+        // 2. Cache miss with hit_grid + a11y enabled at translated origin (3, 2).
+        {
+            let mut builder = A11yTreeBuilder::new();
+            let mut f1 = Frame::with_hit_grid(10, 6, &mut pool);
+            f1.set_a11y(&mut builder);
+            cached.render(area, &mut f1, &mut state);
+            assert_eq!(renders.get(), 2, "enabling hit/a11y must invalidate cache");
+            assert_eq!(
+                f1.hit_test(3, 2),
+                Some((HitId::new(77), HitRegion::Button, 42))
+            );
+            assert_eq!(f1.cursor_position, Some((4, 2)));
+            f1.finish_a11y();
+            let tree = builder.build();
+            let save = tree.node(101).expect("Save node present on miss");
+            assert_eq!(save.bounds, Rect::new(3, 2, 2, 1));
+            assert_eq!(save.parent, Some(100));
+        }
+
+        // 3. Cache HIT on a fresh frame (must NOT re-render inner widget) still replays
+        //    translated hits, a11y hierarchy, and cursor!
+        {
+            let mut builder = A11yTreeBuilder::new();
+            let mut f2 = Frame::with_hit_grid(10, 6, &mut pool);
+            f2.set_a11y(&mut builder);
+            cached.render(area, &mut f2, &mut state);
+            assert_eq!(
+                renders.get(),
+                2,
+                "second render with same context must hit cache"
+            );
+            assert_eq!(
+                f2.hit_test(3, 2),
+                Some((HitId::new(77), HitRegion::Button, 42))
+            );
+            assert_eq!(
+                f2.hit_test(5, 2),
+                Some((HitId::new(78), HitRegion::Content, 99))
+            );
+            assert_eq!(f2.cursor_position, Some((4, 2)));
+            f2.finish_a11y();
+            let tree = builder.build();
+            let panel = tree.node(100).expect("Panel node present on cache hit");
+            assert_eq!(panel.bounds, area);
+            assert_eq!(panel.children, vec![101, 102]);
+            assert_eq!(tree.node(101).unwrap().bounds, Rect::new(3, 2, 2, 1));
+        }
+
+        // 4. Cache HIT under partial scissor (columns 3..5 only) clips out HitId 78 and node 102.
+        {
+            let mut builder = A11yTreeBuilder::new();
+            let mut f3 = Frame::with_hit_grid(10, 6, &mut pool);
+            f3.set_a11y(&mut builder);
+            f3.buffer.push_scissor(Rect::new(3, 2, 2, 2));
+            cached.render(area, &mut f3, &mut state);
+            f3.buffer.pop_scissor();
+            assert_eq!(renders.get(), 2, "scissored cache hit must still hit cache");
+            assert_eq!(
+                f3.hit_test(3, 2),
+                Some((HitId::new(77), HitRegion::Button, 42))
+            );
+            assert_eq!(
+                f3.hit_test(5, 2),
+                None,
+                "clipped-out hit cell must not register"
+            );
+            assert_eq!(f3.cursor_position, Some((4, 2)));
+            f3.finish_a11y();
+            let tree = builder.build();
+            assert!(tree.node(101).is_some());
+            assert!(
+                tree.node(102).is_none(),
+                "clipped-out a11y node must not leak through scissor"
             );
         }
     }

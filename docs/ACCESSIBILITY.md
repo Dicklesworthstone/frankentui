@@ -96,13 +96,16 @@ What is **not** done:
   and an explicitly opted-in evidence sink can carry text. Native delivery to
   a screen reader still needs a host bridge. The packaged browser text bridge
   described below uses DOM live regions instead.
-- Pane workspaces do not automatically gain a semantic container.
+- Pane workspaces opt into a semantic container via
+  `ftui_widgets::render_pane_workspace_scoped` (wired in `LayoutLab` and every
+  embedded Pane Studio rail), which wraps the workspace and each visible leaf
+  pane in scoped `Group` nodes carrying selection/active focus state.
   Generic `Modal<C>`, built-in `Dialog` presets, `Panel`, `Popover`,
   `Tabs::render_panel`, `Tree`, and `ftui-extras::Form` contribute scoped
   controls from their render paths.
 - Focus reconciliation is opt-in per view via `FocusManager::sync_to_frame(frame)`
-  or `Frame::set_a11y_focused(id)` (falling back to the first `A11yState::focused`
-  node in reading order when not called).
+  (wired in `FormsInput`) or `Frame::set_a11y_focused(id)` (falling back to the
+  first `A11yState::focused` node in reading order when not called).
 
 ### Host-driven web runner (`StepProgram`)
 

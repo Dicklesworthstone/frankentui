@@ -245,6 +245,177 @@ impl FenwickTree {
     }
 }
 
+/// Exact 64-bit Fenwick tree (Binary Indexed Tree) for large non-negative prefix sums.
+///
+/// Unlike [`FenwickTree`] (which uses wrapping `u32` arithmetic for compact
+/// L2-resident layouts), `FenwickTree64` maintains exact `u64` prefix sums so
+/// very tall virtualized lists remain exact even when total row height exceeds
+/// `u32::MAX`.
+#[derive(Debug, Clone)]
+pub struct FenwickTree64 {
+    /// 1-indexed tree storage. `tree[0]` is unused.
+    tree: Vec<u64>,
+    /// Number of elements (not including index 0).
+    n: usize,
+}
+
+impl Default for FenwickTree64 {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl FenwickTree64 {
+    /// Create a 64-bit Fenwick tree of size `n` initialized to all zeros.
+    #[must_use]
+    pub fn new(n: usize) -> Self {
+        Self {
+            tree: vec![0u64; n + 1],
+            n,
+        }
+    }
+
+    /// Build a 64-bit Fenwick tree in O(n) from an exact-size iterator of `u64` values.
+    #[must_use]
+    pub fn from_iter_exact(values: impl ExactSizeIterator<Item = u64>) -> Self {
+        let n = values.len();
+        let mut tree = vec![0u64; n + 1];
+        for (slot, value) in tree[1..].iter_mut().zip(values) {
+            *slot = value;
+        }
+        for i in 1..=n {
+            let parent = i + lowbit(i);
+            if parent <= n {
+                tree[parent] += tree[i];
+            }
+        }
+        Self { tree, n }
+    }
+
+    /// Number of elements.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    /// Whether the tree is empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Sum of elements `[0..count.min(len))` (exclusive upper bound). O(log n).
+    #[must_use]
+    pub fn prefix_exclusive(&self, count: usize) -> u64 {
+        let mut node = count.min(self.n);
+        let mut sum = 0u64;
+        while node > 0 {
+            sum += self.tree[node];
+            node &= node - 1;
+        }
+        sum
+    }
+
+    /// Total sum of all elements. O(log n).
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.prefix_exclusive(self.n)
+    }
+
+    /// Value of element at 0-indexed position `i`. O(log n).
+    ///
+    /// # Panics
+    /// Panics if `i >= len()`.
+    #[must_use]
+    pub fn get(&self, i: usize) -> u64 {
+        assert!(i < self.n, "index {i} out of bounds (n={})", self.n);
+        self.prefix_exclusive(i + 1) - self.prefix_exclusive(i)
+    }
+
+    /// Set element at 0-indexed position `i` to `value`. O(log n).
+    ///
+    /// # Panics
+    /// Panics if `i >= len()`.
+    pub fn set(&mut self, i: usize, value: u64) {
+        let old = self.get(i);
+        if value == old {
+            return;
+        }
+        let mut node = i + 1;
+        if value > old {
+            let delta = value - old;
+            while node <= self.n {
+                self.tree[node] += delta;
+                node += lowbit(node);
+            }
+        } else {
+            let delta = old - value;
+            while node <= self.n {
+                self.tree[node] -= delta;
+                node += lowbit(node);
+            }
+        }
+    }
+
+    /// Find the largest index `idx <= len()` whose exclusive prefix sum
+    /// `prefix_exclusive(idx) <= offset`.
+    ///
+    /// Returns `0` when the tree is empty or `offset == 0` (preserving the
+    /// origin convention even when leading elements are zero). O(log n).
+    #[must_use]
+    pub fn find_prefix_exclusive(&self, offset: u64) -> usize {
+        if self.n == 0 || offset == 0 {
+            return 0;
+        }
+        let mut idx = 0usize;
+        let mut sum = 0u64;
+        let mut step = most_significant_bit(self.n);
+        while step > 0 {
+            if step <= self.n - idx {
+                let next = idx + step;
+                let prefix = sum + self.tree[next];
+                if prefix <= offset {
+                    idx = next;
+                    sum = prefix;
+                }
+            }
+            step >>= 1;
+        }
+        idx
+    }
+
+    /// Resize the tree in O(Δn log n) when growing (initializing new slots to
+    /// `fill`) and O(1) when shrinking.
+    pub fn resize_with(&mut self, new_n: usize, fill: u64) {
+        if new_n == self.n {
+            return;
+        }
+        if new_n > self.n {
+            self.tree.reserve(new_n + 1 - self.tree.len());
+            for node in (self.n + 1)..=new_n {
+                let mut sum = fill;
+                let tz = node.trailing_zeros();
+                for k in 0..tz {
+                    sum += self.tree[node - (1usize << k)];
+                }
+                self.tree.push(sum);
+            }
+        } else {
+            self.tree.truncate(new_n + 1);
+        }
+        self.n = new_n;
+    }
+
+    /// Clear all elements, leaving an empty tree.
+    pub fn clear(&mut self) {
+        self.tree.clear();
+        self.tree.push(0);
+        self.n = 0;
+    }
+}
+
 /// Lowest set bit of `x`. E.g., `lowbit(6) = 2`, `lowbit(4) = 4`.
 #[inline]
 fn lowbit(x: usize) -> usize {
@@ -923,6 +1094,43 @@ mod tests {
                 }
                 prop_assert_eq!(ft.find_prefix(target), expected_find_prefix);
             }
+        }
+
+        #[test]
+        fn fenwick64_handles_exact_sums_beyond_u32_and_incremental_resize() {
+            let big = u64::from(u32::MAX) + 10;
+            let mut ft = FenwickTree64::from_iter_exact([big, 5, 7].into_iter());
+            assert_eq!(ft.len(), 3);
+            assert_eq!(ft.prefix_exclusive(0), 0);
+            assert_eq!(ft.prefix_exclusive(1), big);
+            assert_eq!(ft.prefix_exclusive(2), big + 5);
+            assert_eq!(ft.total(), big + 12);
+            assert_eq!(ft.get(0), big);
+            assert_eq!(ft.get(1), 5);
+            assert_eq!(ft.find_prefix_exclusive(0), 0);
+            assert_eq!(ft.find_prefix_exclusive(big - 1), 0);
+            assert_eq!(ft.find_prefix_exclusive(big), 1);
+            assert_eq!(ft.find_prefix_exclusive(big + 4), 1);
+            assert_eq!(ft.find_prefix_exclusive(big + 5), 2);
+            assert_eq!(ft.find_prefix_exclusive(big + 12), 3);
+
+            ft.set(1, 20);
+            assert_eq!(ft.get(1), 20);
+            assert_eq!(ft.total(), big + 27);
+
+            ft.resize_with(5, 3);
+            assert_eq!(ft.len(), 5);
+            assert_eq!(ft.get(3), 3);
+            assert_eq!(ft.get(4), 3);
+            assert_eq!(ft.total(), big + 33);
+
+            ft.resize_with(2, 0);
+            assert_eq!(ft.len(), 2);
+            assert_eq!(ft.total(), big + 20);
+
+            ft.clear();
+            assert!(ft.is_empty());
+            assert_eq!(ft.total(), 0);
         }
     }
 }

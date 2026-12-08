@@ -505,6 +505,11 @@ pub struct Frame<'a> {
     /// Whether cursor should be visible.
     pub cursor_visible: bool,
 
+    /// Tracks whether [`Frame::set_cursor_visible`] was explicitly invoked on
+    /// this frame so off-screen wrappers like `CachedWidget` replay only real
+    /// visibility overrides rather than unrelated inherited defaults.
+    cursor_visible_override: Option<bool>,
+
     /// Current degradation level from the render budget.
     ///
     /// Widgets can read this to skip expensive operations when the
@@ -573,6 +578,7 @@ impl<'a> Frame<'a> {
             remeasure_requests: Vec::new(),
             cursor_position: None,
             cursor_visible: true,
+            cursor_visible_override: None,
             degradation: DegradationLevel::Full,
             arena: None,
             a11y: None,
@@ -600,6 +606,7 @@ impl<'a> Frame<'a> {
             remeasure_requests: Vec::new(),
             cursor_position: None,
             cursor_visible: true,
+            cursor_visible_override: None,
             degradation: DegradationLevel::Full,
             arena: None,
             a11y: None,
@@ -633,6 +640,7 @@ impl<'a> Frame<'a> {
             remeasure_requests: Vec::new(),
             cursor_position: None,
             cursor_visible: true,
+            cursor_visible_override: None,
             degradation: DegradationLevel::Full,
             arena: None,
             a11y: None,
@@ -671,6 +679,7 @@ impl<'a> Frame<'a> {
             remeasure_requests: Vec::new(),
             cursor_position: None,
             cursor_visible: true,
+            cursor_visible_override: None,
             degradation: DegradationLevel::Full,
             arena: None,
             a11y: None,
@@ -828,6 +837,15 @@ impl<'a> Frame<'a> {
     #[inline]
     pub fn set_cursor_visible(&mut self, visible: bool) {
         self.cursor_visible = visible;
+        self.cursor_visible_override = Some(visible);
+    }
+
+    /// Return the explicit visibility passed to [`Frame::set_cursor_visible`],
+    /// if any, on this frame.
+    #[inline]
+    #[must_use]
+    pub const fn cursor_visible_override(&self) -> Option<bool> {
+        self.cursor_visible_override
     }
 
     /// Set the degradation level for this frame.
@@ -939,6 +957,13 @@ impl<'a> Frame<'a> {
     /// widget set to a re-keyed id follows the node it names.
     pub fn push_a11y(&mut self, node: A11yNodeInfo) {
         let _ = self.push_a11y_node(node);
+    }
+
+    /// Push a single accessibility node and return the final ID stored in the
+    /// builder (after any collision re-keying), or `None` if accessibility is
+    /// disabled or the node was clipped away by the active scissor.
+    pub fn push_a11y_returning_id(&mut self, node: A11yNodeInfo) -> Option<u64> {
+        self.push_a11y_node(node)
     }
 
     /// [`Frame::push_a11y`], returning the id the node was stored under.
@@ -1138,8 +1163,17 @@ impl<'a> Frame<'a> {
         self.register_hit(rect, id, HitRegion::Content, 0)
     }
 
+    /// Return the authoritative focus target set via [`Frame::set_a11y_focused`], if any.
     #[inline]
-    fn current_hit_owner(&self) -> Option<HitOwner> {
+    #[must_use]
+    pub const fn a11y_explicit_focus(&self) -> Option<Option<u64>> {
+        self.a11y_explicit_focus
+    }
+
+    /// Return the active hit owner on top of the [`Frame::with_hit_owner`] stack, if any.
+    #[inline]
+    #[must_use]
+    pub fn current_hit_owner(&self) -> Option<HitOwner> {
         self.hit_owner_stack.last().copied()
     }
 }

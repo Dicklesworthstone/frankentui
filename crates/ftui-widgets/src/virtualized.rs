@@ -1000,8 +1000,8 @@ use crate::height_predictor::{HeightPredictor, PredictorConfig, PredictorStats};
 ///    continues to use exact offsets beyond that boundary.
 #[derive(Debug, Clone)]
 pub struct VariableHeightsFenwick {
-    /// One-indexed Fenwick tree storing exact aggregate heights.
-    tree: Vec<u64>,
+    /// Exact 64-bit Fenwick tree storing aggregate item heights.
+    tree: crate::fenwick::FenwickTree64,
     /// Default height for items not yet measured.
     default_height: u16,
     /// Number of items tracked.
@@ -1072,23 +1072,15 @@ impl VariableHeightsFenwick {
 
     /// Build in O(n), bounding the item count so every possible height update
     /// also fits in u64. This limit exceeds any practically allocatable list.
-    fn build_height_tree(heights: impl ExactSizeIterator<Item = u16>) -> Vec<u64> {
+    fn build_height_tree(
+        heights: impl ExactSizeIterator<Item = u16>,
+    ) -> crate::fenwick::FenwickTree64 {
         let len = heights.len();
         assert!(
             u64::try_from(len).is_ok_and(|n| n <= u64::MAX / u64::from(u16::MAX)),
             "too many items for exact height aggregates"
         );
-        let mut tree = vec![0; len + 1];
-        for (slot, height) in tree[1..].iter_mut().zip(heights) {
-            *slot = u64::from(height);
-        }
-        for idx in 1..=len {
-            let parent = idx + idx.isolate_lowest_one();
-            if parent <= len {
-                tree[parent] += tree[idx];
-            }
-        }
-        tree
+        crate::fenwick::FenwickTree64::from_iter_exact(heights.map(u64::from))
     }
 
     fn all_measured_bits(len: usize) -> Vec<u64> {
@@ -1155,52 +1147,19 @@ impl VariableHeightsFenwick {
     }
 
     fn set_tracked_height(&mut self, idx: usize, height: u16) {
-        let old = self.get(idx);
-        let mut node = idx + 1;
-        while node <= self.len {
-            if height >= old {
-                self.tree[node] += u64::from(height - old);
-            } else {
-                self.tree[node] -= u64::from(old - height);
-            }
-            node += node.isolate_lowest_one();
-        }
+        self.tree.set(idx, u64::from(height));
     }
 
     fn offset_of_item_exact(&self, idx: usize) -> u64 {
-        let mut node = idx.min(self.len);
-        let mut sum = 0;
-        while node > 0 {
-            sum += self.tree[node];
-            node &= node - 1;
-        }
-        sum
+        self.tree.prefix_exclusive(idx)
     }
 
     fn total_height_exact(&self) -> u64 {
-        self.offset_of_item_exact(self.len)
+        self.tree.total()
     }
 
     fn find_item_at_offset_exact(&self, offset: u64) -> usize {
-        // Preserve the origin convention even when leading items have height 0.
-        if self.len == 0 || offset == 0 {
-            return 0;
-        }
-        let mut idx = 0;
-        let mut sum = 0;
-        let mut step = 1usize << (usize::BITS - self.len.leading_zeros() - 1);
-        while step > 0 {
-            if step <= self.len - idx {
-                let next = idx + step;
-                let prefix = sum + self.tree[next];
-                if prefix <= offset {
-                    idx = next;
-                    sum = prefix;
-                }
-            }
-            step >>= 1;
-        }
-        idx
+        self.tree.find_prefix_exclusive(offset)
     }
 
     /// Attach a Bayesian height predictor ([`HeightPredictor`]).
@@ -1459,16 +1418,7 @@ impl VariableHeightsFenwick {
             "too many items for exact height aggregates"
         );
         if new_len > self.len {
-            self.tree.reserve(new_len + 1 - self.tree.len());
-            let fill = u64::from(self.fill_height);
-            for node in (self.len + 1)..=new_len {
-                let mut sum = fill;
-                let tz = node.trailing_zeros();
-                for k in 0..tz {
-                    sum += self.tree[node - (1usize << k)];
-                }
-                self.tree.push(sum);
-            }
+            self.tree.resize_with(new_len, u64::from(self.fill_height));
             self.unmeasured += new_len - self.len;
             self.measured.resize(new_len.div_ceil(64), 0);
         } else {
@@ -1476,7 +1426,7 @@ impl VariableHeightsFenwick {
                 .filter(|&idx| !self.is_measured(idx))
                 .count();
             self.unmeasured -= dropped_unmeasured;
-            self.tree.truncate(new_len + 1);
+            self.tree.resize_with(new_len, 0);
             self.measured.truncate(new_len.div_ceil(64));
             if !new_len.is_multiple_of(64) {
                 *self.measured.last_mut().expect("partial word exists") &=
@@ -1516,7 +1466,7 @@ impl VariableHeightsFenwick {
 
     /// Clear all height data (an attached predictor keeps what it learned).
     pub fn clear(&mut self) {
-        self.tree = vec![0];
+        self.tree.clear();
         self.len = 0;
         self.measured.clear();
         self.categories.clear();
@@ -4555,26 +4505,33 @@ mod tests {
         let large_tracker = VariableHeightsFenwick::from_heights(&large_heights, 1);
 
         let iterations = 5_000;
+        // Take the median across 5 interleaved rounds so a single OS thread
+        // preemption under parallel test load does not masquerade as O(n).
+        let mut small_samples = Vec::with_capacity(5);
+        let mut large_samples = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for i in 0..iterations {
+                let _ = std::hint::black_box(small_tracker.find_item_at_offset((i * 2) as u32));
+            }
+            small_samples.push(start.elapsed());
 
-        // Time small
-        let start = Instant::now();
-        for i in 0..iterations {
-            let _ = small_tracker.find_item_at_offset((i * 2) as u32);
+            let start = Instant::now();
+            for i in 0..iterations {
+                let _ = std::hint::black_box(large_tracker.find_item_at_offset((i * 200) as u32));
+            }
+            large_samples.push(start.elapsed());
         }
-        let small_time = start.elapsed();
-
-        // Time large
-        let start = Instant::now();
-        for i in 0..iterations {
-            let _ = large_tracker.find_item_at_offset((i * 200) as u32);
-        }
-        let large_time = start.elapsed();
+        small_samples.sort_unstable();
+        large_samples.sort_unstable();
+        let small_time = small_samples[2];
+        let large_time = large_samples[2];
 
         // Large should be within 10x of small (O(log n) vs O(n) would be 100x).
         // Use a generous bound to avoid flakiness on loaded CI workers.
         assert!(
             large_time < small_time * 10,
-            "Not O(log n): small={:?}, large={:?}",
+            "Not O(log n): small_median={:?}, large_median={:?}",
             small_time,
             large_time
         );

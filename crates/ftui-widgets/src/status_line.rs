@@ -18,11 +18,23 @@
 //! ```
 
 use crate::{Widget, apply_style, draw_text_span};
+use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
 use ftui_core::geometry::Rect;
 use ftui_render::cell::Cell;
-use ftui_render::frame::{Frame, HitId, HitRegion};
+use ftui_render::frame::{Frame, HitData, HitId, HitRegion};
 use ftui_style::Style;
 use ftui_text::display_width;
+
+/// Which logical section of a [`StatusLine`] owns a rendered item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusSection {
+    /// Logical start section (visual left in LTR, visual right in RTL).
+    Left,
+    /// Centered section.
+    Center,
+    /// Logical end section (visual right in LTR, visual left in RTL).
+    Right,
+}
 
 /// An item that can be displayed in the status line.
 #[derive(Debug, Clone)]
@@ -151,6 +163,57 @@ impl<'a> StatusLine<'a> {
     pub fn hit_id(mut self, id: HitId) -> Self {
         self.hit_id = Some(id);
         self
+    }
+
+    /// Decode a hit-test result produced by [`Frame::hit_test`] into the
+    /// logical `(section, index)` of the hit item.
+    ///
+    /// Returns `None` if this status line has no [`hit_id`](Self::hit_id), the
+    /// hit belongs to another widget or region, the index is out of range, or
+    /// the indexed item is a [`StatusItem::Spacer`].
+    #[must_use]
+    pub fn decode_hit(
+        &self,
+        hit: Option<(HitId, HitRegion, HitData)>,
+    ) -> Option<(StatusSection, usize)> {
+        let expected_id = self.hit_id?;
+        let (id, region, data) = hit?;
+        if id != expected_id || region != HitRegion::Content {
+            return None;
+        }
+        let flat_idx = usize::try_from(data).ok()?;
+        if flat_idx < self.left.len() {
+            return (!matches!(self.left[flat_idx], StatusItem::Spacer))
+                .then_some((StatusSection::Left, flat_idx));
+        }
+        let center_idx = flat_idx - self.left.len();
+        if center_idx < self.center.len() {
+            return (!matches!(self.center[center_idx], StatusItem::Spacer))
+                .then_some((StatusSection::Center, center_idx));
+        }
+        let right_idx = center_idx - self.center.len();
+        if right_idx < self.right.len() {
+            return (!matches!(self.right[right_idx], StatusItem::Spacer))
+                .then_some((StatusSection::Right, right_idx));
+        }
+        None
+    }
+
+    /// Handle a mouse event paired with its [`Frame::hit_test`] result.
+    ///
+    /// Returns `Some((section, index))` when a primary (left) button press
+    /// lands on a non-spacer item of this status line.
+    #[must_use]
+    pub fn handle_mouse(
+        &self,
+        event: &MouseEvent,
+        hit: Option<(HitId, HitRegion, HitData)>,
+    ) -> Option<(StatusSection, usize)> {
+        if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.decode_hit(hit)
+        } else {
+            None
+        }
     }
 
     /// Add an item to the left region.
@@ -1037,19 +1100,47 @@ mod tests {
         let area = Rect::new(0, 0, 24, 1);
         let mut pool = GraphemePool::new();
 
-        // LTR per-segment hit registration.
+        // LTR per-segment hit registration and handle_mouse decoding.
+        let left_click = MouseEvent::new(MouseEventKind::Down(MouseButton::Left), 0, 0);
+        let right_click = MouseEvent::new(MouseEventKind::Down(MouseButton::Right), 0, 0);
         let mut frame = Frame::with_hit_grid(24, 1, &mut pool);
         status.render(area, &mut frame);
-        assert_eq!(frame.hit_test(0, 0), Some((id, HitRegion::Content, 0))); // MODE
-        assert_eq!(frame.hit_test(5, 0), Some((id, HitRegion::Content, 1))); // Spinner
-        assert_eq!(frame.hit_test(23, 0), Some((id, HitRegion::Content, 3))); // END
+        let ltr_left0 = frame.hit_test(0, 0);
+        let ltr_left1 = frame.hit_test(5, 0);
+        let ltr_right0 = frame.hit_test(23, 0);
+        assert_eq!(ltr_left0, Some((id, HitRegion::Content, 0))); // MODE
+        assert_eq!(ltr_left1, Some((id, HitRegion::Content, 1))); // Spinner
+        assert_eq!(ltr_right0, Some((id, HitRegion::Content, 3))); // END
+        assert_eq!(
+            status.handle_mouse(&left_click, ltr_left0),
+            Some((StatusSection::Left, 0))
+        );
+        assert_eq!(
+            status.handle_mouse(&left_click, ltr_left1),
+            Some((StatusSection::Left, 1))
+        );
+        assert_eq!(
+            status.handle_mouse(&left_click, ltr_right0),
+            Some((StatusSection::Right, 0))
+        );
+        assert_eq!(status.handle_mouse(&right_click, ltr_left0), None);
 
         // RTL mirrors segments while keeping logical hit indices intact.
         let mut rtl = Frame::with_hit_grid(24, 1, &mut pool);
         rtl.set_text_direction(ftui_render::frame::TextDirection::Rtl);
         status.render(area, &mut rtl);
-        assert_eq!(rtl.hit_test(0, 0), Some((id, HitRegion::Content, 3))); // END on visual left
-        assert_eq!(rtl.hit_test(23, 0), Some((id, HitRegion::Content, 0))); // MODE on visual right
+        let rtl_vis_left = rtl.hit_test(0, 0);
+        let rtl_vis_right = rtl.hit_test(23, 0);
+        assert_eq!(rtl_vis_left, Some((id, HitRegion::Content, 3))); // END on visual left
+        assert_eq!(rtl_vis_right, Some((id, HitRegion::Content, 0))); // MODE on visual right
+        assert_eq!(
+            status.handle_mouse(&left_click, rtl_vis_left),
+            Some((StatusSection::Right, 0))
+        );
+        assert_eq!(
+            status.handle_mouse(&left_click, rtl_vis_right),
+            Some((StatusSection::Left, 0))
+        );
 
         // SimpleBorders (ASCII degradation) swaps Braille spinner for ASCII '|'.
         let mut ascii_frame = Frame::new(24, 1, &mut pool);
@@ -1058,6 +1149,30 @@ mod tests {
         assert_eq!(
             ascii_frame.buffer.get(5, 0).unwrap().content.as_char(),
             Some('|')
+        );
+
+        assert_eq!(
+            status.decode_hit(Some((HitId::new(999), HitRegion::Content, 0))),
+            None
+        );
+
+        let with_spacer = StatusLine::new()
+            .left(StatusItem::text("A"))
+            .left(StatusItem::spacer())
+            .left(StatusItem::text("B"))
+            .center(StatusItem::text("C"))
+            .hit_id(id);
+        assert_eq!(
+            with_spacer.decode_hit(Some((id, HitRegion::Content, 1))),
+            None
+        );
+        assert_eq!(
+            with_spacer.decode_hit(Some((id, HitRegion::Content, 2))),
+            Some((StatusSection::Left, 2))
+        );
+        assert_eq!(
+            with_spacer.decode_hit(Some((id, HitRegion::Content, 3))),
+            Some((StatusSection::Center, 0))
         );
     }
 }
