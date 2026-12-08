@@ -337,9 +337,11 @@ impl DoomRenderer {
             return;
         }
 
-        // Advance per-frame portal stamp to suppress duplicate back-facing portal segs.
+        // Advance 31-bit per-frame portal stamp (bit 0 encodes seg direction so
+        // BSP-split segs on the same side of a linedef still render while opposite
+        // back-facing portal segs already drawn from the nearer room are skipped).
         self.frame_gen = self.frame_gen.wrapping_add(1);
-        if self.frame_gen == 0 {
+        if self.frame_gen == 0 || self.frame_gen >= (u32::MAX >> 1) {
             self.seen_portals.fill(0);
             self.frame_gen = 1;
         }
@@ -444,13 +446,15 @@ impl DoomRenderer {
                     None => continue,
                 };
 
-                // Skip duplicate back-facing two-sided portal segs already traversed
-                // from the nearer room so far-room portal edges never bleed seams.
-                if back_sector.is_some() {
-                    if seen_portals[seg.linedef] == frame_gen {
-                        continue;
-                    }
-                    seen_portals[seg.linedef] = frame_gen;
+                // Skip opposite-facing back portal segs when the nearer side of
+                // this two-sided linedef has already been rendered this frame.
+                // Same-direction segs (BSP-split linedefs) are NOT skipped, and
+                // stamping happens below only after near-plane/screen culling.
+                let portal_dir_bit = u32::from(seg.direction != 0);
+                let portal_stamp = (frame_gen << 1) | portal_dir_bit;
+                let portal_opp_stamp = (frame_gen << 1) | (1 - portal_dir_bit);
+                if back_sector.is_some() && seen_portals[seg.linedef] == portal_opp_stamp {
+                    continue;
                 }
 
                 let v1 = &map.vertices[seg.v1];
@@ -499,6 +503,10 @@ impl DoomRenderer {
                 // Skip if entirely off screen
                 if col_end < 0 || col_start >= width as i32 {
                     continue;
+                }
+
+                if back_sector.is_some() {
+                    seen_portals[seg.linedef] = portal_stamp;
                 }
 
                 let front_sidedef = get_seg_front_sidedef(seg, linedef, &map.sidedefs);
@@ -861,10 +869,15 @@ impl DoomRenderer {
 
         for idx_i in 0..self.sprite_order.len() {
             let (e_idx, vx) = self.sprite_order[idx_i];
-            if vx < 32.0 {
+            let e = entities[e_idx];
+            let min_vx = match e.kind {
+                SpriteKind::Fireball | SpriteKind::BulletPuff => 10.0,
+                SpriteKind::Barrel if e.explosion > 0.0 => 14.0,
+                _ => 32.0,
+            };
+            if vx < min_vx {
                 continue;
             }
-            let e = entities[e_idx];
             let dx = e.x - player_x;
             let dy = e.y - player_y;
             let vy = -dx * sin_a + dy * cos_a;
@@ -1079,19 +1092,27 @@ fn draw_textured_wall_column(
 #[inline]
 fn doom_depth_light(palette: &DoomPalette, light_u8: u8, depth: f32) -> f32 {
     let base = palette.light_factor(light_u8, 0.0);
-    let d = (depth.max(0.0) / 420.0).powf(1.25);
+    // Exact x^(5/4) = x * sqrt(sqrt(x)) without libm::powf overhead in flat loops.
+    let x = depth.max(0.0) * (1.0 / 420.0);
+    let d = x * x.sqrt().sqrt();
     (base / (1.0 + d)).clamp(0.06, 1.15)
 }
 
 /// Accumulate dynamic RGB point-light illumination at world `(wx, wy)`.
 #[inline]
 fn dynamic_light_rgb(lights: &[DynamicLight], wx: f32, wy: f32) -> [f32; 3] {
+    if lights.is_empty() {
+        return [0.0, 0.0, 0.0];
+    }
     let mut lr = 0.0f32;
     let mut lg = 0.0f32;
     let mut lb = 0.0f32;
     for l in lights {
         let dx = wx - l.x;
         let dy = wy - l.y;
+        if dx.abs() >= l.radius || dy.abs() >= l.radius {
+            continue;
+        }
         let d2 = dx * dx + dy * dy;
         let r2 = l.radius * l.radius;
         if d2 < r2 {
