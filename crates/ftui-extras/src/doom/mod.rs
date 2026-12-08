@@ -558,14 +558,36 @@ impl DoomEngine {
         let turn_step = diff.clamp(-1.8 * dt_f, 1.8 * dt_f);
         self.player
             .look(turn_step, -self.player.pitch * (dt_f * 4.0).min(1.0));
-        self.wish_fwd = if diff.abs() < 0.65 { 0.62 } else { 0.20 };
+
+        let cos_a = self.player.angle.cos();
+        let sin_a = self.player.angle.sin();
+        let close_ahead = self.entities.iter().any(|e| {
+            if !e.alive
+                || !matches!(
+                    e.kind,
+                    SpriteKind::Imp | SpriteKind::Trooper | SpriteKind::Barrel
+                )
+            {
+                return false;
+            }
+            let edx = e.x - self.player.x;
+            let edy = e.y - self.player.y;
+            let fwd = edx * cos_a + edy * sin_a;
+            let side = (-edx * sin_a + edy * cos_a).abs();
+            fwd > 10.0 && fwd < 125.0 && side < 48.0
+        });
+        self.wish_fwd = if close_ahead {
+            0.0
+        } else if diff.abs() < 0.65 {
+            0.55
+        } else {
+            0.18
+        };
         self.wish_strafe = 0.0;
 
         // Occasionally blast an enemy or barrel directly in front of the demo camera
         self.attract_fire_cd = (self.attract_fire_cd - dt_f).max(0.0);
         if self.attract_fire_cd <= 0.0 {
-            let cos_a = self.player.angle.cos();
-            let sin_a = self.player.angle.sin();
             let has_target = self.entities.iter().any(|e| {
                 if !e.alive
                     || !matches!(

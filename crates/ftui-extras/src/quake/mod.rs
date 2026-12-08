@@ -495,12 +495,33 @@ impl QuakeEngine {
             diff.clamp(-1.7 * dt_f, 1.7 * dt_f),
             -self.player.pitch * (dt_f * 4.0).min(1.0),
         );
-        self.wish_fwd = if diff.abs() < 0.65 { 0.55 } else { 0.18 };
+        let fwd = self.player.forward();
+        let blocked_by_monster = self.entities.iter().any(|e| {
+            if !e.alive
+                || !matches!(
+                    e.kind,
+                    QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
+                )
+            {
+                return false;
+            }
+            let edx = e.x - self.player.pos[0];
+            let edy = e.y - self.player.pos[1];
+            let d_fwd = edx * fwd[0] + edy * fwd[1];
+            let d_side = (-edx * fwd[1] + edy * fwd[0]).abs();
+            d_fwd > 0.0 && d_fwd < 145.0 && d_side < 58.0
+        });
+        self.wish_fwd = if blocked_by_monster {
+            0.0
+        } else if diff.abs() < 0.65 {
+            0.55
+        } else {
+            0.18
+        };
         self.wish_strafe = 0.0;
 
         self.attract_fire_cd = (self.attract_fire_cd - dt_f).max(0.0);
         if self.attract_fire_cd <= 0.0 {
-            let fwd = self.player.forward();
             let has_monster = self.entities.iter().any(|e| {
                 if !e.alive
                     || !matches!(

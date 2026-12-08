@@ -725,15 +725,29 @@ impl QuakeRenderer {
             let vx = dx * right[0] + dy * right[1] + dz * right[2];
             let vy = dx * up[0] + dy * up[1] + dz * up[2];
             let cz = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
-            if cz <= NEAR_CLIP + 2.0 {
+            let min_cz = match s.kind {
+                QuakeSpriteKind::Rocket | QuakeSpriteKind::Nail | QuakeSpriteKind::Spark => 18.0,
+                _ => 34.0,
+            };
+            if cz <= min_cz {
                 continue;
             }
 
             let inv_z = 1.0 / cz;
             let sx = self.half_width + vx * proj_x * inv_z;
             let sy = self.half_height - vy * proj_y * inv_z;
-            let spr_w = base_w * proj_x * inv_z;
-            let spr_h = base_h * proj_y * inv_z;
+            let mut spr_w = base_w * proj_x * inv_z;
+            let mut spr_h = base_h * proj_y * inv_z;
+            let max_h = match s.kind {
+                QuakeSpriteKind::Explosion => height as f32 * 0.48,
+                QuakeSpriteKind::Slipgate => height as f32 * 0.82,
+                _ => height as f32 * 0.68,
+            };
+            if spr_h > max_h && spr_h > 1.0 {
+                let scale = max_h / spr_h;
+                spr_w *= scale;
+                spr_h = max_h;
+            }
             if spr_w < 1.0 || spr_h < 1.0 {
                 continue;
             }
@@ -802,7 +816,7 @@ impl QuakeRenderer {
                                 shade_channel(b, FOG_COLOR[2], lb.min(1.5), fog_t),
                             )
                         };
-                        if s.hit_flash > 0.01 {
+                        if s.alive && s.hit_flash > 0.01 {
                             let hf = s.hit_flash.clamp(0.0, 1.0);
                             color = PackedRgba::rgb(
                                 lerp_u8(color.r(), 255, hf),
@@ -1114,21 +1128,49 @@ fn sample_quake_sprite(s: QuakeSprite, u: f32, v: f32, time: f32) -> Option<[u8;
         }
         QuakeSpriteKind::Grunt => {
             if !s.alive {
-                if cx.abs() > 0.86 || v < 0.36 {
+                let dy = (v - 0.72) / 0.28;
+                let d2 = cx * cx * 1.15 + dy * dy;
+                if d2 > 1.0 {
                     return None;
                 }
-                return Some([124, 72, 48, 0]);
+                let shade = 1.0 - d2 * 0.35;
+                if cx < -0.35 && v > 0.56 && v < 0.78 {
+                    return Some([
+                        (128.0 * shade) as u8,
+                        (98.0 * shade) as u8,
+                        (66.0 * shade) as u8,
+                        0,
+                    ]); // Fallen helmet
+                }
+                return Some([
+                    (122.0 * shade) as u8,
+                    (70.0 * shade) as u8,
+                    (46.0 * shade) as u8,
+                    0,
+                ]);
             }
             let stride = s.anim_phase.sin() * 0.07;
             if v < 0.25 {
-                if cx.abs() < 0.30 && v > 0.05 {
+                let hy = (v - 0.15) / 0.10;
+                if cx * cx * 11.0 + hy * hy < 1.0 {
+                    let shade = 1.0 - cx.abs() * 0.65;
                     if v < 0.14 {
-                        return Some([138, 108, 72, 0]); // Brown combat helmet
+                        return Some([
+                            (146.0 * shade) as u8,
+                            (114.0 * shade) as u8,
+                            (74.0 * shade) as u8,
+                            0,
+                        ]); // Brown combat helmet
                     }
-                    if v < 0.20 && cx.abs() < 0.22 {
+                    if v < 0.20 && cx.abs() < 0.20 {
                         return Some([245, 72, 36, 1]); // Glowing visor
                     }
-                    return Some([188, 146, 114, 0]);
+                    return Some([
+                        (192.0 * shade) as u8,
+                        (148.0 * shade) as u8,
+                        (114.0 * shade) as u8,
+                        0,
+                    ]);
                 }
                 return None;
             }
@@ -1138,50 +1180,89 @@ fn sample_quake_sprite(s: QuakeSprite, u: f32, v: f32, time: f32) -> Option<[u8;
                 }
                 if cx.abs() < 0.50 {
                     if v > 0.40 && v < 0.52 && cx > -0.18 {
-                        return Some([62, 66, 74, 0]); // Shotgun
+                        return Some(if v < 0.45 {
+                            [92, 98, 108, 0]
+                        } else {
+                            [54, 58, 66, 0]
+                        }); // Shaded shotgun
                     }
-                    return Some([150, 96, 56, 0]); // Rust-brown Quake armor
+                    if v > 0.56 {
+                        return Some([58, 46, 38, 0]); // Utility belt
+                    }
+                    let shade = 1.0 - cx.abs() * 0.42;
+                    return Some([
+                        (158.0 * shade) as u8,
+                        (100.0 * shade) as u8,
+                        (58.0 * shade) as u8,
+                        0,
+                    ]); // Shaded rust-brown Quake armor
                 }
                 return None;
             }
             let ll = cx < -0.06 && cx > -0.40 && v < (0.98 + stride).min(1.0);
             let rl = cx > 0.06 && cx < 0.40 && v < (0.98 - stride).min(1.0);
             if ll || rl {
-                Some([106, 76, 52, 0])
+                if v > 0.84 {
+                    Some([54, 42, 34, 0]) // Combat boots
+                } else {
+                    Some([106, 76, 52, 0])
+                }
             } else {
                 None
             }
         }
         QuakeSpriteKind::Ogre => {
             if !s.alive {
-                if cx.abs() > 0.90 || v < 0.34 {
+                let dy = (v - 0.72) / 0.28;
+                let d2 = cx * cx * 1.1 + dy * dy;
+                if d2 > 1.0 {
                     return None;
                 }
-                return Some([126, 98, 68, 0]);
+                let shade = 1.0 - d2 * 0.35;
+                return Some([
+                    (126.0 * shade) as u8,
+                    (96.0 * shade) as u8,
+                    (66.0 * shade) as u8,
+                    0,
+                ]);
             }
             let stride = s.anim_phase.sin() * 0.07;
             if v < 0.24 {
-                if cx.abs() < 0.34 && v > 0.05 {
-                    if v > 0.12 && v < 0.19 && cx.abs() > 0.06 && cx.abs() < 0.24 {
+                let hy = (v - 0.145) / 0.095;
+                if cx * cx * 8.5 + hy * hy < 1.0 {
+                    if v > 0.12 && v < 0.19 && cx.abs() > 0.06 && cx.abs() < 0.22 {
                         return Some([255, 185, 42, 1]); // Amber eyes
                     }
-                    return Some([172, 142, 106, 0]);
+                    let shade = 1.0 - cx.abs() * 0.55;
+                    return Some([
+                        (176.0 * shade) as u8,
+                        (144.0 * shade) as u8,
+                        (106.0 * shade) as u8,
+                        0,
+                    ]);
                 }
                 return None;
             }
             if v < 0.68 {
                 if cx < -0.45 && cx > -0.92 && v > 0.30 && v < 0.56 {
-                    // Chainsaw blade
-                    return Some([175, 180, 188, 0]);
+                    // Chainsaw blade with dark housing
+                    return Some(if v > 0.44 {
+                        [96, 86, 74, 0]
+                    } else {
+                        [182, 188, 196, 0]
+                    });
                 }
                 if s.attacking && cx > 0.48 && cx < 0.92 && v > 0.30 && v < 0.52 {
                     return Some([255, 160, 42, 1]);
                 }
                 if cx.abs() < 0.64 {
-                    let shade = 1.0 - cx.abs() * 0.28;
+                    if v > 0.58 {
+                        return Some([66, 52, 38, 0]); // Belt
+                    }
+                    let shade = 1.0 - cx.abs() * 0.34;
                     return Some([
-                        (158.0 * shade) as u8,
-                        (122.0 * shade) as u8,
+                        (162.0 * shade) as u8,
+                        (124.0 * shade) as u8,
                         (82.0 * shade) as u8,
                         0,
                     ]);
@@ -1191,37 +1272,64 @@ fn sample_quake_sprite(s: QuakeSprite, u: f32, v: f32, time: f32) -> Option<[u8;
             let ll = cx < -0.08 && cx > -0.48 && v < (0.98 + stride).min(1.0);
             let rl = cx > 0.08 && cx < 0.48 && v < (0.98 - stride).min(1.0);
             if ll || rl {
-                Some([118, 88, 58, 0])
+                if v > 0.85 {
+                    Some([62, 48, 34, 0])
+                } else {
+                    Some([118, 88, 58, 0])
+                }
             } else {
                 None
             }
         }
         QuakeSpriteKind::Fiend => {
             if !s.alive {
-                if cx.abs() > 0.88 || v < 0.40 {
+                let dy = (v - 0.74) / 0.26;
+                let d2 = cx * cx * 1.15 + dy * dy;
+                if d2 > 1.0 {
                     return None;
                 }
-                return Some([138, 66, 48, 0]);
+                let shade = 1.0 - d2 * 0.35;
+                return Some([
+                    (138.0 * shade) as u8,
+                    (66.0 * shade) as u8,
+                    (48.0 * shade) as u8,
+                    0,
+                ]);
             }
             let stride = s.anim_phase.sin() * 0.09;
-            if v < 0.38 && cx.abs() < 0.48 {
-                if v > 0.16 && v < 0.26 && cx.abs() > 0.08 && cx.abs() < 0.30 {
-                    return Some([255, 220, 60, 1]); // Yellow predator eyes
+            if v < 0.38 {
+                let hy = (v - 0.21) / 0.17;
+                if cx * cx * 4.4 + hy * hy < 1.0 {
+                    if v > 0.16 && v < 0.26 && cx.abs() > 0.08 && cx.abs() < 0.28 {
+                        return Some([255, 220, 60, 1]); // Yellow predator eyes
+                    }
+                    let shade = 1.0 - cx.abs() * 0.42;
+                    return Some([
+                        (172.0 * shade) as u8,
+                        (84.0 * shade) as u8,
+                        (56.0 * shade) as u8,
+                        0,
+                    ]);
                 }
-                return Some([168, 82, 54, 0]);
+                return None;
             }
             if v < 0.72 && cx.abs() < 0.76 {
                 let claw = cx.abs() > 0.54 && v > 0.34 && v < 0.66;
-                return Some(if claw {
-                    [225, 212, 188, 0]
-                } else {
-                    [152, 74, 48, 0]
-                });
+                if claw {
+                    return Some([225, 212, 188, 0]);
+                }
+                let shade = 1.0 - cx.abs() * 0.36;
+                return Some([
+                    (156.0 * shade) as u8,
+                    (76.0 * shade) as u8,
+                    (50.0 * shade) as u8,
+                    0,
+                ]);
             }
             let ll = cx < -0.10 && cx > -0.52 && v < (0.98 + stride).min(1.0);
             let rl = cx > 0.10 && cx < 0.52 && v < (0.98 - stride).min(1.0);
             if ll || rl {
-                Some([128, 62, 42, 0])
+                Some([124, 58, 40, 0])
             } else {
                 None
             }

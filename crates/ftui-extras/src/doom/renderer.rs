@@ -861,6 +861,9 @@ impl DoomRenderer {
 
         for idx_i in 0..self.sprite_order.len() {
             let (e_idx, vx) = self.sprite_order[idx_i];
+            if vx < 32.0 {
+                continue;
+            }
             let e = entities[e_idx];
             let dx = e.x - player_x;
             let dy = e.y - player_y;
@@ -870,34 +873,40 @@ impl DoomRenderer {
             let (base_w, base_h) = match e.kind {
                 SpriteKind::Barrel => {
                     if e.explosion > 0.0 {
-                        (60.0, 60.0)
+                        (56.0, 56.0)
                     } else {
-                        (26.0, 38.0)
+                        (24.0, 34.0)
                     }
                 }
                 SpriteKind::Imp => {
                     if e.alive {
                         (40.0, 56.0)
                     } else {
-                        (46.0, 18.0)
+                        (42.0, 14.0)
                     }
                 }
                 SpriteKind::Trooper => {
                     if e.alive {
                         (36.0, 54.0)
                     } else {
-                        (44.0, 16.0)
+                        (40.0, 14.0)
                     }
                 }
-                SpriteKind::Armor => (28.0, 26.0),
-                SpriteKind::Medkit => (24.0, 18.0),
+                SpriteKind::Armor => (26.0, 24.0),
+                SpriteKind::Medkit => (22.0, 16.0),
                 SpriteKind::TechLamp => (24.0, 58.0),
-                SpriteKind::Fireball => (18.0, 18.0),
+                SpriteKind::Fireball => (16.0, 16.0),
                 SpriteKind::BulletPuff => (14.0, 14.0),
             };
 
-            let spr_w = base_w * h_proj / vx;
-            let spr_h = base_h * v_proj / vx;
+            let mut spr_w = base_w * h_proj / vx;
+            let mut spr_h = base_h * v_proj / vx;
+            let max_h = (height as f32) * 0.68;
+            if spr_h > max_h {
+                let scale = max_h / spr_h;
+                spr_w *= scale;
+                spr_h = max_h;
+            }
             if spr_w < 1.0 || spr_h < 1.0 {
                 continue;
             }
@@ -954,7 +963,7 @@ impl DoomRenderer {
                         } else {
                             shade_rgb_tinted(r, g, b, spr_r, spr_g, spr_b)
                         };
-                        if e.hit_flash > 0.01 {
+                        if e.alive && e.hit_flash > 0.01 {
                             let hf = e.hit_flash.clamp(0.0, 1.0);
                             color = PackedRgba::rgb(
                                 lerp_u8(color.r(), 255, hf),
@@ -1477,14 +1486,22 @@ fn sample_sprite_pixel(e: SpriteRenderItem, u: f32, v: f32, time: f32) -> Option
         }
         SpriteKind::Imp => {
             if !e.alive {
-                // Fallen demon silhouette + dark blood pool on the floor
-                if cx.abs() > 0.88 || v < 0.32 {
+                // Organic low-profile fallen demon + crimson pool on the floor
+                let ey = (v - 0.72) / 0.28;
+                let d2 = (cx / 0.84).powi(2) + ey * ey;
+                if d2 > 1.0 {
                     return None;
                 }
-                if v > 0.65 && cx.abs() > 0.55 {
-                    return Some([120, 22, 20, 0]);
+                if d2 > 0.62 {
+                    return Some([112, 20, 18, 0]);
                 }
-                return Some([128, 60, 44, 0]);
+                let shade = (1.0 - d2 * 0.4).clamp(0.55, 1.0);
+                return Some([
+                    (136.0 * shade) as u8,
+                    (64.0 * shade) as u8,
+                    (44.0 * shade) as u8,
+                    0,
+                ]);
             }
             let stride = e.anim_phase.sin() * 0.08;
             // Head + spikes/horns
@@ -1541,26 +1558,46 @@ fn sample_sprite_pixel(e: SpriteRenderItem, u: f32, v: f32, time: f32) -> Option
         }
         SpriteKind::Trooper => {
             if !e.alive {
-                if cx.abs() > 0.86 || v < 0.34 {
+                // Organic low-profile fallen trooper + dark crimson pool
+                let ey = (v - 0.72) / 0.28;
+                let d2 = (cx / 0.82).powi(2) + ey * ey;
+                if d2 > 1.0 {
                     return None;
                 }
-                if v > 0.66 && cx.abs() > 0.52 {
-                    return Some([118, 22, 22, 0]);
+                if d2 > 0.62 {
+                    return Some([114, 22, 20, 0]);
                 }
-                return Some([104, 96, 72, 0]);
+                let shade = (1.0 - d2 * 0.4).clamp(0.55, 1.0);
+                return Some([
+                    (106.0 * shade) as u8,
+                    (112.0 * shade) as u8,
+                    (76.0 * shade) as u8,
+                    0,
+                ]);
             }
             let stride = e.anim_phase.sin() * 0.07;
             if v < 0.25 {
                 if cx.abs() < 0.30 && v > 0.04 {
+                    let hshade = (1.0 - (cx / 0.30).powi(2) * 0.28).clamp(0.65, 1.0);
                     if v < 0.14 {
-                        // Green marine helmet
-                        return Some([86, 118, 76, 0]);
+                        // Shaded green marine helmet
+                        return Some([
+                            (86.0 * hshade) as u8,
+                            (124.0 * hshade) as u8,
+                            (78.0 * hshade) as u8,
+                            0,
+                        ]);
                     }
-                    if v < 0.21 && cx.abs() < 0.23 {
+                    if v < 0.21 && cx.abs() < 0.22 {
                         // Glowing red possessed visor
                         return Some([245, 55, 42, 1]);
                     }
-                    return Some([192, 156, 128, 0]);
+                    return Some([
+                        (188.0 * hshade) as u8,
+                        (150.0 * hshade) as u8,
+                        (122.0 * hshade) as u8,
+                        0,
+                    ]);
                 }
                 return None;
             }
@@ -1570,10 +1607,25 @@ fn sample_sprite_pixel(e: SpriteRenderItem, u: f32, v: f32, time: f32) -> Option
                     return Some([255, 225, 110, 1]);
                 }
                 if cx.abs() < 0.48 {
+                    let tshade = (1.0 - (cx / 0.48).powi(2) * 0.34).clamp(0.58, 1.0);
                     if v > 0.39 && v < 0.51 && cx > -0.22 {
-                        return Some([52, 56, 66, 0]);
+                        return Some([
+                            (58.0 * tshade) as u8,
+                            (62.0 * tshade) as u8,
+                            (74.0 * tshade) as u8,
+                            0,
+                        ]);
                     }
-                    return Some([118, 140, 96, 0]);
+                    if v > 0.57 {
+                        // Dark tactical belt
+                        return Some([52, 48, 42, 0]);
+                    }
+                    return Some([
+                        (118.0 * tshade) as u8,
+                        (142.0 * tshade) as u8,
+                        (96.0 * tshade) as u8,
+                        0,
+                    ]);
                 }
                 return None;
             }
