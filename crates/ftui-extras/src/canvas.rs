@@ -956,11 +956,29 @@ impl Painter {
     }
 
     /// Compute the block character for a 2×2 sub-pixel block.
+    ///
+    /// When all four sub-pixels are set with distinct colors, partitions them
+    /// into the minimum-error 2-color quadrant glyph (`fg` + `bg`) so dense
+    /// full-color canvases preserve 2×2 sub-pixel sharpness instead of
+    /// collapsing to a single-color `'█'`.
     fn block_cell(&self, px_x: i32, px_y: i32) -> (char, Option<PackedRgba>, Option<PackedRgba>) {
         let tl = self.get(px_x, px_y);
         let tr = self.get(px_x + 1, px_y);
         let bl = self.get(px_x, px_y + 1);
         let br = self.get(px_x + 1, px_y + 1);
+
+        if tl && tr && bl && br {
+            let c0 = self.color_at(px_x, px_y);
+            let c1 = self.color_at(px_x + 1, px_y);
+            let c2 = self.color_at(px_x, px_y + 1);
+            let c3 = self.color_at(px_x + 1, px_y + 1);
+            if let (Some(c0), Some(c1), Some(c2), Some(c3)) = (c0, c1, c2, c3) {
+                if c0 != c1 || c0 != c2 || c0 != c3 {
+                    return Self::quantize_quadrant([c0, c1, c2, c3]);
+                }
+                return ('█', Some(c0), None);
+            }
+        }
 
         let first_color = self.first_set_color(&[
             (px_x, px_y),
@@ -989,6 +1007,87 @@ impl Painter {
         };
 
         (ch, first_color, None)
+    }
+
+    /// Optimal 2-color quantization for a fully covered 2×2 RGB quadrant.
+    ///
+    /// Evaluates all 7 non-trivial bipartitions using exact integer SSE
+    /// (`6 * SSE`, avoiding divisions) and emits the best quadrant glyph with
+    /// exact cluster mean `fg` and `bg` colors.
+    #[inline]
+    fn quantize_quadrant(c: [PackedRgba; 4]) -> (char, Option<PackedRgba>, Option<PackedRgba>) {
+        #[inline]
+        fn dist2(a: PackedRgba, b: PackedRgba) -> u32 {
+            let dr = i32::from(a.r()) - i32::from(b.r());
+            let dg = i32::from(a.g()) - i32::from(b.g());
+            let db = i32::from(a.b()) - i32::from(b.b());
+            // Perceptually weighted squared distance (2:4:1 red:green:blue).
+            (2 * dr * dr + 4 * dg * dg + db * db) as u32
+        }
+
+        #[inline]
+        fn avg2(a: PackedRgba, b: PackedRgba) -> PackedRgba {
+            PackedRgba::rgba(
+                ((u16::from(a.r()) + u16::from(b.r()) + 1) / 2) as u8,
+                ((u16::from(a.g()) + u16::from(b.g()) + 1) / 2) as u8,
+                ((u16::from(a.b()) + u16::from(b.b()) + 1) / 2) as u8,
+                ((u16::from(a.a()) + u16::from(b.a()) + 1) / 2) as u8,
+            )
+        }
+
+        #[inline]
+        fn avg3(a: PackedRgba, b: PackedRgba, d: PackedRgba) -> PackedRgba {
+            PackedRgba::rgba(
+                ((u16::from(a.r()) + u16::from(b.r()) + u16::from(d.r()) + 1) / 3) as u8,
+                ((u16::from(a.g()) + u16::from(b.g()) + u16::from(d.g()) + 1) / 3) as u8,
+                ((u16::from(a.b()) + u16::from(b.b()) + u16::from(d.b()) + 1) / 3) as u8,
+                ((u16::from(a.a()) + u16::from(b.a()) + u16::from(d.a()) + 1) / 3) as u8,
+            )
+        }
+
+        let d01 = dist2(c[0], c[1]);
+        let d02 = dist2(c[0], c[2]);
+        let d03 = dist2(c[0], c[3]);
+        let d12 = dist2(c[1], c[2]);
+        let d13 = dist2(c[1], c[3]);
+        let d23 = dist2(c[2], c[3]);
+
+        // 7 partitions: (6 * SSE, partition_id).
+        // 0: {0} vs {1,2,3} ('▘')
+        // 1: {1} vs {0,2,3} ('▝')
+        // 2: {2} vs {0,1,3} ('▖')
+        // 3: {3} vs {0,1,2} ('▗')
+        // 4: {0,1} vs {2,3} ('▀')
+        // 5: {0,2} vs {1,3} ('▌')
+        // 6: {0,3} vs {1,2} ('▚')
+        let costs = [
+            2 * (d12 + d13 + d23),
+            2 * (d02 + d03 + d23),
+            2 * (d01 + d03 + d13),
+            2 * (d01 + d02 + d12),
+            3 * (d01 + d23),
+            3 * (d02 + d13),
+            3 * (d03 + d12),
+        ];
+
+        let mut best_idx = 0usize;
+        let mut best_cost = costs[0];
+        for (i, &cost) in costs.iter().enumerate().skip(1) {
+            if cost < best_cost {
+                best_cost = cost;
+                best_idx = i;
+            }
+        }
+
+        match best_idx {
+            0 => ('▘', Some(c[0]), Some(avg3(c[1], c[2], c[3]))),
+            1 => ('▝', Some(c[1]), Some(avg3(c[0], c[2], c[3]))),
+            2 => ('▖', Some(c[2]), Some(avg3(c[0], c[1], c[3]))),
+            3 => ('▗', Some(c[3]), Some(avg3(c[0], c[1], c[2]))),
+            4 => ('▀', Some(avg2(c[0], c[1])), Some(avg2(c[2], c[3]))),
+            5 => ('▌', Some(avg2(c[0], c[2])), Some(avg2(c[1], c[3]))),
+            _ => ('▚', Some(avg2(c[0], c[3])), Some(avg2(c[1], c[2]))),
+        }
     }
 
     /// Compute the half-block character for a 1×2 sub-pixel block.
@@ -1829,6 +1928,48 @@ mod tests {
         assert_eq!(ch, '▀');
         assert_eq!(fg, Some(red));
         assert_eq!(bg, Some(blue));
+    }
+
+    #[test]
+    fn block_cell_quantizes_multicolor_quadrants() {
+        let red = PackedRgba::rgb(240, 20, 20);
+        let blue = PackedRgba::rgb(20, 40, 240);
+
+        // Vertical split: left column red, right column blue -> '▌'
+        let mut p = Painter::new(2, 2, Mode::Block);
+        p.point_colored(0, 0, red);
+        p.point_colored(0, 1, red);
+        p.point_colored(1, 0, blue);
+        p.point_colored(1, 1, blue);
+        assert_eq!(p.block_cell(0, 0), ('▌', Some(red), Some(blue)));
+
+        // Horizontal split: top row red, bottom row blue -> '▀'
+        p.point_colored(0, 0, red);
+        p.point_colored(1, 0, red);
+        p.point_colored(0, 1, blue);
+        p.point_colored(1, 1, blue);
+        assert_eq!(p.block_cell(0, 0), ('▀', Some(red), Some(blue)));
+
+        // Single outlier quadrant: top-right red, rest blue -> '▝'
+        p.point_colored(0, 0, blue);
+        p.point_colored(1, 0, red);
+        p.point_colored(0, 1, blue);
+        p.point_colored(1, 1, blue);
+        assert_eq!(p.block_cell(0, 0), ('▝', Some(red), Some(blue)));
+
+        // Diagonal checkerboard: tl/br red, tr/bl blue -> '▚'
+        p.point_colored(0, 0, red);
+        p.point_colored(1, 0, blue);
+        p.point_colored(0, 1, blue);
+        p.point_colored(1, 1, red);
+        assert_eq!(p.block_cell(0, 0), ('▚', Some(red), Some(blue)));
+
+        // Uniform color stays solid '█' with bg=None
+        p.point_colored(0, 0, red);
+        p.point_colored(1, 0, red);
+        p.point_colored(0, 1, red);
+        p.point_colored(1, 1, red);
+        assert_eq!(p.block_cell(0, 0), ('█', Some(red), None));
     }
 
     #[test]

@@ -40,7 +40,7 @@ use self::framebuffer::DoomFramebuffer;
 use self::map::DoomMap;
 use self::palette::DoomPalette;
 use self::player::Player;
-use self::renderer::{DoomRenderer, RenderStats, SpriteKind, SpriteRenderItem};
+use self::renderer::{DoomRenderer, DynamicLight, RenderStats, SpriteKind, SpriteRenderItem};
 use self::wad::WadFile;
 
 /// Runtime interactive sprite entity (barrels, pickups, lamps, demon targets).
@@ -55,6 +55,33 @@ struct DoomEntity {
     hit_flash: f32,
     explosion: f32,
     light: u8,
+    anim_phase: f32,
+    attack_timer: f32,
+    attack_cooldown: f32,
+    alerted: bool,
+    fuse_delay: f32,
+}
+
+/// Active flying monster projectile (e.g. Imp plasma fireball).
+#[derive(Debug, Clone, Copy)]
+struct DoomProjectile {
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    life: f32,
+    damage: i32,
+}
+
+/// Brief wall/impact hitscan spark puff.
+#[derive(Debug, Clone, Copy)]
+struct DoomPuff {
+    x: f32,
+    y: f32,
+    z: f32,
+    age: f32,
 }
 
 /// The main Doom engine, encapsulating all state.
@@ -80,6 +107,10 @@ pub struct DoomEngine {
     pub fire_flash: f32,
     /// Weapon recoil kick animation (0.0-1.0).
     pub weapon_recoil: f32,
+    /// Weapon fire rate cooldown in seconds.
+    fire_cooldown: f32,
+    /// Weapon pump / rotary barrel spin animation phase.
+    weapon_anim: f32,
     /// Active weapon slot (0 = Pistol, 1 = Shotgun, 2 = Chaingun).
     pub weapon: u8,
     /// Current ammo count.
@@ -90,10 +121,38 @@ pub struct DoomEngine {
     pub total_enemies: u32,
     /// Brief crosshair hit-confirmation flash (0.0-1.0).
     pub hit_marker: f32,
+    /// Classic Doom red pain screen tint (0.0-1.0).
+    pub pain_flash: f32,
+    /// Classic Doom gold pickup screen tint (0.0-1.0).
+    pub pickup_flash: f32,
+    /// Toxic green nukage hazard tint (0.0-1.0).
+    pub nukage_flash: f32,
+    /// Timer for periodic nukage floor damage.
+    nukage_tick: f32,
+    /// Auto-respawn timer after death (0.0 when alive).
+    dead_timer: f32,
+    /// Whether the player has reached the E1M1 exit chamber.
+    pub exit_reached: bool,
+    /// Desired normalized forward/back input applied at fixed 35 Hz ticks.
+    wish_fwd: f32,
+    /// Desired normalized strafe input applied at fixed 35 Hz ticks.
+    wish_strafe: f32,
+    /// Whether attract-mode auto-pilot demo patrol is currently driving the camera.
+    attract_mode: bool,
+    /// Current waypoint index for attract-mode patrol.
+    attract_wp: usize,
+    /// Cooldown between attract-mode demo shots.
+    attract_fire_cd: f32,
     /// Live runtime entities spawned from map things.
     entities: Vec<DoomEntity>,
+    /// Active flying projectiles.
+    projectiles: Vec<DoomProjectile>,
+    /// Brief bullet impact sparks.
+    puffs: Vec<DoomPuff>,
     /// Reusable sprite submission buffer.
     sprite_buf: Vec<SpriteRenderItem>,
+    /// Reusable dynamic point-light submission buffer.
+    light_buf: Vec<DynamicLight>,
     /// Whether the E1M1 procedural map is loaded (for respawn/reset).
     loaded_e1m1: bool,
     /// Show minimap overlay.
@@ -133,13 +192,29 @@ impl DoomEngine {
             time: 0.0,
             fire_flash: 0.0,
             weapon_recoil: 0.0,
+            fire_cooldown: 0.0,
+            weapon_anim: 0.0,
             weapon: 1, // Iconic Doom Shotgun
             ammo: 50,
             kills: 0,
             total_enemies: 0,
             hit_marker: 0.0,
+            pain_flash: 0.0,
+            pickup_flash: 0.0,
+            nukage_flash: 0.0,
+            nukage_tick: 0.0,
+            dead_timer: 0.0,
+            exit_reached: false,
+            wish_fwd: 0.0,
+            wish_strafe: 0.0,
+            attract_mode: false,
+            attract_wp: 0,
+            attract_fire_cd: 1.5,
             entities: Vec::new(),
+            projectiles: Vec::new(),
+            puffs: Vec::new(),
             sprite_buf: Vec::new(),
+            light_buf: Vec::new(),
             loaded_e1m1: false,
             show_minimap: false,
             show_perf: false,
@@ -240,14 +315,60 @@ impl DoomEngine {
         }
         self.fire_flash = 0.0;
         self.weapon_recoil = 0.0;
+        self.fire_cooldown = 0.0;
+        self.weapon_anim = 0.0;
         self.hit_marker = 0.0;
+        self.pain_flash = 0.0;
+        self.pickup_flash = 0.0;
+        self.nukage_flash = 0.0;
+        self.nukage_tick = 0.0;
+        self.dead_timer = 0.0;
+        self.exit_reached = false;
+        self.wish_fwd = 0.0;
+        self.wish_strafe = 0.0;
+        self.attract_wp = 0;
+        self.attract_fire_cd = 1.5;
+        self.projectiles.clear();
+        self.puffs.clear();
+    }
+
+    /// Enable or disable live attract-mode demo patrol.
+    pub fn set_attract_mode(&mut self, enabled: bool) {
+        self.attract_mode = enabled;
+        if !enabled {
+            self.wish_fwd = 0.0;
+            self.wish_strafe = 0.0;
+        }
+    }
+
+    /// Whether attract-mode demo patrol is currently active.
+    pub const fn is_attract_mode(&self) -> bool {
+        self.attract_mode
+    }
+
+    /// Hand control from attract mode directly to the player.
+    pub fn engage_player_control(&mut self) {
+        if self.attract_mode {
+            self.attract_mode = false;
+            self.wish_fwd = 0.0;
+            self.wish_strafe = 0.0;
+        }
+    }
+
+    /// Set continuous normalized desired movement `(-1.0..=1.0)` applied inside
+    /// the fixed 35 Hz Doom physics tick so walk/run speed is framerate-independent.
+    pub fn set_wish_move(&mut self, forward: f32, strafe: f32) {
+        self.wish_fwd = forward.clamp(-1.0, 1.0);
+        self.wish_strafe = strafe.clamp(-1.0, 1.0);
     }
 
     /// Populate interactive sprite entities from map `things`.
     fn spawn_entities_from_map(&mut self, map: &DoomMap) {
         self.entities.clear();
+        self.projectiles.clear();
+        self.puffs.clear();
         let mut enemies = 0u32;
-        for thing in &map.things {
+        for (i, thing) in map.things.iter().enumerate() {
             let (kind, hp) = match thing.thing_type {
                 2035 => (SpriteKind::Barrel, 20),
                 3001 => {
@@ -276,6 +397,11 @@ impl DoomEngine {
                 hit_flash: 0.0,
                 explosion: 0.0,
                 light,
+                anim_phase: i as f32 * 1.1,
+                attack_timer: 0.0,
+                attack_cooldown: 1.4 + (i % 4) as f32 * 0.45,
+                alerted: false,
+                fuse_delay: 0.0,
             });
         }
         self.total_enemies = enemies;
@@ -296,6 +422,24 @@ impl DoomEngine {
     pub fn update(&mut self, dt: f64) {
         let dt = dt.clamp(0.0, 0.25);
         self.time += dt;
+        let dt_f = dt as f32;
+
+        // Handle death countdown -> auto-respawn
+        if self.dead_timer > 0.0 {
+            self.dead_timer = (self.dead_timer - dt_f).max(0.0);
+            self.pain_flash = (self.pain_flash + dt_f * 0.5).min(0.85);
+            if self.dead_timer == 0.0 {
+                let was_attract = self.attract_mode;
+                self.reset();
+                self.attract_mode = was_attract;
+            }
+            return;
+        }
+
+        // Optional live attract-mode demo patrol (drives camera + occasional combat)
+        if self.attract_mode && self.loaded_e1m1 {
+            self.step_attract_mode(dt_f);
+        }
 
         // Accumulate time for fixed-rate game ticks (capped to prevent catchup spirals)
         self.tick_accumulator += dt;
@@ -309,49 +453,473 @@ impl DoomEngine {
             self.tick_accumulator = self.tick_accumulator.min(DOOM_TICK_SECS);
         }
 
-        let dt_f = dt as f32;
         if self.fire_flash > 0.0 {
-            self.fire_flash = (self.fire_flash - dt_f * 8.0).max(0.0);
+            self.fire_flash = (self.fire_flash - dt_f * 8.5).max(0.0);
         }
         if self.weapon_recoil > 0.0 {
-            self.weapon_recoil = (self.weapon_recoil - dt_f * 5.0).max(0.0);
+            self.weapon_recoil = (self.weapon_recoil - dt_f * 5.2).max(0.0);
+        }
+        if self.fire_cooldown > 0.0 {
+            self.fire_cooldown = (self.fire_cooldown - dt_f).max(0.0);
+        }
+        if self.weapon_anim > 0.0 {
+            self.weapon_anim = (self.weapon_anim - dt_f * 2.8).max(0.0);
         }
         if self.hit_marker > 0.0 {
             self.hit_marker = (self.hit_marker - dt_f * 4.5).max(0.0);
         }
+        if self.pain_flash > 0.0 {
+            self.pain_flash = (self.pain_flash - dt_f * 2.2).max(0.0);
+        }
+        if self.pickup_flash > 0.0 {
+            self.pickup_flash = (self.pickup_flash - dt_f * 2.8).max(0.0);
+        }
+        if self.nukage_flash > 0.0 {
+            self.nukage_flash = (self.nukage_flash - dt_f * 2.0).max(0.0);
+        }
 
-        // Decay entity hit flashes, advance barrel explosions, and collect nearby pickups
-        for ent in &mut self.entities {
+        // Sector specials: damaging nukage slime (special == 5) and exit chamber (special == 11)
+        let sector_special = self
+            .map
+            .as_ref()
+            .and_then(|map| map.point_sector(self.player.x, self.player.y))
+            .map(|sec| sec.special);
+        if let Some(special) = sector_special {
+            if special == 5 && self.player.on_ground && !self.player.noclip {
+                self.nukage_flash = self.nukage_flash.max(0.35);
+                self.nukage_tick += dt_f;
+                if self.nukage_tick >= 0.75 {
+                    self.nukage_tick = 0.0;
+                    self.apply_player_damage(5);
+                }
+            } else {
+                self.nukage_tick = 0.0;
+            }
+            if special == 11 {
+                self.exit_reached = true;
+            }
+        }
+
+        // Decay bullet puffs
+        for puff in &mut self.puffs {
+            puff.age += dt_f * 4.2;
+        }
+        self.puffs.retain(|p| p.age < 1.0);
+
+        // Step flying enemy projectiles (Imp fireballs)
+        self.step_projectiles(dt_f);
+
+        // Step entity AI, delayed barrel chain-detonations, flashes, explosions, and pickups
+        self.step_entities(dt_f);
+    }
+
+    /// Apply damage to the player with classic 50% green-armor absorption and pain flash.
+    fn apply_player_damage(&mut self, amount: i32) {
+        if amount <= 0 || self.player.god_mode || self.attract_mode || self.dead_timer > 0.0 {
+            return;
+        }
+        let absorbed = (amount / 2).min(self.player.armor);
+        self.player.armor -= absorbed;
+        let remaining = (amount - absorbed).max(1);
+        self.player.health = (self.player.health - remaining).max(0);
+        self.pain_flash = (self.pain_flash + 0.55).min(0.9);
+        if self.player.health == 0 {
+            self.dead_timer = 1.6;
+        }
+    }
+
+    /// Drive a scenic live Doom demo loop until the player touches any control.
+    fn step_attract_mode(&mut self, dt_f: f32) {
+        // Waypoint circuit: Hangar -> East Stair -> Bridge -> West Hangar -> North Courtyard -> Hangar
+        const WAYPOINTS: [(f32, f32); 6] = [
+            (150.0, 0.0),
+            (460.0, 0.0),
+            (740.0, 0.0),
+            (440.0, -30.0),
+            (0.0, 40.0),
+            (0.0, 290.0),
+        ];
+
+        let (wx, wy) = WAYPOINTS[self.attract_wp % WAYPOINTS.len()];
+        let dx = wx - self.player.x;
+        let dy = wy - self.player.y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 44.0 {
+            self.attract_wp = (self.attract_wp + 1) % WAYPOINTS.len();
+        }
+
+        let desired_angle = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
+        let mut diff = desired_angle - self.player.angle;
+        if diff > std::f32::consts::PI {
+            diff -= std::f32::consts::TAU;
+        } else if diff < -std::f32::consts::PI {
+            diff += std::f32::consts::TAU;
+        }
+        let turn_step = diff.clamp(-1.8 * dt_f, 1.8 * dt_f);
+        self.player
+            .look(turn_step, -self.player.pitch * (dt_f * 4.0).min(1.0));
+        self.wish_fwd = if diff.abs() < 0.65 { 0.62 } else { 0.20 };
+        self.wish_strafe = 0.0;
+
+        // Occasionally blast an enemy or barrel directly in front of the demo camera
+        self.attract_fire_cd = (self.attract_fire_cd - dt_f).max(0.0);
+        if self.attract_fire_cd <= 0.0 {
+            let cos_a = self.player.angle.cos();
+            let sin_a = self.player.angle.sin();
+            let has_target = self.entities.iter().any(|e| {
+                if !e.alive
+                    || !matches!(
+                        e.kind,
+                        SpriteKind::Imp | SpriteKind::Trooper | SpriteKind::Barrel
+                    )
+                {
+                    return false;
+                }
+                let edx = e.x - self.player.x;
+                let edy = e.y - self.player.y;
+                let fwd = edx * cos_a + edy * sin_a;
+                let side = (-edx * sin_a + edy * cos_a).abs();
+                fwd > 40.0 && fwd < 380.0 && side < 36.0
+            });
+            if has_target {
+                self.fire();
+                self.attract_fire_cd = 1.25;
+            }
+        }
+    }
+
+    /// Advance flying enemy fireballs against walls and the player.
+    fn step_projectiles(&mut self, dt_f: f32) {
+        let mut damage_to_player = 0i32;
+        let px = self.player.x;
+        let py = self.player.y;
+        let pz_mid = self.player.view_z - 12.0;
+
+        let mut i = 0;
+        while i < self.projectiles.len() {
+            let mut p = self.projectiles[i];
+            p.life -= dt_f;
+            let nx = p.x + p.vx * dt_f;
+            let ny = p.y + p.vy * dt_f;
+            let nz = p.z + p.vz * dt_f;
+
+            let hit_wall = self.map.as_ref().is_some_and(|m| {
+                let seg_dx = nx - p.x;
+                let seg_dy = ny - p.y;
+                let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy).sqrt();
+                if seg_len < 1e-4 {
+                    return false;
+                }
+                let wall_d = raycast_wall_3d(
+                    m,
+                    p.x,
+                    p.y,
+                    p.z,
+                    seg_dx / seg_len,
+                    seg_dy / seg_len,
+                    (nz - p.z) / seg_len,
+                );
+                wall_d <= seg_len + 6.0
+            });
+
+            let pdx = nx - px;
+            let pdy = ny - py;
+            let hit_player = pdx * pdx + pdy * pdy < 24.0 * 24.0 && (nz - pz_mid).abs() < 34.0;
+
+            if hit_player {
+                damage_to_player += p.damage;
+                self.puffs.push(DoomPuff {
+                    x: nx,
+                    y: ny,
+                    z: nz,
+                    age: 0.0,
+                });
+                self.projectiles.swap_remove(i);
+            } else if hit_wall || p.life <= 0.0 {
+                self.puffs.push(DoomPuff {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    age: 0.0,
+                });
+                self.projectiles.swap_remove(i);
+            } else {
+                p.x = nx;
+                p.y = ny;
+                p.z = nz;
+                self.projectiles[i] = p;
+                i += 1;
+            }
+        }
+        if damage_to_player > 0 {
+            self.apply_player_damage(damage_to_player);
+        }
+    }
+
+    /// Advance entity AI, pickups, flashes, and barrel chain-detonations.
+    fn step_entities(&mut self, dt_f: f32) {
+        let px = self.player.x;
+        let py = self.player.y;
+        let pz = self.player.view_z;
+        let mut pending_detonations: Vec<usize> = Vec::new();
+        let mut trooper_damage = 0i32;
+
+        for idx in 0..self.entities.len() {
+            let ent = &mut self.entities[idx];
             if ent.hit_flash > 0.0 {
                 ent.hit_flash = (ent.hit_flash - dt_f * 6.0).max(0.0);
             }
+            if ent.attack_timer > 0.0 {
+                ent.attack_timer = (ent.attack_timer - dt_f).max(0.0);
+            }
             if ent.explosion > 0.0 {
-                ent.explosion += dt_f * 3.0;
+                ent.explosion += dt_f * 2.8;
                 if ent.explosion >= 1.0 {
                     ent.explosion = 0.0;
                 }
             }
-            if ent.alive && matches!(ent.kind, SpriteKind::Armor | SpriteKind::Medkit) {
-                let dx = ent.x - self.player.x;
-                let dy = ent.y - self.player.y;
+            // Staggered barrel chain-reaction fuse
+            if ent.alive && ent.fuse_delay > 0.0 {
+                ent.fuse_delay -= dt_f;
+                if ent.fuse_delay <= 0.0 {
+                    pending_detonations.push(idx);
+                }
+                continue;
+            }
+            if !ent.alive {
+                continue;
+            }
+
+            // Pickups: only consume when player actually needs health/armor
+            if matches!(ent.kind, SpriteKind::Armor | SpriteKind::Medkit) {
+                let dx = ent.x - px;
+                let dy = ent.y - py;
                 if dx * dx + dy * dy < 32.0 * 32.0 {
-                    match ent.kind {
-                        SpriteKind::Armor => {
+                    let consumed = match ent.kind {
+                        SpriteKind::Armor if self.player.armor < 200 => {
                             self.player.armor = (self.player.armor + 50).min(200);
+                            true
                         }
-                        SpriteKind::Medkit => {
+                        SpriteKind::Medkit if self.player.health < 200 => {
                             self.player.health = (self.player.health + 25).min(200);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if consumed {
+                        self.pickup_flash = 0.65;
+                        ent.alive = false;
+                    }
+                }
+                continue;
+            }
+
+            // Active Demon AI (Imp & Trooper)
+            if matches!(ent.kind, SpriteKind::Imp | SpriteKind::Trooper) {
+                let dx = px - ent.x;
+                let dy = py - ent.y;
+                let dist = (dx * dx + dy * dy).sqrt().max(1e-3);
+                let has_los = dist < 560.0
+                    && self.map.as_ref().is_some_and(|m| {
+                        let wall_d = raycast_wall_3d(
+                            m,
+                            ent.x,
+                            ent.y,
+                            ent.z + 32.0,
+                            dx / dist,
+                            dy / dist,
+                            ((pz - 6.0) - (ent.z + 32.0)) / dist,
+                        );
+                        wall_d + 8.0 >= dist
+                    });
+
+                if has_los {
+                    ent.alerted = true;
+                }
+                if !ent.alerted {
+                    // Subtle idle sway even before spotting player
+                    ent.anim_phase += dt_f * 1.4;
+                    continue;
+                }
+
+                // Walk toward comfortable combat range while respecting walls
+                let desired_min = match ent.kind {
+                    SpriteKind::Imp => 120.0,
+                    _ => 150.0,
+                };
+                if dist > desired_min {
+                    let move_speed = match ent.kind {
+                        SpriteKind::Imp => 58.0,
+                        _ => 48.0,
+                    };
+                    let step = move_speed * dt_f;
+                    let nx = ent.x + (dx / dist) * step;
+                    let ny = ent.y + (dy / dist) * step;
+                    if let Some(map) = &self.map
+                        && let Some(sec) = map.point_sector(nx, ny)
+                        && (sec.floor_height - ent.z).abs() <= PLAYER_STEP_HEIGHT
+                        && !entity_collides_wall(map, nx, ny, ent.z)
+                    {
+                        ent.x = nx;
+                        ent.y = ny;
+                        ent.z = sec.floor_height;
+                        ent.light = sec.light_level.min(255) as u8;
+                        ent.anim_phase += dt_f * 6.5;
+                    }
+                } else {
+                    ent.anim_phase += dt_f * 2.5;
+                }
+
+                // Attack logic when in line of sight
+                ent.attack_cooldown -= dt_f;
+                if has_los && ent.attack_cooldown <= 0.0 && dist < 480.0 {
+                    ent.attack_timer = 0.35;
+                    match ent.kind {
+                        SpriteKind::Imp => {
+                            ent.attack_cooldown = 2.3;
+                            let speed = 220.0;
+                            let start_z = ent.z + 34.0;
+                            let dz = (pz - 10.0) - start_z;
+                            let inv = 1.0 / (dist * dist + dz * dz).sqrt().max(1.0);
+                            self.projectiles.push(DoomProjectile {
+                                x: ent.x + (dx / dist) * 18.0,
+                                y: ent.y + (dy / dist) * 18.0,
+                                z: start_z,
+                                vx: dx * inv * speed,
+                                vy: dy * inv * speed,
+                                vz: dz * inv * speed,
+                                life: 3.0,
+                                damage: 12,
+                            });
+                        }
+                        SpriteKind::Trooper => {
+                            ent.attack_cooldown = 1.9;
+                            // Deterministic hit chance falling off with distance
+                            let phase_hash = ((self.time * 13.0) as u32 ^ idx as u32) & 3;
+                            if dist < 240.0 || phase_hash == 0 {
+                                trooper_damage += 6;
+                            }
                         }
                         _ => {}
                     }
-                    ent.alive = false;
                 }
+            }
+        }
+
+        if trooper_damage > 0 {
+            self.apply_player_damage(trooper_damage);
+        }
+        for idx in pending_detonations {
+            self.detonate_barrel(idx);
+        }
+    }
+
+    /// Detonate a barrel with wall-occluded splash damage and chain-reaction fuses.
+    fn detonate_barrel(&mut self, idx: usize) {
+        if idx >= self.entities.len() || !self.entities[idx].alive {
+            return;
+        }
+        self.entities[idx].alive = false;
+        self.entities[idx].fuse_delay = 0.0;
+        self.entities[idx].explosion = 0.05;
+        let (bx, by, bz) = (
+            self.entities[idx].x,
+            self.entities[idx].y,
+            self.entities[idx].z + 20.0,
+        );
+
+        let has_clear_blast = |map: Option<&DoomMap>, tx: f32, ty: f32, tz: f32| -> bool {
+            let dx = tx - bx;
+            let dy = ty - by;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist < 1e-2 {
+                return true;
+            }
+            map.is_none_or(|m| {
+                raycast_wall_3d(m, bx, by, bz, dx / dist, dy / dist, (tz - bz) / dist) + 8.0 >= dist
+            })
+        };
+
+        // Splash damage to nearby enemies AND staggered fuse on nearby barrels
+        for i in 0..self.entities.len() {
+            if i == idx || !self.entities[i].alive {
+                continue;
+            }
+            let (ox, oy, oz, okind) = (
+                self.entities[i].x,
+                self.entities[i].y,
+                self.entities[i].z + 24.0,
+                self.entities[i].kind,
+            );
+            let dist_sq = (ox - bx).powi(2) + (oy - by).powi(2);
+            if dist_sq >= 150.0 * 150.0 || !has_clear_blast(self.map.as_ref(), ox, oy, oz) {
+                continue;
+            }
+            match okind {
+                SpriteKind::Imp | SpriteKind::Trooper => {
+                    self.entities[i].hp -= 90;
+                    self.entities[i].hit_flash = 1.0;
+                    self.entities[i].alerted = true;
+                    if self.entities[i].hp <= 0 {
+                        self.entities[i].alive = false;
+                        self.kills += 1;
+                    }
+                }
+                SpriteKind::Barrel => {
+                    if self.entities[i].fuse_delay <= 0.0 {
+                        self.entities[i].fuse_delay = 0.14;
+                        self.entities[i].hit_flash = 1.0;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Player blast damage + knockback
+        let pdx = self.player.x - bx;
+        let pdy = self.player.y - by;
+        let pdist = (pdx * pdx + pdy * pdy).sqrt();
+        if pdist < 130.0
+            && has_clear_blast(
+                self.map.as_ref(),
+                self.player.x,
+                self.player.y,
+                self.player.view_z - 12.0,
+            )
+        {
+            let falloff = (1.0 - pdist / 130.0).clamp(0.0, 1.0);
+            self.apply_player_damage((28.0 * falloff) as i32);
+            if pdist > 1.0 {
+                let push = 6.0 * falloff;
+                self.player.mom_x += (pdx / pdist) * push;
+                self.player.mom_y += (pdy / pdist) * push;
             }
         }
     }
 
     /// Run one game tick (35 Hz).
     fn game_tick(&mut self) {
+        // Apply continuous wish-movement cleanly at exact 35 Hz (walk ~290 u/s, run ~560 u/s)
+        let has_fwd = self.wish_fwd.abs() > 1e-4;
+        let has_strafe = self.wish_strafe.abs() > 1e-4;
+        if has_fwd || has_strafe {
+            let mag = (self.wish_fwd * self.wish_fwd + self.wish_strafe * self.wish_strafe)
+                .sqrt()
+                .max(1.0);
+            let nf = self.wish_fwd / mag;
+            let ns = self.wish_strafe / mag;
+            if has_fwd {
+                self.player.move_forward(nf * 0.27);
+            }
+            if has_strafe {
+                self.player.strafe(ns * 0.29);
+            }
+        } else if self.player.on_ground {
+            // Crisp stopping brake when no movement input is active (no ice-skating)
+            self.player.mom_x *= 0.80;
+            self.player.mom_y *= 0.80;
+        }
+
         // Split borrow: take map out temporarily to avoid &self + &mut self.player conflict
         if let Some(map) = self.map.take() {
             self.player.tick(&map);
@@ -370,7 +938,32 @@ impl DoomEngine {
         // Render the scene
         if let Some(map) = self.map.take() {
             self.sprite_buf.clear();
+            self.light_buf.clear();
+
             for ent in &self.entities {
+                // Submit dynamic point lights for lamps and active barrel explosions
+                if ent.alive && matches!(ent.kind, SpriteKind::TechLamp) {
+                    self.light_buf.push(DynamicLight {
+                        x: ent.x,
+                        y: ent.y,
+                        r: 0.22,
+                        g: 0.34,
+                        b: 0.42,
+                        radius: 220.0,
+                    });
+                }
+                if ent.explosion > 0.0 {
+                    let s = (1.0 - ent.explosion) * 1.1;
+                    self.light_buf.push(DynamicLight {
+                        x: ent.x,
+                        y: ent.y,
+                        r: 0.95 * s,
+                        g: 0.48 * s,
+                        b: 0.12 * s,
+                        radius: 280.0,
+                    });
+                }
+
                 if !ent.alive
                     && ent.explosion <= 0.0
                     && matches!(
@@ -389,8 +982,51 @@ impl DoomEngine {
                     hit_flash: ent.hit_flash,
                     explosion: ent.explosion,
                     light: ent.light,
+                    anim_phase: ent.anim_phase,
+                    attacking: ent.attack_timer > 0.0,
                 });
             }
+
+            // Submit flying fireballs + dynamic orange fireball lights
+            for p in &self.projectiles {
+                self.sprite_buf.push(SpriteRenderItem {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z - 9.0,
+                    kind: SpriteKind::Fireball,
+                    alive: true,
+                    hit_flash: 0.0,
+                    explosion: 0.0,
+                    light: 255,
+                    anim_phase: 0.0,
+                    attacking: false,
+                });
+                self.light_buf.push(DynamicLight {
+                    x: p.x,
+                    y: p.y,
+                    r: 0.80,
+                    g: 0.36,
+                    b: 0.08,
+                    radius: 190.0,
+                });
+            }
+
+            // Submit brief bullet impact sparks
+            for puff in &self.puffs {
+                self.sprite_buf.push(SpriteRenderItem {
+                    x: puff.x,
+                    y: puff.y,
+                    z: puff.z - 7.0,
+                    kind: SpriteKind::BulletPuff,
+                    alive: true,
+                    hit_flash: 0.0,
+                    explosion: puff.age,
+                    light: 255,
+                    anim_phase: 0.0,
+                    attacking: false,
+                });
+            }
+
             self.renderer.render_scene(
                 &mut self.framebuffer,
                 &map,
@@ -399,6 +1035,7 @@ impl DoomEngine {
                 self.time as f32,
                 self.fire_flash,
                 &self.sprite_buf,
+                &self.light_buf,
             );
             self.last_stats = self.renderer.stats.clone();
             self.map = Some(map);
@@ -407,11 +1044,17 @@ impl DoomEngine {
             self.render_no_map();
         }
 
-        // Draw overlays on framebuffer
-        if self.fire_flash > 0.0 {
-            self.draw_muzzle_flash();
+        // Draw weapon first, then spiky muzzle flash IN FRONT of barrel tip
+        let muzzle_anchor = self.draw_weapon();
+        if self.fire_flash > 0.0
+            && let Some((mx, my)) = muzzle_anchor
+        {
+            self.draw_muzzle_flash(mx, my);
         }
-        self.draw_weapon();
+
+        // Classic Doom full-screen feedback tints (pain red, pickup gold, nukage green)
+        self.apply_screen_tints();
+
         if self.show_crosshair {
             self.draw_crosshair();
         }
@@ -455,31 +1098,50 @@ impl DoomEngine {
         }
     }
 
-    /// Fire the active weapon with hitscan detection against barrels and enemies.
+    /// Fire the active weapon with per-weapon cooldown and 3D wall-occluded hitscan.
     pub fn fire(&mut self) {
+        if self.fire_cooldown > 0.0 || self.dead_timer > 0.0 {
+            return;
+        }
+        self.fire_cooldown = match self.weapon {
+            0 => 0.24,  // Pistol
+            1 => 0.56,  // Pump Shotgun
+            _ => 0.095, // Rapid Chaingun
+        };
         self.fire_flash = 1.0;
         self.weapon_recoil = 1.0;
+        self.weapon_anim = 1.0;
         if self.ammo <= 1 {
             self.ammo = 50;
         } else {
             self.ammo -= 1;
         }
 
-        // Perform a wall-occluded hitscan against living targets near the crosshair
+        // 3D wall-occluded hitscan respecting sector upper/lower wall steps
         let cos_a = self.player.angle.cos();
         let sin_a = self.player.angle.sin();
+        let pitch_slope = self.player.pitch.tan().clamp(-1.8, 1.8);
+        let eye_z = self.player.view_z;
         let wall_dist = self.map.as_ref().map_or(1000.0, |m| {
-            raycast_solid_wall(m, self.player.x, self.player.y, cos_a, sin_a)
+            raycast_wall_3d(
+                m,
+                self.player.x,
+                self.player.y,
+                eye_z,
+                cos_a,
+                sin_a,
+                pitch_slope,
+            )
         });
 
-        let damage = match self.weapon {
+        let base_damage = match self.weapon {
             0 => 20,
-            1 => 35,
-            _ => 25,
+            1 => 48,
+            _ => 18,
         };
         let cone = match self.weapon {
-            1 => 0.14, // Wider shotgun spread
-            _ => 0.08,
+            1 => 0.11, // Shotgun spread
+            _ => 0.06,
         };
 
         let mut best_target: Option<(usize, f32)> = None;
@@ -499,43 +1161,63 @@ impl DoomEngine {
                 continue;
             }
             let side = (-dx * sin_a + dy * cos_a).abs();
-            if side <= (fwd * cone).max(20.0) && best_target.is_none_or(|(_, best_d)| fwd < best_d)
+            // Vertical check with generous Doom auto-aim tolerance
+            let ray_z = eye_z + fwd * pitch_slope;
+            let ent_h = match ent.kind {
+                SpriteKind::Barrel => 38.0,
+                _ => 56.0,
+            };
+            let z_ok = ray_z >= ent.z - 28.0 && ray_z <= ent.z + ent_h + 28.0;
+            if z_ok
+                && side <= (fwd * cone).max(18.0)
+                && best_target.is_none_or(|(_, best_d)| fwd < best_d)
             {
                 best_target = Some((i, fwd));
             }
         }
 
-        if let Some((idx, _)) = best_target {
+        if let Some((idx, hit_dist)) = best_target {
             self.hit_marker = 1.0;
-            let ent = &mut self.entities[idx];
-            ent.hit_flash = 1.0;
-            ent.hp -= damage;
-            if ent.hp <= 0 {
-                ent.alive = false;
-                if matches!(ent.kind, SpriteKind::Barrel) {
-                    ent.explosion = 0.05;
-                    let (bx, by) = (ent.x, ent.y);
-                    // Barrel splash damage to nearby demons
-                    for other in &mut self.entities {
-                        if !other.alive
-                            || !matches!(other.kind, SpriteKind::Imp | SpriteKind::Trooper)
-                        {
-                            continue;
-                        }
-                        let dist_sq = (other.x - bx).powi(2) + (other.y - by).powi(2);
-                        if dist_sq < 140.0 * 140.0 {
-                            other.hp -= 80;
-                            other.hit_flash = 1.0;
-                            if other.hp <= 0 {
-                                other.alive = false;
-                                self.kills += 1;
-                            }
-                        }
-                    }
+            // Shotgun distance falloff past 280u
+            let damage = if self.weapon == 1 && hit_dist > 280.0 {
+                let scale = (1.0 - (hit_dist - 280.0) / 700.0).clamp(0.45, 1.0);
+                (base_damage as f32 * scale) as i32
+            } else {
+                base_damage
+            };
+
+            let (tx, ty, tz) = (
+                self.entities[idx].x,
+                self.entities[idx].y,
+                self.entities[idx].z + 28.0,
+            );
+            self.puffs.push(DoomPuff {
+                x: tx - cos_a * 8.0,
+                y: ty - sin_a * 8.0,
+                z: tz,
+                age: 0.0,
+            });
+
+            self.entities[idx].hit_flash = 1.0;
+            self.entities[idx].alerted = true;
+            self.entities[idx].hp -= damage;
+            if self.entities[idx].hp <= 0 {
+                if matches!(self.entities[idx].kind, SpriteKind::Barrel) {
+                    self.detonate_barrel(idx);
                 } else {
+                    self.entities[idx].alive = false;
                     self.kills += 1;
                 }
             }
+        } else if wall_dist < 980.0 {
+            // Spawn visible spark puff on the wall we hit
+            let hit_d = (wall_dist - 4.0).max(8.0);
+            self.puffs.push(DoomPuff {
+                x: self.player.x + cos_a * hit_d,
+                y: self.player.y + sin_a * hit_d,
+                z: eye_z + hit_d * pitch_slope,
+                age: 0.0,
+            });
         }
     }
 
@@ -647,27 +1329,41 @@ impl DoomEngine {
         }
     }
 
-    /// Draw first-person Doom weapon viewmodel (Pistol / Shotgun / Chaingun) with bob & recoil.
-    fn draw_weapon(&mut self) {
+    /// Draw first-person Doom weapon viewmodel (Pistol / Shotgun / Chaingun) with
+    /// idle sway, walk bob, recoil kick, shotgun pump-rack, and chaingun spin.
+    /// Returns the barrel muzzle tip pixel coordinate `(mx, my)` for flash anchoring.
+    fn draw_weapon(&mut self) -> Option<(u32, u32)> {
         let w = self.framebuffer.width;
         let h = self.framebuffer.height;
         if w < 24 || h < 18 {
-            return;
+            return None;
         }
 
+        // Subtle idle breathing sway + crisp walk bob + recoil/pump offset
+        let idle_x = ((self.time as f32 * 1.9).sin() * (w as f32 * 0.005)) as i32;
+        let idle_y = ((self.time as f32 * 3.1).cos() * (h as f32 * 0.006)) as i32;
         let bob_x =
             (self.player.bob_phase.sin() * self.player.bob_amount * (w as f32 * 0.025)) as i32;
         let bob_y =
             (self.player.bob_phase.cos().abs() * self.player.bob_amount * (h as f32 * 0.03)) as i32;
         let recoil_y = (self.weapon_recoil * (h as f32 * 0.10)) as i32;
-        let cx = (w as i32 / 2) + bob_x;
-        let base_y = h as i32 + bob_y + recoil_y;
+        // Shotgun pump-rack tilts barrel slightly up/right mid-cycle
+        let pump_wave = if self.weapon == 1 && self.weapon_anim > 0.0 && self.weapon_anim < 0.78 {
+            ((self.weapon_anim / 0.78) * std::f32::consts::PI).sin()
+        } else {
+            0.0
+        };
+        let pump_x = (pump_wave * (w as f32 * 0.03)) as i32;
+        let pump_y = -(pump_wave * (h as f32 * 0.04)) as i32;
+
+        let cx = (w as i32 / 2) + bob_x + idle_x + pump_x;
+        let base_y = h as i32 + bob_y + idle_y + recoil_y + pump_y;
 
         let gun_w = ((w as f32 * 0.24) as i32).clamp(10, 68);
         let gun_h = ((h as f32 * 0.30) as i32).clamp(8, 56);
         let top_y = base_y - gun_h;
 
-        let light = (0.78 + self.fire_flash * 0.35).min(1.2);
+        let light = (0.82 + self.fire_flash * 0.38).min(1.25);
         let shade = |r: u8, g: u8, b: u8| {
             PackedRgba::rgb(
                 (r as f32 * light).min(255.0) as u8,
@@ -676,12 +1372,17 @@ impl DoomEngine {
             )
         };
 
-        let steel_hi = shade(156, 162, 174);
-        let steel_mid = shade(98, 104, 116);
+        let steel_hi = shade(168, 174, 188);
+        let steel_mid = shade(106, 112, 126);
         let steel_dark = shade(46, 50, 58);
-        let wood_hi = shade(152, 96, 54);
-        let wood_dark = shade(96, 58, 32);
-        let glove = shade(122, 92, 68);
+        let wood_hi = shade(162, 102, 56);
+        let wood_dark = shade(98, 58, 32);
+        let glove = shade(128, 94, 70);
+        let spin_phase = if self.weapon == 2 {
+            self.weapon_anim * 6.0 + self.fire_flash * 2.0
+        } else {
+            0.0
+        };
 
         for dy in 0..gun_h {
             let py = top_y + dy;
@@ -691,7 +1392,6 @@ impl DoomEngine {
             let v = dy as f32 / gun_h.max(1) as f32;
             let half_span = match self.weapon {
                 0 => {
-                    // Pistol: slim slide + wide grip
                     if v < 0.45 {
                         (gun_w as f32 * 0.22) as i32
                     } else {
@@ -699,7 +1399,6 @@ impl DoomEngine {
                     }
                 }
                 1 => {
-                    // Iconic Doom Shotgun: barrel -> pump forend -> receiver
                     if v < 0.38 {
                         (gun_w as f32 * (0.16 + v * 0.14)) as i32
                     } else if v < 0.72 {
@@ -709,7 +1408,6 @@ impl DoomEngine {
                     }
                 }
                 _ => {
-                    // Chaingun: wide multi-barrel drum
                     if v < 0.55 {
                         (gun_w as f32 * 0.46) as i32
                     } else {
@@ -724,7 +1422,7 @@ impl DoomEngine {
                 if px < 0 || px >= w as i32 {
                     continue;
                 }
-                let u = dx as f32 / half_span.max(1) as f32; // -1..1
+                let u = dx as f32 / half_span.max(1) as f32;
                 let color = match self.weapon {
                     0 => {
                         if v < 0.10 && u.abs() < 0.25 {
@@ -745,10 +1443,8 @@ impl DoomEngine {
                     }
                     1 => {
                         if v < 0.08 && u.abs() < 0.18 {
-                            // Front brass bead sight
-                            PackedRgba::rgb(235, 200, 90)
+                            PackedRgba::rgb(245, 210, 96)
                         } else if v < 0.42 {
-                            // Twin dark steel barrel with highlight rib
                             if u.abs() < 0.16 || u.abs() > 0.78 {
                                 steel_dark
                             } else if u < 0.0 {
@@ -757,8 +1453,7 @@ impl DoomEngine {
                                 steel_mid
                             }
                         } else if v < 0.74 {
-                            // Ribbed wooden pump grip
-                            let rib = ((v * 20.0) as i32) & 1 == 0;
+                            let rib = ((v * 20.0 + pump_wave * 4.0) as i32) & 1 == 0;
                             if u.abs() > 0.80 {
                                 wood_dark
                             } else if rib {
@@ -773,8 +1468,8 @@ impl DoomEngine {
                         }
                     }
                     _ => {
-                        // Chaingun rotary barrels
-                        let barrel_gap = ((u * 3.0).fract().abs()) < 0.22;
+                        // Chaingun rotary barrels visibly rotate during fire
+                        let barrel_gap = ((u * 3.0 + spin_phase).rem_euclid(1.0)) < 0.24;
                         if v < 0.55 {
                             if barrel_gap {
                                 steel_dark
@@ -793,42 +1488,82 @@ impl DoomEngine {
                 self.framebuffer.set_pixel(px as u32, py as u32, color);
             }
         }
+
+        Some((
+            cx.clamp(0, w as i32 - 1) as u32,
+            (top_y - 1).clamp(0, h as i32 - 1) as u32,
+        ))
     }
 
-    /// Draw muzzle flash overlay.
-    fn draw_muzzle_flash(&mut self) {
+    /// Draw spiky star-shaped muzzle flash anchored directly at the weapon barrel tip.
+    fn draw_muzzle_flash(&mut self, mx: u32, my: u32) {
         let w = self.framebuffer.width;
         let h = self.framebuffer.height;
         if w < 8 || h < 8 {
             return;
         }
         let intensity = self.fire_flash;
+        let radius = ((w.min(h) as f32) * 0.20 * intensity).max(2.5);
+        let rad_u = (radius.ceil() as u32).max(2);
 
-        // Flash just above weapon muzzle at bottom center
-        let cx = w / 2;
-        let cy = h.saturating_sub(h / 4);
-        let radius = ((w.min(h) as f32) * 0.22 * intensity).max(2.0);
-        let rad_u = radius as u32;
-
-        for y in cy.saturating_sub(rad_u)..h.min(cy.saturating_add(rad_u)) {
-            for x in cx.saturating_sub(rad_u)..w.min(cx.saturating_add(rad_u)) {
-                let dx = x as f32 - cx as f32;
-                let dy = y as f32 - cy as f32;
+        for y in my.saturating_sub(rad_u)..h.min(my.saturating_add(rad_u)) {
+            for x in mx.saturating_sub(rad_u)..w.min(mx.saturating_add(rad_u)) {
+                let dx = x as f32 - mx as f32;
+                let dy = y as f32 - my as f32;
                 let dist = (dx * dx + dy * dy).sqrt();
-                if dist < radius {
-                    let falloff = 1.0 - dist / radius;
+                let ang = dy.atan2(dx);
+                // 6-pointed star burst silhouette like classic Doom muzzle sprites
+                let star_r =
+                    radius * (0.68 + 0.36 * (ang * 6.0 + self.time as f32 * 20.0).cos().abs());
+                if dist < star_r {
+                    let falloff = (1.0 - dist / star_r).powf(0.85);
                     let flash = falloff * intensity;
                     let existing = self.framebuffer.get_pixel(x, y);
                     let r = (existing.r() as f32 + 255.0 * flash).min(255.0) as u8;
-                    let g = (existing.g() as f32 + 210.0 * flash).min(255.0) as u8;
-                    let b = (existing.b() as f32 + 95.0 * flash).min(255.0) as u8;
+                    let g = (existing.g() as f32 + 220.0 * flash).min(255.0) as u8;
+                    let b = (existing.b() as f32 + 100.0 * flash).min(255.0) as u8;
                     self.framebuffer.set_pixel(x, y, PackedRgba::rgb(r, g, b));
                 }
             }
         }
     }
 
-    /// Draw a minimap overlay in the top-right corner (safe at any framebuffer size).
+    /// Apply classic Doom full-screen feedback tints (pain crimson, pickup gold, nukage green).
+    fn apply_screen_tints(&mut self) {
+        let pain = (self.pain_flash * 0.55).clamp(0.0, 0.65);
+        let pickup = (self.pickup_flash * 0.35).clamp(0.0, 0.35);
+        let rad = (self.nukage_flash * 0.28).clamp(0.0, 0.28);
+        if pain < 0.01 && pickup < 0.01 && rad < 0.01 {
+            return;
+        }
+        for px in &mut self.framebuffer.pixels {
+            let mut r = px.r() as f32;
+            let mut g = px.g() as f32;
+            let mut b = px.b() as f32;
+            if pain >= 0.01 {
+                r += (235.0 - r) * pain;
+                g *= 1.0 - pain * 0.65;
+                b *= 1.0 - pain * 0.70;
+            }
+            if pickup >= 0.01 {
+                r += (250.0 - r) * pickup;
+                g += (220.0 - g) * pickup * 0.85;
+                b += (90.0 - b) * pickup * 0.35;
+            }
+            if rad >= 0.01 {
+                r *= 1.0 - rad * 0.35;
+                g += (210.0 - g) * rad;
+                b *= 1.0 - rad * 0.35;
+            }
+            *px = PackedRgba::rgb(
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+            );
+        }
+    }
+
+    /// Draw a translucent follow-mode automap radar in the top-right corner.
     fn draw_minimap(&mut self) {
         let map = match &self.map {
             Some(m) => m,
@@ -841,25 +1576,28 @@ impl DoomEngine {
             return;
         }
 
-        let margin = 3u32;
-        let map_size = (w.min(h) / 3)
-            .clamp(16, 80)
-            .min(w.saturating_sub(margin * 2));
-        if map_size < 12 {
+        let margin = 2u32;
+        let map_w = (w / 3).clamp(22, 54).min(w.saturating_sub(margin * 2));
+        let map_h = (h / 3).clamp(16, 38).min(h.saturating_sub(margin * 2));
+        if map_w < 14 || map_h < 12 {
             return;
         }
-        let ox = w.saturating_sub(map_size + margin);
+        let ox = w.saturating_sub(map_w + margin);
         let oy = margin;
 
-        // Draw dark translucent-style background + crisp border
-        for y in oy..oy.saturating_add(map_size).min(h) {
-            for x in ox..ox.saturating_add(map_size).min(w) {
-                let is_border =
-                    x == ox || y == oy || x + 1 == ox + map_size || y + 1 == oy + map_size;
+        // Alpha-blend translucent dark green-black backing + crisp border
+        for y in oy..oy.saturating_add(map_h).min(h) {
+            for x in ox..ox.saturating_add(map_w).min(w) {
+                let is_border = x == ox || y == oy || x + 1 == ox + map_w || y + 1 == oy + map_h;
                 let col = if is_border {
-                    PackedRgba::rgb(80, 120, 80)
+                    PackedRgba::rgb(96, 152, 96)
                 } else {
-                    PackedRgba::rgb(12, 16, 12)
+                    let bg = self.framebuffer.get_pixel(x, y);
+                    PackedRgba::rgb(
+                        (bg.r() as u16 * 30 / 100 + 6) as u8,
+                        (bg.g() as u16 * 30 / 100 + 14) as u8,
+                        (bg.b() as u16 * 30 / 100 + 8) as u8,
+                    )
                 };
                 self.framebuffer.set_pixel(x, y, col);
             }
@@ -869,29 +1607,28 @@ impl DoomEngine {
             return;
         }
 
-        // Find map bounds
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-        for v in &map.vertices {
-            min_x = min_x.min(v.x);
-            min_y = min_y.min(v.y);
-            max_x = max_x.max(v.x);
-            max_y = max_y.max(v.y);
-        }
-        let range_x = (max_x - min_x).max(1.0);
-        let range_y = (max_y - min_y).max(1.0);
-        let inner = (map_size.saturating_sub(4)).max(4) as f32;
-        let scale = inner / range_x.max(range_y);
+        // Follow-mode radar centered on the player so corridors stay large and readable
+        let view_radius = 460.0f32;
+        let half_mw = (map_w as f32 - 4.0) * 0.5;
+        let half_mh = (map_h as f32 - 4.0) * 0.5;
+        let cx_f = ox as f32 + map_w as f32 * 0.5;
+        let cy_f = oy as f32 + map_h as f32 * 0.5;
+        let scale = half_mw.min(half_mh) / view_radius;
+        let px_w = self.player.x;
+        let py_w = self.player.y;
 
-        let map_to_screen = |mx: f32, my: f32| -> (u32, u32) {
-            let sx = ox + 2 + ((mx - min_x) * scale).max(0.0) as u32;
-            let sy = oy + 2 + ((max_y - my) * scale).max(0.0) as u32; // Flip Y
-            (sx.min(ox + map_size - 2), sy.min(oy + map_size - 2))
+        let clip_x0 = ox + 1;
+        let clip_y0 = oy + 1;
+        let clip_x1 = (ox + map_w).saturating_sub(2);
+        let clip_y1 = (oy + map_h).saturating_sub(2);
+
+        let map_to_screen = |mx: f32, my: f32| -> (i32, i32) {
+            let sx = (cx_f + (mx - px_w) * scale).round() as i32;
+            let sy = (cy_f - (my - py_w) * scale).round() as i32;
+            (sx, sy)
         };
 
-        // Draw linedefs (solid = bright green, two-sided portals = muted olive)
+        // Draw linedefs clipped cleanly inside radar interior
         for linedef in &map.linedefs {
             if linedef.v1 >= map.vertices.len() || linedef.v2 >= map.vertices.len() {
                 continue;
@@ -901,45 +1638,73 @@ impl DoomEngine {
             let (sx1, sy1) = map_to_screen(v1.x, v1.y);
             let (sx2, sy2) = map_to_screen(v2.x, v2.y);
             let line_color = if linedef.is_two_sided() {
-                PackedRgba::rgb(90, 120, 60)
+                PackedRgba::rgb(98, 134, 68)
             } else {
-                PackedRgba::rgb(40, 210, 80)
+                PackedRgba::rgb(52, 225, 92)
             };
-            draw_line_fb(&mut self.framebuffer, sx1, sy1, sx2, sy2, line_color);
+            draw_line_fb_clipped(
+                &mut self.framebuffer,
+                sx1,
+                sy1,
+                sx2,
+                sy2,
+                clip_x0,
+                clip_y0,
+                clip_x1,
+                clip_y1,
+                line_color,
+            );
         }
 
-        // Draw live enemies as red dots on automap
+        // Draw live enemies (red) and active fireballs (orange) inside radar bounds
         for ent in &self.entities {
             if ent.alive && matches!(ent.kind, SpriteKind::Imp | SpriteKind::Trooper) {
                 let (ex, ey) = map_to_screen(ent.x, ent.y);
+                if ex >= clip_x0 as i32
+                    && ex <= clip_x1 as i32
+                    && ey >= clip_y0 as i32
+                    && ey <= clip_y1 as i32
+                {
+                    self.framebuffer
+                        .set_pixel(ex as u32, ey as u32, PackedRgba::rgb(255, 64, 64));
+                }
+            }
+        }
+        for p in &self.projectiles {
+            let (ex, ey) = map_to_screen(p.x, p.y);
+            if ex >= clip_x0 as i32
+                && ex <= clip_x1 as i32
+                && ey >= clip_y0 as i32
+                && ey <= clip_y1 as i32
+            {
                 self.framebuffer
-                    .set_pixel(ex, ey, PackedRgba::rgb(255, 64, 64));
+                    .set_pixel(ex as u32, ey as u32, PackedRgba::rgb(255, 165, 40));
             }
         }
 
-        // Draw player position + facing arrow
-        let (px, py) = map_to_screen(self.player.x, self.player.y);
-        let player_color = PackedRgba::rgb(255, 240, 60);
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
-                self.framebuffer.set_pixel(
-                    (px as i32 + dx).clamp(0, w as i32 - 1) as u32,
-                    (py as i32 + dy).clamp(0, h as i32 - 1) as u32,
-                    player_color,
-                );
-            }
-        }
-
-        let dir_len = (map_size as f32 * 0.14).clamp(3.0, 7.0);
-        let dir_x = (px as f32 + self.player.angle.cos() * dir_len).clamp(0.0, (w - 1) as f32);
-        let dir_y = (py as f32 - self.player.angle.sin() * dir_len).clamp(0.0, (h - 1) as f32);
-        draw_line_fb(
+        // Draw player center marker + crisp facing arrow
+        let pcx = cx_f.round() as i32;
+        let pcy = cy_f.round() as i32;
+        let player_color = PackedRgba::rgb(255, 245, 72);
+        let dir_len = (map_w.min(map_h) as f32 * 0.22).clamp(3.0, 6.0);
+        let dir_x = (pcx as f32 + self.player.angle.cos() * dir_len).round() as i32;
+        let dir_y = (pcy as f32 - self.player.angle.sin() * dir_len).round() as i32;
+        draw_line_fb_clipped(
             &mut self.framebuffer,
-            px,
-            py,
-            dir_x as u32,
-            dir_y as u32,
+            pcx,
+            pcy,
+            dir_x,
+            dir_y,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
             player_color,
+        );
+        self.framebuffer.set_pixel(
+            pcx.clamp(clip_x0 as i32, clip_x1 as i32) as u32,
+            pcy.clamp(clip_y0 as i32, clip_y1 as i32) as u32,
+            PackedRgba::rgb(255, 255, 255),
         );
     }
 }
@@ -952,13 +1717,18 @@ impl Default for DoomEngine {
     }
 }
 
-/// Raycast against solid (one-sided or blocking) linedefs to occlude hitscan shots.
-fn raycast_solid_wall(map: &DoomMap, ox: f32, oy: f32, dx: f32, dy: f32) -> f32 {
+/// 3D raycast against solid walls AND two-sided upper/lower wall steps at ray Z.
+fn raycast_wall_3d(
+    map: &DoomMap,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    dx: f32,
+    dy: f32,
+    dz_per_xy: f32,
+) -> f32 {
     let mut best = 1000.0f32;
     for ld in &map.linedefs {
-        if ld.is_two_sided() && !ld.is_blocking() {
-            continue;
-        }
         if ld.v1 >= map.vertices.len() || ld.v2 >= map.vertices.len() {
             continue;
         }
@@ -974,14 +1744,107 @@ fn raycast_solid_wall(map: &DoomMap, ox: f32, oy: f32, dx: f32, dy: f32) -> f32 
         let qpy = v1.y - oy;
         let t = (qpx * sy - qpy * sx) / denom;
         let u = (qpx * dy - qpy * dx) / denom;
-        if t > 0.1 && t < best && (0.0..=1.0).contains(&u) {
+        if t <= 0.1 || t >= best || !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let blocks = if !ld.is_two_sided() || ld.is_blocking() {
+            true
+        } else if let (Some(f), Some(b)) = (
+            ld.front_sector(&map.sidedefs),
+            ld.back_sector(&map.sidedefs),
+        ) && let (Some(fs), Some(bs)) = (map.sectors.get(f), map.sectors.get(b))
+        {
+            let rz = oz + t * dz_per_xy;
+            let open_floor = fs.floor_height.max(bs.floor_height);
+            let open_ceil = fs.ceiling_height.min(bs.ceiling_height);
+            rz < open_floor || rz > open_ceil
+        } else {
+            false
+        };
+        if blocks {
             best = t;
         }
     }
     best
 }
 
+/// Lightweight wall collision check for walking enemies.
+fn entity_collides_wall(map: &DoomMap, cx: f32, cy: f32, foot_z: f32) -> bool {
+    const RADIUS: f32 = 18.0;
+    for ld in &map.linedefs {
+        if ld.v1 >= map.vertices.len() || ld.v2 >= map.vertices.len() {
+            continue;
+        }
+        let blocking = if !ld.is_two_sided() || ld.is_blocking() {
+            true
+        } else if let (Some(f), Some(b)) = (
+            ld.front_sector(&map.sidedefs),
+            ld.back_sector(&map.sidedefs),
+        ) && let (Some(fs), Some(bs)) = (map.sectors.get(f), map.sectors.get(b))
+        {
+            let hi = fs.floor_height.max(bs.floor_height);
+            let lo = fs.ceiling_height.min(bs.ceiling_height);
+            hi > foot_z + PLAYER_STEP_HEIGHT || (lo - hi) < PLAYER_HEIGHT
+        } else {
+            false
+        };
+        if !blocking {
+            continue;
+        }
+        let v1 = map.vertices[ld.v1];
+        let v2 = map.vertices[ld.v2];
+        if geometry::circle_intersects_segment(cx, cy, RADIUS, v1.x, v1.y, v2.x, v2.y) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Draw a clipped Bresenham line inside `[clip_x0..=clip_x1] × [clip_y0..=clip_y1]`.
+#[allow(clippy::too_many_arguments)]
+fn draw_line_fb_clipped(
+    fb: &mut DoomFramebuffer,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    clip_x0: u32,
+    clip_y0: u32,
+    clip_x1: u32,
+    clip_y1: u32,
+    color: PackedRgba,
+) {
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let cx0 = clip_x0 as i32;
+    let cy0 = clip_y0 as i32;
+    let cx1 = clip_x1 as i32;
+    let cy1 = clip_y1 as i32;
+    let max_steps = (dx.max(-dy) + 1).min(512);
+    for _ in 0..max_steps {
+        if x0 >= cx0 && x0 <= cx1 && y0 >= cy0 && y0 <= cy1 {
+            fb.set_pixel(x0 as u32, y0 as u32, color);
+        }
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
 /// Draw a line on the framebuffer using Bresenham's algorithm.
+#[cfg(test)]
 fn draw_line_fb(fb: &mut DoomFramebuffer, x0: u32, y0: u32, x1: u32, y1: u32, color: PackedRgba) {
     let mut x0 = x0 as i32;
     let mut y0 = y0 as i32;
@@ -1487,9 +2350,10 @@ fn generate_test_map() -> DoomMap {
 }
 
 /// Generate a rich 10-sector Doom E1M1 "Hangar"-inspired procedural BSP level
+/// Generate a rich 12-sector Doom E1M1 ("Hangar") inspired procedural BSP map
 /// featuring blue hangar carpet, computer consoles, an open Phobos sky courtyard,
-/// glowing nukage slime pits, stepped walkways, a flickering fluorescent corridor,
-/// explosive barrels, pickups, and shootable demon targets.
+/// glowing damaging nukage slime pits with walkable escape stairs, stepped walkways,
+/// a flickering fluorescent corridor, explosive chain barrels, pickups, and active demons.
 pub fn generate_e1m1_map() -> DoomMap {
     let rooms = [
         // Sector 0: Hangar Starting Chamber (blue carpet, tan tech panels)
@@ -1503,9 +2367,9 @@ pub fn generate_e1m1_map() -> DoomMap {
             floor_texture: "FLAT14",
             ceiling_texture: "CEIL3_5",
             wall_texture: "STARTAN3",
-            upper_texture: "DOOR1",
+            upper_texture: "STARTAN3",
             lower_texture: "STEP1",
-            light_level: 210,
+            light_level: 215,
             special: 0,
         },
         // Sector 1: West Computer Console Alcove
@@ -1517,11 +2381,11 @@ pub fn generate_e1m1_map() -> DoomMap {
             floor_height: 16.0,
             ceiling_height: 112.0,
             floor_texture: "FLOOR4_8",
-            ceiling_texture: "CEIL3_5",
+            ceiling_texture: "FLAT19",
             wall_texture: "COMPBLUE",
-            upper_texture: "DOOR1",
+            upper_texture: "STARTAN3",
             lower_texture: "STEP1",
-            light_level: 190,
+            light_level: 195,
             special: 0,
         },
         // Sector 2: North Phobos Open-Sky Courtyard
@@ -1549,11 +2413,11 @@ pub fn generate_e1m1_map() -> DoomMap {
             floor_height: -16.0,
             ceiling_height: 104.0,
             floor_texture: "FLOOR4_8",
-            ceiling_texture: "CEIL3_5",
+            ceiling_texture: "CEIL5_1",
             wall_texture: "BROWN1",
-            upper_texture: "DOOR1",
+            upper_texture: "BROWN1",
             lower_texture: "STEP1",
-            light_level: 120,
+            light_level: 135,
             special: 0,
         },
         // Sector 4: East Entry Stairway
@@ -1565,11 +2429,11 @@ pub fn generate_e1m1_map() -> DoomMap {
             floor_height: 16.0,
             ceiling_height: 128.0,
             floor_texture: "FLOOR4_8",
-            ceiling_texture: "CEIL3_5",
+            ceiling_texture: "FLAT19",
             wall_texture: "STARTAN3",
-            upper_texture: "DOOR1",
+            upper_texture: "STARTAN3",
             lower_texture: "STEP1",
-            light_level: 185,
+            light_level: 190,
             special: 0,
         },
         // Sector 5: Central Tech-Base Bridge Hall (flanked by nukage pools)
@@ -1583,14 +2447,14 @@ pub fn generate_e1m1_map() -> DoomMap {
             floor_texture: "FLOOR4_8",
             ceiling_texture: "CEIL3_5",
             wall_texture: "STARG3",
-            upper_texture: "DOOR1",
+            upper_texture: "STARG3",
             lower_texture: "STEP1",
-            light_level: 205,
+            light_level: 210,
             special: 0,
         },
-        // Sector 6: North Nukage Pit (open Phobos sky + glowing slime)
+        // Sector 6: North Nukage Pit (open Phobos sky + damaging glowing slime)
         RectRoomDef {
-            x0: 352.0,
+            x0: 416.0,
             y0: 160.0,
             x1: 608.0,
             y1: 320.0,
@@ -1602,23 +2466,23 @@ pub fn generate_e1m1_map() -> DoomMap {
             upper_texture: "BROWN1",
             lower_texture: "BROWN1",
             light_level: 225,
-            special: 0,
+            special: 5, // Damaging nukage
         },
-        // Sector 7: South Nukage Pit
+        // Sector 7: South Nukage Pit (damaging glowing slime)
         RectRoomDef {
-            x0: 352.0,
+            x0: 416.0,
             y0: -320.0,
             x1: 608.0,
             y1: -160.0,
             floor_height: -16.0,
             ceiling_height: 144.0,
             floor_texture: "NUKAGE1",
-            ceiling_texture: "CEIL3_5",
+            ceiling_texture: "CEIL5_1",
             wall_texture: "TEKWALL1",
             upper_texture: "TEKWALL1",
             lower_texture: "BROWN1",
             light_level: 195,
-            special: 0,
+            special: 5, // Damaging nukage
         },
         // Sector 8: Flickering Fluorescent Security Corridor
         RectRoomDef {
@@ -1629,11 +2493,11 @@ pub fn generate_e1m1_map() -> DoomMap {
             floor_height: 32.0,
             ceiling_height: 112.0,
             floor_texture: "FLOOR4_8",
-            ceiling_texture: "CEIL3_5",
+            ceiling_texture: "CEIL5_1",
             wall_texture: "LITE5",
-            upper_texture: "BIGDOOR2",
+            upper_texture: "TEKWALL1",
             lower_texture: "STEP1",
-            light_level: 155,
+            light_level: 165,
             special: 1, // Flickering fluorescent light
         },
         // Sector 9: E1M1 Exit Chamber
@@ -1645,11 +2509,43 @@ pub fn generate_e1m1_map() -> DoomMap {
             floor_height: 48.0,
             ceiling_height: 160.0,
             floor_texture: "FLAT14",
-            ceiling_texture: "CEIL3_5",
+            ceiling_texture: "FLAT19",
             wall_texture: "EXITDOOR",
             upper_texture: "BIGDOOR2",
             lower_texture: "STEP1",
-            light_level: 220,
+            light_level: 225,
+            special: 11, // E1M1 Exit chamber
+        },
+        // Sector 10: North Nukage Pit Walkable Escape Step (-16 -> +8 -> +32)
+        RectRoomDef {
+            x0: 352.0,
+            y0: 160.0,
+            x1: 416.0,
+            y1: 256.0,
+            floor_height: 8.0,
+            ceiling_height: 192.0,
+            floor_texture: "FLOOR4_8",
+            ceiling_texture: "F_SKY1",
+            wall_texture: "STARG3",
+            upper_texture: "STARG3",
+            lower_texture: "STEP1",
+            light_level: 215,
+            special: 0,
+        },
+        // Sector 11: South Nukage Pit Walkable Escape Step (-16 -> +8 -> +32)
+        RectRoomDef {
+            x0: 352.0,
+            y0: -256.0,
+            x1: 416.0,
+            y1: -160.0,
+            floor_height: 8.0,
+            ceiling_height: 144.0,
+            floor_texture: "FLOOR4_8",
+            ceiling_texture: "CEIL5_1",
+            wall_texture: "TEKWALL1",
+            upper_texture: "TEKWALL1",
+            lower_texture: "STEP1",
+            light_level: 190,
             special: 0,
         },
     ];
@@ -1664,10 +2560,17 @@ pub fn generate_e1m1_map() -> DoomMap {
             thing_type: wad_types::THING_PLAYER1,
             flags: f_all,
         },
-        // Starting room explosive barrels, tech lamp, medkit
+        // Starting room explosive chain-reaction barrels, tech lamp, medkit
         map::Thing {
             x: 144.0,
             y: -64.0,
+            angle: 0.0,
+            thing_type: 2035,
+            flags: f_all,
+        },
+        map::Thing {
+            x: 158.0,
+            y: -26.0,
             angle: 0.0,
             thing_type: 2035,
             flags: f_all,
@@ -2513,11 +3416,11 @@ mod tests {
 
     #[test]
     fn test_and_e1m1_maps_visit_all_subsectors_and_support_jump_and_combat() {
-        // 1. Both test map (4 sectors) and E1M1 Hangar (10 sectors) must visit EVERY
-        //    subsector via bsp_traverse and resolve every room center via point_in_subsector.
+        // 1. Both test map (4 sectors) and E1M1 Hangar (12 sectors including nukage escape steps)
+        //    must visit EVERY subsector via bsp_traverse.
         for (map, expected_ss) in [
             (generate_test_map(), 4usize),
-            (generate_e1m1_map(), 10usize),
+            (generate_e1m1_map(), 12usize),
         ] {
             assert_eq!(map.subsectors.len(), expected_ss);
             let mut visited = std::collections::HashSet::new();
@@ -2550,6 +3453,7 @@ mod tests {
         let initial_kills = engine.kills;
         for _ in 0..4 {
             engine.fire();
+            engine.update(0.6);
         }
         assert!(
             engine.kills > initial_kills,
@@ -2564,5 +3468,61 @@ mod tests {
         let mut tiny_painter = Painter::new(20, 12, crate::canvas::Mode::HalfBlock);
         engine.render(&mut tiny_painter, 20, 12, 1);
         assert!(engine.last_stats.subsectors_rendered > 0);
+    }
+
+    #[test]
+    fn e1m1_nukage_pit_has_walkable_escape_stairs_and_cliff_occludes_shots() {
+        let mut engine = DoomEngine::new();
+        engine.load_e1m1_map();
+
+        // Place player in North Nukage Pit (floor = -16), facing west toward escape step (floor = +8)
+        engine.player.spawn(480.0, 210.0, std::f32::consts::PI);
+        engine.player.floor_z = -16.0;
+        engine.player.view_z = -16.0 + PLAYER_VIEW_HEIGHT;
+        engine.set_wish_move(1.0, 0.0);
+        for _ in 0..40 {
+            engine.update(DOOM_TICK_SECS);
+        }
+        assert!(
+            engine.player.floor_z >= 8.0,
+            "player should walk onto escape step out of North Nukage Pit, got floor_z={}",
+            engine.player.floor_z
+        );
+
+        // Now turn south toward the Central Bridge Hall (floor = +32) and walk up without jumping
+        engine.player.angle = -std::f32::consts::FRAC_PI_2;
+        for _ in 0..40 {
+            engine.update(DOOM_TICK_SECS);
+        }
+        assert!(
+            engine.player.floor_z >= 32.0,
+            "player should walk from escape step up onto bridge hall, got floor_z={}",
+            engine.player.floor_z
+        );
+
+        // Verify 3D raycast blocks shots from the pit floor (-16 + 20 = +4) through the +32 bridge cliff
+        let map = engine.map.as_ref().unwrap();
+        let wall_d = raycast_wall_3d(map, 500.0, 220.0, 4.0, 0.0, -1.0, 0.0);
+        assert!(
+            (wall_d - 60.0).abs() < 2.0,
+            "3D ray from pit below ledge should hit the +32 cliff at y=160 (dist ~60), got {wall_d}"
+        );
+    }
+
+    #[test]
+    fn doom_attract_mode_moves_camera_and_yields_to_player() {
+        let mut engine = DoomEngine::new();
+        engine.load_e1m1_map();
+        engine.set_attract_mode(true);
+        let start_x = engine.player.x;
+        for _ in 0..30 {
+            engine.update(1.0 / 60.0);
+        }
+        assert!(
+            (engine.player.x - start_x).abs() > 10.0,
+            "attract mode should advance through E1M1"
+        );
+        engine.engage_player_control();
+        assert!(!engine.is_attract_mode());
     }
 }

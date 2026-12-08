@@ -15,7 +15,8 @@ pub const NEAR_CLIP: f32 = 4.0;
 
 /// Player constants (from Quake source: sv_move.c, sv_phys.c).
 pub const PLAYER_HEIGHT: f32 = 56.0;
-pub const PLAYER_VIEW_HEIGHT: f32 = 22.0; // eye_position in Quake (22 units above origin)
+/// Eye height above player feet (`origin_to_feet(24) + view_ofs(22) = 46` in Quake 1).
+pub const PLAYER_VIEW_HEIGHT: f32 = 46.0;
 pub const PLAYER_RADIUS: f32 = 16.0;
 pub const STEPSIZE: f32 = 18.0; // max step-up height
 pub const PLAYER_MOVE_SPEED: f32 = 320.0; // units per second
@@ -62,30 +63,30 @@ pub const HEADER_LUMPS: usize = 15;
 /// Maximum number of light styles per face.
 pub const MAXLIGHTMAPS: usize = 4;
 
-/// Procedural map colors.
+/// Procedural map colors (rich Quake 1 Slipgate Complex gothic stone, bronze, and iron palette).
 pub const WALL_COLORS: [[u8; 3]; 8] = [
-    [120, 100, 80],  // Brown stone
-    [100, 100, 110], // Blue-gray metal
-    [90, 80, 70],    // Dark brown
-    [80, 90, 100],   // Steel blue
-    [110, 90, 75],   // Tan
-    [70, 70, 80],    // Dark gray
-    [130, 110, 90],  // Light brown
-    [85, 85, 95],    // Slate
+    [168, 138, 106], // Warm sandstone ashlar
+    [130, 138, 152], // Brushed iron bulkhead
+    [146, 118, 94],  // Weathered fortress stone
+    [118, 136, 148], // Oxidized steel blue
+    [162, 128, 92],  // Ochre runic brick
+    [112, 114, 128], // Dark basalt iron
+    [176, 146, 112], // Sunlit sandstone
+    [126, 130, 144], // Cool slate masonry
 ];
 
-pub const SKY_TOP: [u8; 3] = [60, 40, 30];
-pub const SKY_BOTTOM: [u8; 3] = [100, 80, 60];
+pub const SKY_TOP: [u8; 3] = [44, 30, 56];
+pub const SKY_BOTTOM: [u8; 3] = [132, 88, 66];
 
-pub const FLOOR_NEAR: [u8; 3] = [80, 70, 60];
-pub const FLOOR_FAR: [u8; 3] = [50, 45, 40];
+pub const FLOOR_NEAR: [u8; 3] = [118, 104, 88];
+pub const FLOOR_FAR: [u8; 3] = [68, 60, 52];
 
-pub const CEILING_COLOR: [u8; 3] = [60, 55, 50];
+pub const CEILING_COLOR: [u8; 3] = [92, 82, 74];
 
-/// Fog distance constants (Quake-style brown/dark atmosphere).
-pub const FOG_START: f32 = 50.0;
-pub const FOG_END: f32 = 800.0;
-pub const FOG_COLOR: [u8; 3] = [40, 35, 30];
+/// Fog distance constants (Quake-style warm atmospheric depth without crushing mid-range detail).
+pub const FOG_START: f32 = 120.0;
+pub const FOG_END: f32 = 1100.0;
+pub const FOG_COLOR: [u8; 3] = [34, 28, 24];
 
 #[cfg(test)]
 #[allow(clippy::assertions_on_constants)]

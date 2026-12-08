@@ -130,8 +130,86 @@ impl Player {
         }
     }
 
+    /// Apply true Quake `SV_Accelerate` along normalized `(forward, strafe)` wish
+    /// directions, capping horizontal speed cleanly to `PLAYER_MOVE_SPEED` (or run speed)
+    /// and supporting true 3D flight when `noclip` is enabled.
+    pub fn accelerate_wish(&mut self, forward: f32, strafe: f32, dt: f32) {
+        let max_speed = if self.running {
+            PLAYER_MOVE_SPEED * 1.45
+        } else {
+            PLAYER_MOVE_SPEED
+        };
+        let mag = (forward * forward + strafe * strafe).sqrt();
+        if mag < 1e-4 {
+            return;
+        }
+        let nf = forward / mag.max(1.0);
+        let ns = strafe / mag.max(1.0);
+
+        if self.noclip {
+            let fwd = self.forward();
+            let right = self.right();
+            let wx = fwd[0] * nf + right[0] * ns;
+            let wy = fwd[1] * nf + right[1] * ns;
+            let wz = fwd[2] * nf;
+            let wlen = (wx * wx + wy * wy + wz * wz).sqrt().max(1e-4);
+            let target = max_speed * 1.15;
+            let blend = (dt * 12.0).min(1.0);
+            self.vel[0] += ((wx / wlen) * target - self.vel[0]) * blend;
+            self.vel[1] += ((wy / wlen) * target - self.vel[1]) * blend;
+            self.vel[2] += ((wz / wlen) * target - self.vel[2]) * blend;
+            return;
+        }
+
+        let cy = self.yaw.cos();
+        let sy = self.yaw.sin();
+        let rx = sy;
+        let ry = -cy;
+        let mut wx = cy * nf + rx * ns;
+        let mut wy = sy * nf + ry * ns;
+        let wlen = (wx * wx + wy * wy).sqrt();
+        if wlen < 1e-4 {
+            return;
+        }
+        wx /= wlen;
+        wy /= wlen;
+
+        let wish_speed = if self.on_ground {
+            max_speed * mag.min(1.0)
+        } else {
+            // Classic Quake air-control cap (allows nimble air-strafing without 2000 u/s rockets)
+            (max_speed * 0.25).min(80.0)
+        };
+        let accel = if self.on_ground { 10.0 } else { 2.5 };
+        let current_speed = self.vel[0] * wx + self.vel[1] * wy;
+        let add_speed = wish_speed - current_speed;
+        if add_speed <= 0.0 {
+            return;
+        }
+        let accel_speed = (accel * max_speed * dt).min(add_speed);
+        self.vel[0] += accel_speed * wx;
+        self.vel[1] += accel_speed * wy;
+    }
+
     /// Run a physics tick (called at TICKRATE Hz).
     pub fn tick(&mut self, map: &QuakeMap, dt: f32) {
+        if self.noclip {
+            // True 3D free-fly noclip: gentle drag, zero gravity, zero floor/ceiling clamp.
+            let drag = (1.0 - dt * 5.0).clamp(0.0, 1.0);
+            self.vel[0] *= drag;
+            self.vel[1] *= drag;
+            self.vel[2] *= drag;
+            for v in &mut self.vel {
+                *v = v.clamp(-SV_MAXVELOCITY, SV_MAXVELOCITY);
+            }
+            self.pos[0] += self.vel[0] * dt;
+            self.pos[1] += self.vel[1] * dt;
+            self.pos[2] += self.vel[2] * dt;
+            self.on_ground = false;
+            self.bob_amount *= (1.0 - dt * 6.0).max(0.0);
+            return;
+        }
+
         // Apply ground friction (from Quake SV_Friction)
         if self.on_ground {
             let speed = (self.vel[0] * self.vel[0] + self.vel[1] * self.vel[1]).sqrt();
@@ -165,11 +243,7 @@ impl Player {
             self.pos[2] + self.vel[2] * dt,
         ];
 
-        if self.noclip {
-            self.pos = new_pos;
-        } else {
-            self.try_move(map, new_pos, dt);
-        }
+        self.try_move(map, new_pos, dt);
 
         // Ground check: find floor height at current position (Z-aware to avoid
         // teleporting up to platforms that are far above the player).

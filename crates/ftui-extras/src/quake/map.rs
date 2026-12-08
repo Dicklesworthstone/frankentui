@@ -197,6 +197,80 @@ impl QuakeMap {
             self.player_start[3],
         )
     }
+
+    /// Return `true` if `(x, y, z)` rests on a molten lava floor face.
+    pub fn is_lava_at(&self, x: f32, y: f32, z: f32) -> bool {
+        for face in &self.faces {
+            if face.tex_type != TexType::Lava || face.vertex_indices.len() < 3 {
+                continue;
+            }
+            let fz = face.dist;
+            if (z - fz).abs() > 8.0 {
+                continue;
+            }
+            let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
+            let (mut max_x, mut max_y) = (f32::MIN, f32::MIN);
+            for &vi in &face.vertex_indices {
+                if let Some(v) = self.vertices.get(vi) {
+                    min_x = min_x.min(v[0]);
+                    min_y = min_y.min(v[1]);
+                    max_x = max_x.max(v[0]);
+                    max_y = max_y.max(v[1]);
+                }
+            }
+            if x >= min_x && x <= max_x && y >= min_y && y <= max_y {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 3D raycast against wall segments and floor/ceiling bounds; returns hit distance.
+    pub fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max_dist: f32) -> f32 {
+        let mut best = max_dist;
+        // 1. Test against vertical collision wall segments
+        let dx = dir[0];
+        let dy = dir[1];
+        for w in &self.walls {
+            let sx = w.x2 - w.x1;
+            let sy = w.y2 - w.y1;
+            let denom = dx * sy - dy * sx;
+            if denom.abs() < 1e-6 {
+                continue;
+            }
+            let qpx = w.x1 - origin[0];
+            let qpy = w.y1 - origin[1];
+            let t = (qpx * sy - qpy * sx) / denom;
+            let u = (qpx * dy - qpy * dx) / denom;
+            if t > 0.5 && t < best && (0.0..=1.0).contains(&u) {
+                let rz = origin[2] + dir[2] * t;
+                if rz >= w.floor_z && rz <= w.ceil_z {
+                    best = t;
+                }
+            }
+        }
+
+        // 2. Test against horizontal floor & ceiling planes along the ray
+        if dir[2].abs() > 1e-4 {
+            let step_count = 24usize;
+            let step_len = (best / step_count as f32).max(4.0);
+            let mut d = step_len;
+            while d < best {
+                let px = origin[0] + dir[0] * d;
+                let py = origin[1] + dir[1] * d;
+                let pz = origin[2] + dir[2] * d;
+                let fz = self.supportive_floor_at(px, py, pz);
+                let cz = self.ceiling_height_at(px, py);
+                if pz <= fz || pz >= cz {
+                    best = d;
+                    break;
+                }
+                d += step_len;
+            }
+        }
+
+        best
+    }
 }
 
 /// Circle-segment intersection test for collision detection.
@@ -227,7 +301,7 @@ pub fn generate_e1m1() -> QuakeMap {
 
     // Room definitions: x, y, width, height, floor_z, ceil_z, light, floor_tex, ceil_tex
     let rooms_def: Vec<(f32, f32, f32, f32, f32, f32, f32, TexType, TexType)> = vec![
-        // 0: Spawn room (Slipgate entry hall, well-lit)
+        // 0: Spawn room (Slipgate entry hall, brightly torchlit)
         (
             0.0,
             0.0,
@@ -235,7 +309,7 @@ pub fn generate_e1m1() -> QuakeMap {
             256.0,
             0.0,
             192.0,
-            0.95,
+            0.98,
             TexType::Floor,
             TexType::Ceiling,
         ),
@@ -247,7 +321,7 @@ pub fn generate_e1m1() -> QuakeMap {
             128.0,
             0.0,
             128.0,
-            0.72,
+            0.84,
             TexType::Floor,
             TexType::Ceiling,
         ),
@@ -259,7 +333,7 @@ pub fn generate_e1m1() -> QuakeMap {
             384.0,
             -32.0,
             256.0,
-            0.85,
+            0.94,
             TexType::Floor,
             TexType::Sky,
         ),
@@ -271,7 +345,7 @@ pub fn generate_e1m1() -> QuakeMap {
             128.0,
             32.0,
             160.0,
-            0.68,
+            0.82,
             TexType::Metal,
             TexType::Ceiling,
         ),
@@ -283,7 +357,7 @@ pub fn generate_e1m1() -> QuakeMap {
             320.0,
             -64.0,
             224.0,
-            0.85,
+            0.92,
             TexType::Lava,
             TexType::Ceiling,
         ),
@@ -295,11 +369,11 @@ pub fn generate_e1m1() -> QuakeMap {
             192.0,
             0.0,
             128.0,
-            0.55,
+            0.76,
             TexType::Floor,
             TexType::Ceiling,
         ),
-        // 6: North room (dark gothic chamber)
+        // 6: North room (atmospheric gothic chamber)
         (
             480.0,
             448.0,
@@ -307,7 +381,7 @@ pub fn generate_e1m1() -> QuakeMap {
             256.0,
             -16.0,
             192.0,
-            0.48,
+            0.72,
             TexType::Floor,
             TexType::Ceiling,
         ),
@@ -319,7 +393,7 @@ pub fn generate_e1m1() -> QuakeMap {
             192.0,
             -32.0,
             128.0,
-            0.62,
+            0.78,
             TexType::Floor,
             TexType::Ceiling,
         ),
@@ -331,7 +405,7 @@ pub fn generate_e1m1() -> QuakeMap {
             256.0,
             48.0,
             256.0,
-            0.82,
+            0.92,
             TexType::Metal,
             TexType::Sky,
         ),
@@ -343,7 +417,7 @@ pub fn generate_e1m1() -> QuakeMap {
             256.0,
             0.0,
             96.0,
-            0.42,
+            0.68,
             TexType::Floor,
             TexType::Ceiling,
         ),
@@ -355,7 +429,7 @@ pub fn generate_e1m1() -> QuakeMap {
             128.0,
             16.0,
             128.0,
-            0.70,
+            0.84,
             TexType::Metal,
             TexType::Ceiling,
         ),
@@ -381,81 +455,72 @@ pub fn generate_e1m1() -> QuakeMap {
     }
 
     // Player start in the spawn room center, facing east (+X) straight down the entry corridor!
-    map.player_start = [128.0, 128.0, 0.0, 0.0];
+    map.player_start = [112.0, 128.0, 0.0, 0.0];
 
-    // Add 4 riveted metal pillars framing the central courtyard
-    add_pillar(&mut map, 576.0, 0.0, 32.0, -32.0, 256.0, 0.80, 2);
-    add_pillar(&mut map, 704.0, 0.0, 32.0, -32.0, 256.0, 0.80, 2);
-    add_pillar(&mut map, 576.0, 128.0, 32.0, -32.0, 256.0, 0.80, 2);
-    add_pillar(&mut map, 704.0, 128.0, 32.0, -32.0, 256.0, 0.80, 2);
+    // Add 4 symmetrical riveted metal pillars framing the central courtyard (zero overlap!)
+    add_pillar(&mut map, 528.0, -48.0, 32.0, -32.0, 256.0, 0.88, 2);
+    add_pillar(&mut map, 720.0, -48.0, 32.0, -32.0, 256.0, 0.88, 2);
+    add_pillar(&mut map, 528.0, 144.0, 32.0, -32.0, 256.0, 0.88, 2);
+    add_pillar(&mut map, 720.0, 144.0, 32.0, -32.0, 256.0, 0.88, 2);
 
-    // Add a raised metal platform in the central hub + solid plinth down to hub floor (-32)
-    add_platform(&mut map, 608.0, 16.0, 96.0, 96.0, 32.0, 0.9, 4);
-    add_solid_block_sides(
-        &mut map,
-        608.0,
-        16.0,
-        96.0,
-        96.0,
-        -32.0,
-        0.0,
-        0.65,
-        4,
-        TexType::Metal,
+    // Central raised hub shrine platform (open sky ceiling = 256) with walkable west stairs!
+    add_step_pad(
+        &mut map, 600.0, 24.0, 80.0, 80.0, -32.0, 32.0, 256.0, 0.94, 4,
     );
-    for (x1, y1, x2, y2) in [
-        (608.0, 16.0, 704.0, 16.0),
-        (704.0, 16.0, 704.0, 112.0),
-        (704.0, 112.0, 608.0, 112.0),
-        (608.0, 112.0, 608.0, 16.0),
-    ] {
-        map.walls.push(WallSeg {
-            x1,
-            y1,
-            x2,
-            y2,
-            floor_z: -32.0,
-            ceil_z: 32.0,
-        });
-    }
+    add_step_pad(
+        &mut map, 540.0, 32.0, 20.0, 64.0, -32.0, -16.0, 256.0, 0.86, 4,
+    );
+    add_step_pad(
+        &mut map, 560.0, 32.0, 20.0, 64.0, -32.0, 0.0, 256.0, 0.88, 4,
+    );
+    add_step_pad(
+        &mut map, 580.0, 32.0, 20.0, 64.0, -32.0, 16.0, 256.0, 0.90, 4,
+    );
 
     // Walkable stairs connecting the hub (-32) smoothly to:
     // - West entry corridor (0): single step at z = -16
     add_step_pad(
-        &mut map, 448.0, 64.0, 36.0, 128.0, -32.0, -16.0, 256.0, 0.82, 1,
+        &mut map, 448.0, 64.0, 36.0, 128.0, -32.0, -16.0, 256.0, 0.86, 1,
     );
     // - North corridor (0): single step at z = -16
     add_step_pad(
-        &mut map, 544.0, 220.0, 128.0, 36.0, -32.0, -16.0, 256.0, 0.72, 1,
+        &mut map, 544.0, 220.0, 128.0, 36.0, -32.0, -16.0, 256.0, 0.82, 1,
     );
     // - East elevated corridor (+32): 3 steps (-16, 0, +16)
     add_step_pad(
-        &mut map, 748.0, -32.0, 28.0, 128.0, -32.0, -16.0, 256.0, 0.78, 3,
+        &mut map, 748.0, -32.0, 28.0, 128.0, -32.0, -16.0, 256.0, 0.84, 3,
     );
     add_step_pad(
-        &mut map, 776.0, -32.0, 28.0, 128.0, -32.0, 0.0, 256.0, 0.80, 3,
+        &mut map, 776.0, -32.0, 28.0, 128.0, -32.0, 0.0, 256.0, 0.86, 3,
     );
     add_step_pad(
-        &mut map, 804.0, -32.0, 28.0, 128.0, -32.0, 16.0, 256.0, 0.82, 3,
+        &mut map, 804.0, -32.0, 28.0, 128.0, -32.0, 16.0, 256.0, 0.88, 3,
     );
     // - South elevated room (+48) from south corridor (-32): 4 steps (-16, 0, +16, +32)
     //   spanning y = -320..-236 so step 4 meets Room 8 flush at y = -320 with zero trench.
     add_step_pad(
-        &mut map, 544.0, -257.0, 128.0, 21.0, -32.0, -16.0, 128.0, 0.66, 3,
+        &mut map, 544.0, -257.0, 128.0, 21.0, -32.0, -16.0, 128.0, 0.78, 3,
     );
     add_step_pad(
-        &mut map, 544.0, -278.0, 128.0, 21.0, -32.0, 0.0, 128.0, 0.70, 3,
+        &mut map, 544.0, -278.0, 128.0, 21.0, -32.0, 0.0, 128.0, 0.80, 3,
     );
     add_step_pad(
-        &mut map, 544.0, -299.0, 128.0, 21.0, -32.0, 16.0, 128.0, 0.74, 3,
+        &mut map, 544.0, -299.0, 128.0, 21.0, -32.0, 16.0, 128.0, 0.82, 3,
     );
     add_step_pad(
-        &mut map, 544.0, -320.0, 128.0, 21.0, -32.0, 32.0, 128.0, 0.78, 3,
+        &mut map, 544.0, -320.0, 128.0, 21.0, -32.0, 32.0, 128.0, 0.86, 3,
     );
-    // - Metal bridge spanning the East lava chamber so players can cross above the magma!
+    // - Full-width metal bridge spanning the East lava chamber (flush with East doorway y=-32..96)
     add_step_pad(
-        &mut map, 1024.0, -16.0, 240.0, 96.0, -64.0, 32.0, 224.0, 0.90, 4,
+        &mut map, 1024.0, -32.0, 256.0, 128.0, -64.0, 32.0, 224.0, 0.94, 4,
     );
+    // - Walkable escape stairs out of the lava pit back onto the bridge (-64 -> -48 -> -32 -> -16 -> 0 -> +16 -> +32)
+    for (i, step_z) in [-48.0f32, -32.0, -16.0, 0.0, 16.0].iter().enumerate() {
+        let sy = -132.0 + i as f32 * 20.0;
+        add_step_pad(
+            &mut map, 1024.0, sy, 64.0, 20.0, -64.0, *step_z, 224.0, 0.86, 4,
+        );
+    }
 
     map
 }
@@ -1099,6 +1164,7 @@ fn add_pillar(
 }
 
 /// Add a raised platform.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn add_platform(
     map: &mut QuakeMap,
@@ -1236,11 +1302,36 @@ mod tests {
 
     #[test]
     fn ceiling_height_returns_lowest() {
-        let map = generate_e1m1();
-        // Platform ceiling is 32+160=192, hub ceiling is 256.
-        // Should return the lower one (192).
-        let h = map.ceiling_height_at(656.0, 64.0);
+        let mut map = QuakeMap::new();
+        map.rooms.push(Room {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            floor_z: -32.0,
+            ceil_z: 256.0,
+            light: 0.8,
+        });
+        map.rooms.push(Room {
+            x: 50.0,
+            y: 50.0,
+            width: 100.0,
+            height: 100.0,
+            floor_z: 32.0,
+            ceil_z: 192.0,
+            light: 0.9,
+        });
+        // Overlapping rooms: ceiling_height_at returns the lowest ceiling (192).
+        let h = map.ceiling_height_at(100.0, 100.0);
         assert!((h - 192.0).abs() < 0.01, "expected 192.0, got {h}");
+
+        // And in E1M1, the raised hub platform is open to the sky (256), never capped at 192.
+        let e1m1 = generate_e1m1();
+        let hub_ceil = e1m1.ceiling_height_at(640.0, 64.0);
+        assert!(
+            (hub_ceil - 256.0).abs() < 0.01,
+            "expected open-sky 256.0, got {hub_ceil}"
+        );
     }
 
     #[test]
@@ -1820,10 +1911,10 @@ mod tests {
         assert!((map.floor_height_at(608.0, -310.0) - 32.0).abs() < 0.01);
         assert!((map.floor_height_at(608.0, -320.0) - 48.0).abs() < 0.01);
 
-        // Tall lava bridge (z_bot=-64, z_top=32) must block walking into its lower
+        // Tall lava bridge (y=-32..96, z_bot=-64, z_top=32) must block walking into its lower
         // side at lava level (-64) while staying walkable across its top (z=32).
-        assert!(map.point_in_solid(1100.0, -16.0, -64.0, PLAYER_RADIUS));
-        assert!(!map.point_in_solid(1100.0, 32.0, 32.0, PLAYER_RADIUS));
+        assert!(map.point_in_solid(1120.0, -40.0, -64.0, PLAYER_RADIUS));
+        assert!(!map.point_in_solid(1120.0, 32.0, 32.0, PLAYER_RADIUS));
 
         // All horizontal TexType::Metal faces (stairs, bridge, metal rooms, hub platform)
         // must have geometric normal -Z so the left-handed renderer keeps them visible from above.

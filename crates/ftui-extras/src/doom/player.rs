@@ -1585,9 +1585,10 @@ mod tests {
     #[test]
     fn stepping_off_tall_ledge_does_not_freeze_player() {
         let map = crate::doom::generate_e1m1_map();
-        // Sector 5 (floor=32) borders Sector 6 (floor=-16) across y=160 — a 48-unit drop.
+        // Sector 5 (floor=32) borders Sector 6 (floor=-16) across y=160 (east of the
+        // x=384..448 escape stairs) — a 48-unit drop.
         let mut p = Player::default();
-        p.spawn(400.0, 140.0, std::f32::consts::FRAC_PI_2);
+        p.spawn(520.0, 140.0, std::f32::consts::FRAC_PI_2);
         p.floor_z = 32.0;
         p.view_z = 32.0 + PLAYER_VIEW_HEIGHT;
 

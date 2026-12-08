@@ -73,6 +73,27 @@ pub enum SpriteKind {
     Medkit,
     /// Glowing industrial floor lamp (Thing 2028).
     TechLamp,
+    /// Flying glowing Imp plasma fireball projectile.
+    Fireball,
+    /// Brief wall/target hitscan spark puff.
+    BulletPuff,
+}
+
+/// Dynamic colored point light in world XY space (lamps, fireballs, explosions, muzzle flash).
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicLight {
+    /// World X coordinate.
+    pub x: f32,
+    /// World Y coordinate.
+    pub y: f32,
+    /// Red tint intensity (0.0..=1.5).
+    pub r: f32,
+    /// Green tint intensity (0.0..=1.5).
+    pub g: f32,
+    /// Blue tint intensity (0.0..=1.5).
+    pub b: f32,
+    /// Attenuation radius in map units.
+    pub radius: f32,
 }
 
 /// Runtime billboard sprite submitted to [`DoomRenderer::render_scene`].
@@ -90,10 +111,14 @@ pub struct SpriteRenderItem {
     pub alive: bool,
     /// Hit flash intensity (0.0..=1.0).
     pub hit_flash: f32,
-    /// Explosion animation progress (0.0 = inactive, >0.0..=1.0 = exploding).
+    /// Explosion or puff animation progress (0.0 = inactive, >0.0..=1.0 = active).
     pub explosion: f32,
     /// Sector light level (0..=255).
     pub light: u8,
+    /// Walk/idle animation phase in radians.
+    pub anim_phase: f32,
+    /// Whether the monster is currently winding up or firing an attack.
+    pub attacking: bool,
 }
 
 /// Procedural Doom wall material classification.
@@ -149,6 +174,8 @@ enum FlatMaterial {
     FloorHex,
     FloorStone,
     CeilingTech,
+    CeilingDark,
+    CeilingSteel,
 }
 
 impl FlatMaterial {
@@ -166,8 +193,14 @@ impl FlatMaterial {
     }
 
     #[inline]
-    fn from_ceiling(_name: &str) -> Self {
-        Self::CeilingTech
+    fn from_ceiling(name: &str) -> Self {
+        if name.starts_with("CEIL5") || name.starts_with("FLAT1_") {
+            Self::CeilingDark
+        } else if name.starts_with("FLAT19") || name.starts_with("FLAT20") {
+            Self::CeilingSteel
+        } else {
+            Self::CeilingTech
+        }
     }
 }
 
@@ -196,6 +229,11 @@ pub struct DoomRenderer {
     pixel_depth: Vec<f32>,
     /// Reusable sprite sort scratch buffer.
     sprite_order: Vec<(usize, f32)>,
+    /// Per-linedef frame stamp so back-facing duplicate two-sided portal segs
+    /// visited from behind a portal never bleed seams over the front opening.
+    seen_portals: Vec<u32>,
+    /// Monotonic frame generation for `seen_portals`.
+    frame_gen: u32,
     /// Cached per-row background gradient (recomputed on resize or pitch change).
     bg_cache: Vec<PackedRgba>,
     /// Dimensions used to build `bg_cache`.
@@ -230,6 +268,8 @@ impl DoomRenderer {
             pixel_aspect: 1.0,
             pixel_depth: vec![f32::MAX; (width as usize).saturating_mul(height as usize)],
             sprite_order: Vec::new(),
+            seen_portals: Vec::new(),
+            frame_gen: 0,
             bg_cache: Vec::new(),
             bg_cache_dims: (0, 0),
         }
@@ -267,11 +307,11 @@ impl DoomRenderer {
         player: &Player,
         palette: &DoomPalette,
     ) {
-        self.render_scene(fb, map, player, palette, 0.0, 0.0, &[]);
+        self.render_scene(fb, map, player, palette, 0.0, 0.0, &[], &[]);
     }
 
     /// Render a full Doom scene with procedural wall/flat textures, pitch-aware
-    /// skybox, dynamic lighting, and depth-buffered billboard sprites.
+    /// skybox, colored dynamic point lights, and depth-buffered animated sprites.
     #[allow(clippy::too_many_arguments)]
     pub fn render_scene(
         &mut self,
@@ -282,6 +322,7 @@ impl DoomRenderer {
         time: f32,
         extra_light: f32,
         entities: &[SpriteRenderItem],
+        lights: &[DynamicLight],
     ) {
         if self.width != fb.width || self.height != fb.height {
             self.resize(fb.width, fb.height);
@@ -296,10 +337,28 @@ impl DoomRenderer {
             return;
         }
 
+        // Advance per-frame portal stamp to suppress duplicate back-facing portal segs.
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        if self.frame_gen == 0 {
+            self.seen_portals.fill(0);
+            self.frame_gen = 1;
+        }
+        if self.seen_portals.len() < map.linedefs.len() {
+            self.seen_portals.resize(map.linedefs.len(), 0);
+        }
+        let frame_gen = self.frame_gen;
+
         let half_width = self.half_width;
         let half_height = self.half_height;
-        let h_proj = self.projection;
-        let v_proj = self.projection * self.pixel_aspect;
+        // Hor+ FOV guard: on very wide/short terminals, prevent vertical FOV from
+        // collapsing into a narrow mailslot while preserving 1:1 square world aspect.
+        let max_v_proj = half_height / (31.0_f32.to_radians()).tan();
+        let raw_v_proj = self.projection * self.pixel_aspect;
+        let (h_proj, v_proj) = if raw_v_proj > max_v_proj && self.pixel_aspect > 0.01 {
+            (max_v_proj / self.pixel_aspect, max_v_proj)
+        } else {
+            (self.projection, raw_v_proj)
+        };
         let player_x = player.x;
         let player_y = player.y;
         let player_angle = player.angle;
@@ -307,17 +366,43 @@ impl DoomRenderer {
         let player_pitch = player.pitch;
         let horizon_y = half_height + player_pitch * v_proj;
 
-        // Draw pitch-aware sky and floor background (overwrites every pixel, no clear needed)
-        self.draw_background_pitched(fb, player_angle, horizon_y, h_proj, v_proj);
+        // Precompute per-column sky angle & ridge once for fast single-pass sky rendering.
+        let inv_h_proj = if h_proj > 1e-6 { 1.0 / h_proj } else { 0.0 };
+        let inv_v_proj = 1.0 / v_proj.max(1.0);
+        let mut col_angle = [0.0f32; 640];
+        let mut col_ridge = [0.0f32; 640];
+        let max_cols = (width as usize).min(col_angle.len());
+        for x in 0..max_cols {
+            let cam_x = (half_width - (x as f32 + 0.5)) * inv_h_proj;
+            let a = (player_angle + cam_x.atan()).rem_euclid(std::f32::consts::TAU);
+            col_angle[x] = a;
+            col_ridge[x] = 0.07
+                + 0.055 * (a * 3.0).sin().abs()
+                + 0.038 * (a * 7.0 + 1.1).cos().abs()
+                + 0.022 * (a * 13.0 + 2.4).sin().abs();
+        }
+
+        // Fast dark horizon backdrop fallback (avoids drawing the full Phobos skybox
+        // twice per frame; open-sky sectors paint the precomputed Phobos sky directly).
+        let horizon_i = (horizon_y.round() as i32).clamp(0, height as i32) as usize;
+        let row_width = width as usize;
+        let sky_fallback = PackedRgba::rgb(26, 22, 26);
+        let floor_fallback = PackedRgba::rgb(30, 27, 24);
+        if horizon_i > 0 {
+            fb.pixels[..horizon_i * row_width].fill(sky_fallback);
+        }
+        if horizon_i < height as usize {
+            fb.pixels[horizon_i * row_width..height as usize * row_width].fill(floor_fallback);
+        }
 
         let cos_a = player_angle.cos();
         let sin_a = player_angle.sin();
-        let inv_h_proj = if h_proj > 1e-6 { 1.0 / h_proj } else { 0.0 };
         let fb_stride = width as usize;
 
         // Collect data for the BSP visitor closure
         let column_clips = &mut self.column_clips;
         let pixel_depth = &mut self.pixel_depth;
+        let seen_portals = &mut self.seen_portals;
         let solid_count = &mut self.solid_count;
         let stats = &mut self.stats;
 
@@ -346,6 +431,28 @@ impl DoomRenderer {
                 if seg.v1 >= map.vertices.len() || seg.v2 >= map.vertices.len() {
                     continue;
                 }
+                if seg.linedef >= map.linedefs.len() {
+                    continue;
+                }
+                let linedef = &map.linedefs[seg.linedef];
+
+                let front_sector = get_seg_front_sector(seg, linedef, &map.sidedefs, &map.sectors);
+                let back_sector = get_seg_back_sector(seg, linedef, &map.sidedefs, &map.sectors);
+
+                let front = match front_sector {
+                    Some(s) => s,
+                    None => continue,
+                };
+
+                // Skip duplicate back-facing two-sided portal segs already traversed
+                // from the nearer room so far-room portal edges never bleed seams.
+                if back_sector.is_some() {
+                    if seen_portals[seg.linedef] == frame_gen {
+                        continue;
+                    }
+                    seen_portals[seg.linedef] = frame_gen;
+                }
+
                 let v1 = &map.vertices[seg.v1];
                 let v2 = &map.vertices[seg.v2];
 
@@ -394,20 +501,6 @@ impl DoomRenderer {
                     continue;
                 }
 
-                // Get linedef and sector info
-                if seg.linedef >= map.linedefs.len() {
-                    continue;
-                }
-                let linedef = &map.linedefs[seg.linedef];
-
-                let front_sector = get_seg_front_sector(seg, linedef, &map.sidedefs, &map.sectors);
-                let back_sector = get_seg_back_sector(seg, linedef, &map.sidedefs, &map.sectors);
-
-                let front = match front_sector {
-                    Some(s) => s,
-                    None => continue,
-                };
-
                 let front_sidedef = get_seg_front_sidedef(seg, linedef, &map.sidedefs);
                 let wall_color_idx = seg.linedef % WALL_COLORS.len();
                 let fallback_rgb = WALL_COLORS[wall_color_idx];
@@ -435,7 +528,7 @@ impl DoomRenderer {
                     let phase = (time * 9.0) as u32;
                     let hash = phase.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) >> 24;
                     if hash < 75 {
-                        (base_light * 0.45).max(32.0)
+                        (base_light * 0.42).max(28.0)
                     } else {
                         base_light
                     }
@@ -446,9 +539,9 @@ impl DoomRenderer {
 
                 // Doom fake directional contrast (N/S brighter, E/W darker) for crisp corners
                 let dir_contrast = if seg_dx.abs() >= seg_dy.abs() {
-                    1.08
+                    1.10
                 } else {
-                    0.90
+                    0.86
                 };
 
                 // Draw columns
@@ -511,22 +604,33 @@ impl DoomRenderer {
                     let wall_top_f = horizon_y - ceil_h * inv_depth;
                     let wall_bottom_f = horizon_y - floor_h * inv_depth;
 
-                    let draw_top = (wall_top_f.floor() as i32).clamp(clip_top, clip_bottom);
-                    let draw_bottom = (wall_bottom_f.ceil() as i32).clamp(clip_top, clip_bottom);
+                    let draw_top = (wall_top_f.round() as i32).clamp(clip_top, clip_bottom);
+                    let draw_bottom = (wall_bottom_f.round() as i32).clamp(clip_top, clip_bottom);
 
                     // Column ray direction in world space (used for ceiling/floor flats & sky)
                     let cam_x = (half_width - (x as f32 + 0.5)) * inv_h_proj;
                     let ray_dx = cos_a - cam_x * sin_a;
                     let ray_dy = sin_a + cam_x * cos_a;
+                    let wall_wx = player_x + ray_dx * depth;
+                    let wall_wy = player_y + ray_dy * depth;
 
                     // Draw ceiling span (clip_top .. draw_top) with true per-row projection
                     if draw_top > clip_top {
                         if is_sky_ceiling {
-                            let ray_angle = ray_dy.atan2(ray_dx);
+                            let (a, ridge) = if (x as usize) < max_cols {
+                                (col_angle[x as usize], col_ridge[x as usize])
+                            } else {
+                                let a = ray_dy.atan2(ray_dx).rem_euclid(std::f32::consts::TAU);
+                                (
+                                    a,
+                                    0.07 + 0.055 * (a * 3.0).sin().abs()
+                                        + 0.038 * (a * 7.0 + 1.1).cos().abs(),
+                                )
+                            };
                             for y in clip_top..draw_top {
-                                let c = sample_phobos_sky(ray_angle, y as f32, horizon_y, v_proj);
+                                let elev = ((horizon_y - y as f32) * inv_v_proj).clamp(0.0, 1.2);
                                 let idx = y as usize * fb_stride + x as usize;
-                                fb.pixels[idx] = c;
+                                fb.pixels[idx] = sample_phobos_sky_precomputed(a, ridge, elev);
                                 pixel_depth[idx] = f32::MAX;
                             }
                         } else if ceil_h > 0.5 {
@@ -535,12 +639,21 @@ impl DoomRenderer {
                                 let row_dist = (ceil_h * v_proj / dy).min(2400.0);
                                 let wx = player_x + ray_dx * row_dist;
                                 let wy = player_y + ray_dy * row_dist;
-                                let [tr, tg, tb] = sample_flat_tex(ceil_mat, wx, wy, time);
+                                let [tr, tg, tb] =
+                                    sample_flat_tex(ceil_mat, wx, wy, row_dist, time);
                                 let flash = muzzle_boost(extra_light, row_dist);
-                                let lf = (palette.light_factor(light_u8, row_dist) * 0.9 + flash)
-                                    .clamp(0.06, 1.25);
+                                let base_lf =
+                                    doom_depth_light(palette, light_u8, row_dist) * 0.88 + flash;
+                                let [dr, dg, db] = dynamic_light_rgb(lights, wx, wy);
                                 let idx = y as usize * fb_stride + x as usize;
-                                fb.pixels[idx] = shade_rgb(tr, tg, tb, lf);
+                                fb.pixels[idx] = shade_rgb_tinted(
+                                    tr,
+                                    tg,
+                                    tb,
+                                    (base_lf + dr * 0.65).clamp(0.05, 1.35),
+                                    (base_lf + dg * 0.65).clamp(0.05, 1.35),
+                                    (base_lf + db * 0.65).clamp(0.05, 1.35),
+                                );
                                 pixel_depth[idx] = row_dist;
                             }
                         }
@@ -554,25 +667,38 @@ impl DoomRenderer {
                             let row_dist = (abs_floor_h * v_proj / dy).min(2400.0);
                             let wx = player_x + ray_dx * row_dist;
                             let wy = player_y + ray_dy * row_dist;
-                            let [tr, tg, tb] = sample_flat_tex(floor_mat, wx, wy, time);
+                            let [tr, tg, tb] = sample_flat_tex(floor_mat, wx, wy, row_dist, time);
                             let flash = muzzle_boost(extra_light, row_dist);
-                            let base_lf = palette.light_factor(light_u8, row_dist);
-                            let lf = if matches!(floor_mat, FlatMaterial::Nukage) {
-                                // Radioactive slime self-illuminates
-                                (base_lf.max(0.85) + flash).min(1.25)
-                            } else {
-                                (base_lf * 0.92 + flash).clamp(0.06, 1.25)
-                            };
+                            let base_lf = doom_depth_light(palette, light_u8, row_dist);
                             let idx = y as usize * fb_stride + x as usize;
-                            fb.pixels[idx] = shade_rgb(tr, tg, tb, lf);
+                            if matches!(floor_mat, FlatMaterial::Nukage) {
+                                let lf = (base_lf.max(0.88) + flash).min(1.3);
+                                fb.pixels[idx] = shade_rgb(tr, tg, tb, lf);
+                            } else {
+                                let [dr, dg, db] = dynamic_light_rgb(lights, wx, wy);
+                                let f = base_lf * 0.94 + flash;
+                                fb.pixels[idx] = shade_rgb_tinted(
+                                    tr,
+                                    tg,
+                                    tb,
+                                    (f + dr).clamp(0.05, 1.35),
+                                    (f + dg).clamp(0.05, 1.35),
+                                    (f + db).clamp(0.05, 1.35),
+                                );
+                            }
                             pixel_depth[idx] = row_dist;
                         }
                     }
 
                     let wall_flash = muzzle_boost(extra_light, depth);
-                    let wall_light = (palette.light_factor(light_u8, depth) * dir_contrast
-                        + wall_flash)
-                        .clamp(0.05, 1.3);
+                    let wall_base =
+                        doom_depth_light(palette, light_u8, depth) * dir_contrast + wall_flash;
+                    let [dl_r, dl_g, dl_b] = dynamic_light_rgb(lights, wall_wx, wall_wy);
+                    let wall_rgb_light = [
+                        (wall_base + dl_r).clamp(0.05, 1.4),
+                        (wall_base + dl_g).clamp(0.05, 1.4),
+                        (wall_base + dl_b).clamp(0.05, 1.4),
+                    ];
                     let world_z_per_px = depth / v_proj.max(1e-6);
 
                     // Update clipping and draw wall portions
@@ -590,7 +716,7 @@ impl DoomRenderer {
                                 u_world,
                                 tex_y_off,
                                 mid_mat,
-                                wall_light,
+                                wall_rgb_light,
                                 depth,
                                 time,
                             );
@@ -604,7 +730,7 @@ impl DoomRenderer {
                         // Upper wall (back ceiling lower than front ceiling, skipping sky-to-sky)
                         if has_upper && !(is_sky_ceiling && back_is_sky) {
                             let upper_bottom_f = horizon_y - back_ceil * inv_depth;
-                            let ub = (upper_bottom_f.ceil() as i32).clamp(new_top, new_bottom);
+                            let ub = (upper_bottom_f.round() as i32).clamp(new_top, new_bottom);
                             if new_top < ub {
                                 draw_textured_wall_column(
                                     fb,
@@ -618,7 +744,11 @@ impl DoomRenderer {
                                     u_world,
                                     tex_y_off,
                                     upper_mat,
-                                    wall_light * 0.95,
+                                    [
+                                        wall_rgb_light[0] * 0.94,
+                                        wall_rgb_light[1] * 0.94,
+                                        wall_rgb_light[2] * 0.94,
+                                    ],
                                     depth,
                                     time,
                                 );
@@ -629,7 +759,7 @@ impl DoomRenderer {
                         // Lower wall (back floor higher than front floor — stairs & ledges)
                         if has_lower {
                             let lower_top_f = horizon_y - back_floor * inv_depth;
-                            let lt = (lower_top_f.floor() as i32).clamp(new_top, new_bottom);
+                            let lt = (lower_top_f.round() as i32).clamp(new_top, new_bottom);
                             if lt < new_bottom {
                                 draw_textured_wall_column(
                                     fb,
@@ -643,7 +773,11 @@ impl DoomRenderer {
                                     u_world,
                                     tex_y_off,
                                     lower_mat,
-                                    wall_light * 0.9,
+                                    [
+                                        wall_rgb_light[0] * 0.90,
+                                        wall_rgb_light[1] * 0.90,
+                                        wall_rgb_light[2] * 0.90,
+                                    ],
                                     depth,
                                     time,
                                 );
@@ -668,7 +802,7 @@ impl DoomRenderer {
         stats.columns_filled = *solid_count;
         stats.total_columns = width;
 
-        // Render depth-buffered billboard sprites (barrels, pickups, lamps, demons)
+        // Render depth-buffered billboard sprites (barrels, pickups, lamps, demons, fireballs)
         if !entities.is_empty() {
             self.render_sprites(
                 fb,
@@ -684,6 +818,7 @@ impl DoomRenderer {
                 time,
                 extra_light,
                 entities,
+                lights,
             );
         }
     }
@@ -705,6 +840,7 @@ impl DoomRenderer {
         time: f32,
         extra_light: f32,
         entities: &[SpriteRenderItem],
+        lights: &[DynamicLight],
     ) {
         self.sprite_order.clear();
         for (i, e) in entities.iter().enumerate() {
@@ -734,28 +870,30 @@ impl DoomRenderer {
             let (base_w, base_h) = match e.kind {
                 SpriteKind::Barrel => {
                     if e.explosion > 0.0 {
-                        (54.0, 54.0)
+                        (60.0, 60.0)
                     } else {
                         (26.0, 38.0)
                     }
                 }
                 SpriteKind::Imp => {
                     if e.alive {
-                        (38.0, 56.0)
+                        (40.0, 56.0)
                     } else {
-                        (44.0, 18.0)
+                        (46.0, 18.0)
                     }
                 }
                 SpriteKind::Trooper => {
                     if e.alive {
-                        (34.0, 54.0)
+                        (36.0, 54.0)
                     } else {
-                        (42.0, 16.0)
+                        (44.0, 16.0)
                     }
                 }
                 SpriteKind::Armor => (28.0, 26.0),
                 SpriteKind::Medkit => (24.0, 18.0),
                 SpriteKind::TechLamp => (24.0, 58.0),
+                SpriteKind::Fireball => (18.0, 18.0),
+                SpriteKind::BulletPuff => (14.0, 14.0),
             };
 
             let spr_w = base_w * h_proj / vx;
@@ -764,7 +902,12 @@ impl DoomRenderer {
                 continue;
             }
 
-            let bottom_y = horizon_y - (e.z - player_view_z) * v_proj / vx;
+            let hover_z = if matches!(e.kind, SpriteKind::Armor | SpriteKind::Medkit) {
+                (time * 3.5 + e.x * 0.05).sin() * 2.5 + 2.5
+            } else {
+                0.0
+            };
+            let bottom_y = horizon_y - (e.z + hover_z - player_view_z) * v_proj / vx;
             let top_y = bottom_y - spr_h;
             let left_x = sx - spr_w * 0.5;
             let right_x = sx + spr_w * 0.5;
@@ -778,12 +921,23 @@ impl DoomRenderer {
             }
 
             let flash = muzzle_boost(extra_light, vx);
-            let self_lit = matches!(e.kind, SpriteKind::TechLamp) || e.explosion > 0.0;
-            let lf = if self_lit {
-                1.15
+            let self_lit = matches!(
+                e.kind,
+                SpriteKind::TechLamp | SpriteKind::Fireball | SpriteKind::BulletPuff
+            ) || e.explosion > 0.0;
+            let [dl_r, dl_g, dl_b] = if self_lit {
+                [0.0; 3]
             } else {
-                (palette.light_factor(e.light, vx) + flash).clamp(0.12, 1.3)
+                dynamic_light_rgb(lights, e.x, e.y)
             };
+            let base_lf = if self_lit {
+                1.20
+            } else {
+                (doom_depth_light(palette, e.light, vx) + flash).clamp(0.14, 1.35)
+            };
+            let spr_r = (base_lf + dl_r).clamp(0.14, 1.45);
+            let spr_g = (base_lf + dl_g).clamp(0.14, 1.45);
+            let spr_b = (base_lf + dl_b).clamp(0.14, 1.45);
 
             for y in y0..y1 {
                 let v = ((y as f32 + 0.5 - top_y) / spr_h).clamp(0.0, 1.0);
@@ -795,8 +949,11 @@ impl DoomRenderer {
                     }
                     let u = ((x as f32 + 0.5 - left_x) / spr_w).clamp(0.0, 1.0);
                     if let Some([r, g, b, emissive]) = sample_sprite_pixel(e, u, v, time) {
-                        let pix_lf = if emissive != 0 { 1.15 } else { lf };
-                        let mut color = shade_rgb(r, g, b, pix_lf);
+                        let mut color = if emissive != 0 {
+                            shade_rgb(r, g, b, 1.18)
+                        } else {
+                            shade_rgb_tinted(r, g, b, spr_r, spr_g, spr_b)
+                        };
                         if e.hit_flash > 0.01 {
                             let hf = e.hit_flash.clamp(0.0, 1.0);
                             color = PackedRgba::rgb(
@@ -860,64 +1017,6 @@ impl DoomRenderer {
             fb.pixels[row_start..row_end].fill(color);
         }
     }
-
-    /// Draw a pitch-aware Phobos sky and dark horizon floor backdrop.
-    fn draw_background_pitched(
-        &mut self,
-        fb: &mut DoomFramebuffer,
-        player_angle: f32,
-        horizon_y: f32,
-        h_proj: f32,
-        v_proj: f32,
-    ) {
-        let w = self.width;
-        let h = self.height;
-        let row_width = w as usize;
-        let half_w = self.half_width;
-        let inv_h_proj = if h_proj > 1e-6 { 1.0 / h_proj } else { 0.0 };
-        let horizon_i = (horizon_y.round() as i32).clamp(0, h as i32) as u32;
-
-        // Precompute per-column sky ridge & cloud phase once instead of per-pixel.
-        let mut col_ridge = [0.0f32; 640];
-        let mut col_angle = [0.0f32; 640];
-        let max_cols = (w as usize).min(col_ridge.len());
-        for x in 0..max_cols {
-            let cam_x = (half_w - (x as f32 + 0.5)) * inv_h_proj;
-            let a = (player_angle + cam_x.atan()).rem_euclid(std::f32::consts::TAU);
-            col_angle[x] = a;
-            col_ridge[x] = 0.07
-                + 0.055 * (a * 3.0).sin().abs()
-                + 0.038 * (a * 7.0 + 1.1).cos().abs()
-                + 0.022 * (a * 13.0 + 2.4).sin().abs();
-        }
-
-        let inv_v_proj = 1.0 / v_proj.max(1.0);
-        for y in 0..horizon_i {
-            let row_start = y as usize * row_width;
-            let elev = ((horizon_y - y as f32) * inv_v_proj).clamp(0.0, 1.2);
-            for x in 0..w as usize {
-                let (a, ridge) = if x < max_cols {
-                    (col_angle[x], col_ridge[x])
-                } else {
-                    let cam_x = (half_w - (x as f32 + 0.5)) * inv_h_proj;
-                    let a = (player_angle + cam_x.atan()).rem_euclid(std::f32::consts::TAU);
-                    (
-                        a,
-                        0.07 + 0.055 * (a * 3.0).sin().abs() + 0.038 * (a * 7.0 + 1.1).cos().abs(),
-                    )
-                };
-                fb.pixels[row_start + x] = sample_phobos_sky_precomputed(a, ridge, elev);
-            }
-        }
-
-        let denom = (h as f32 - horizon_y).max(1.0);
-        for y in horizon_i..h {
-            let row_start = y as usize * row_width;
-            let t = ((y as f32 - horizon_y) / denom).clamp(0.0, 1.0);
-            let color = PackedRgba::rgb(lerp_u8(36, 68, t), lerp_u8(32, 58, t), lerp_u8(28, 48, t));
-            fb.pixels[row_start..row_start + row_width].fill(color);
-        }
-    }
 }
 
 /// Draw a textured vertical wall column with per-pixel depth writes.
@@ -935,25 +1034,66 @@ fn draw_textured_wall_column(
     u_world: f32,
     tex_y_off: f32,
     mat: WallMaterial,
-    wall_light: f32,
+    wall_rgb_light: [f32; 3],
     depth: f32,
     time: f32,
 ) {
     let u_tex = (u_world.rem_euclid(64.0)) as i32;
+    let detail = (1.0 - (depth - 140.0) / 340.0).clamp(0.0, 1.0);
     let mut idx = y_top as usize * fb_stride + x as usize;
     for y in y_top..y_bottom {
         let v_world = (y as f32 + 0.5 - wall_top_f) * world_z_per_px + tex_y_off;
         let v_tex = (v_world.rem_euclid(64.0)) as i32;
-        let [tr, tg, tb, emissive] = sample_wall_tex(mat, u_tex, v_tex, time);
-        let lf = if emissive != 0 {
-            wall_light.max(0.95)
+        let [tr, tg, tb, emissive] = sample_wall_tex(mat, u_tex, v_tex, detail, time);
+        if emissive != 0 {
+            let lf = wall_rgb_light[0]
+                .max(wall_rgb_light[1])
+                .max(wall_rgb_light[2])
+                .max(0.98);
+            fb.pixels[idx] = shade_rgb(tr, tg, tb, lf);
         } else {
-            wall_light
-        };
-        fb.pixels[idx] = shade_rgb(tr, tg, tb, lf);
+            fb.pixels[idx] = shade_rgb_tinted(
+                tr,
+                tg,
+                tb,
+                wall_rgb_light[0],
+                wall_rgb_light[1],
+                wall_rgb_light[2],
+            );
+        }
         pixel_depth[idx] = depth;
         idx += fb_stride;
     }
+}
+
+/// Doom-authentic distance falloff (bright close up, atmospheric gloom down corridors).
+#[inline]
+fn doom_depth_light(palette: &DoomPalette, light_u8: u8, depth: f32) -> f32 {
+    let base = palette.light_factor(light_u8, 0.0);
+    let d = (depth.max(0.0) / 420.0).powf(1.25);
+    (base / (1.0 + d)).clamp(0.06, 1.15)
+}
+
+/// Accumulate dynamic RGB point-light illumination at world `(wx, wy)`.
+#[inline]
+fn dynamic_light_rgb(lights: &[DynamicLight], wx: f32, wy: f32) -> [f32; 3] {
+    let mut lr = 0.0f32;
+    let mut lg = 0.0f32;
+    let mut lb = 0.0f32;
+    for l in lights {
+        let dx = wx - l.x;
+        let dy = wy - l.y;
+        let d2 = dx * dx + dy * dy;
+        let r2 = l.radius * l.radius;
+        if d2 < r2 {
+            let t = 1.0 - (d2 / r2).sqrt();
+            let atten = t * t;
+            lr += l.r * atten;
+            lg += l.g * atten;
+            lb += l.b * atten;
+        }
+    }
+    [lr, lg, lb]
 }
 
 /// Dynamic muzzle flash illumination contribution at a given distance.
@@ -965,13 +1105,23 @@ fn muzzle_boost(extra_light: f32, depth: f32) -> f32 {
     extra_light * (1.0 / (1.0 + depth / 180.0)) * 0.45
 }
 
-/// Apply lighting factor to an RGB triplet.
+/// Apply uniform lighting factor to an RGB triplet.
 #[inline]
 fn shade_rgb(r: u8, g: u8, b: u8, light: f32) -> PackedRgba {
     PackedRgba::rgb(
         (r as f32 * light).clamp(0.0, 255.0) as u8,
         (g as f32 * light).clamp(0.0, 255.0) as u8,
         (b as f32 * light).clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Apply per-channel RGB lighting (sector lighting + colored dynamic point lights).
+#[inline]
+fn shade_rgb_tinted(r: u8, g: u8, b: u8, lr: f32, lg: f32, lb: f32) -> PackedRgba {
+    PackedRgba::rgb(
+        (r as f32 * lr).clamp(0.0, 255.0) as u8,
+        (g as f32 * lg).clamp(0.0, 255.0) as u8,
+        (b as f32 * lb).clamp(0.0, 255.0) as u8,
     )
 }
 
@@ -983,67 +1133,81 @@ fn tex_hash(x: i32, y: i32) -> i32 {
     (h ^ (h >> 16)) & 0xFF
 }
 
-/// Sample procedural Doom wall texture (64x64 texel space).
+/// Sample procedural Doom wall texture (64x64 texel space) with distance-attenuated
+/// micro-grain so distant panels stay crisp instead of boiling during camera turns.
 /// Returns `[r, g, b, emissive_flag]`.
 #[inline]
-fn sample_wall_tex(mat: WallMaterial, u: i32, v: i32, time: f32) -> [u8; 4] {
-    let grain = ((tex_hash(u >> 1, v >> 1) & 15) - 7) as i16;
+fn sample_wall_tex(mat: WallMaterial, u: i32, v: i32, detail: f32, time: f32) -> [u8; 4] {
+    let raw_grain = ((tex_hash(u >> 2, v >> 2) & 15) - 7) as f32;
+    let grain = (raw_grain * detail) as i16;
     let clamp = |c: i16| c.clamp(0, 255) as u8;
 
     match mat {
         WallMaterial::Startan => {
-            // Iconic E1M1 tan bolted tech-base panels
-            let seam_v = v == 0 || v == 1 || v == 31 || v == 32 || v >= 62;
-            let seam_u = u == 0 || u == 31 || u == 32 || u == 63;
-            let rivet = (u == 4 || u == 28 || u == 36 || u == 60)
-                && (v == 5 || v == 27 || v == 37 || v == 58);
+            // Iconic E1M1 tan bolted tech-base panels (2-texel seams for anti-shimmer)
+            let seam_v = v <= 1 || (31..=32).contains(&v) || v >= 62;
+            let seam_u = u <= 1 || (31..=32).contains(&u) || u >= 62;
+            let rivet = detail > 0.35
+                && ((4..=5).contains(&u)
+                    || (27..=28).contains(&u)
+                    || (36..=37).contains(&u)
+                    || (59..=60).contains(&u))
+                && ((5..=6).contains(&v)
+                    || (26..=27).contains(&v)
+                    || (37..=38).contains(&v)
+                    || (57..=58).contains(&v));
             let base_band = v >= 54;
             if seam_v || seam_u {
-                [78, 62, 46, 0]
+                [84, 66, 48, 0]
             } else if rivet {
-                [108, 92, 72, 0]
+                [112, 94, 72, 0]
             } else if base_band {
-                [clamp(112 + grain), clamp(96 + grain), clamp(76 + grain), 0]
+                [clamp(118 + grain), clamp(100 + grain), clamp(78 + grain), 0]
             } else {
-                let shade = if (v & 31) < 6 { 12 } else { 0 };
+                let shade = if (v & 31) < 6 { 14 } else { 0 };
                 [
-                    clamp(182 + shade + grain),
-                    clamp(148 + shade + grain),
-                    clamp(108 + shade + grain),
+                    clamp(192 + shade + grain),
+                    clamp(156 + shade + grain),
+                    clamp(114 + shade + grain),
                     0,
                 ]
             }
         }
         WallMaterial::Starg => {
             // Military olive-green ribbed steel armor
-            let seam = v == 0 || v == 32 || u == 0 || u == 32;
-            let rib = (u & 7) == 0 && (v > 6 && v < 58);
+            let seam = v <= 1 || (31..=32).contains(&v) || u <= 1 || (31..=32).contains(&u);
+            let rib = detail > 0.25 && (u & 7) < 2 && (6..58).contains(&v);
             if seam {
-                [48, 62, 44, 0]
+                [50, 66, 46, 0]
             } else if rib {
-                [76, 98, 70, 0]
+                [82, 108, 76, 0]
             } else {
-                [clamp(108 + grain), clamp(134 + grain), clamp(96 + grain), 0]
+                [
+                    clamp(114 + grain),
+                    clamp(144 + grain),
+                    clamp(102 + grain),
+                    0,
+                ]
             }
         }
         WallMaterial::CompBlue => {
             // Dark computer chassis with glowing cyan/blue CRT monitor bands
             let frame = !(4..=59).contains(&u) || !(6..=57).contains(&v) || (30..=33).contains(&v);
             if frame {
-                [clamp(72 + grain), clamp(78 + grain), clamp(88 + grain), 0]
+                [clamp(76 + grain), clamp(82 + grain), clamp(94 + grain), 0]
             } else {
-                let scan = (v & 3) == 0;
+                let scan = detail > 0.3 && (v & 3) == 0;
                 let blink = ((time * 3.0) as i32 + (u >> 3)) & 3 == 0;
                 if v > 46 && (u & 7) == 3 {
                     if blink {
                         [255, 110, 60, 1]
                     } else {
-                        [70, 220, 110, 1]
+                        [70, 225, 115, 1]
                     }
                 } else if scan {
-                    [42, 115, 195, 1]
+                    [42, 118, 200, 1]
                 } else {
-                    [65, 165, 245, 1]
+                    [68, 172, 250, 1]
                 }
             }
         }
@@ -1052,12 +1216,12 @@ fn sample_wall_tex(mat: WallMaterial, u: i32, v: i32, time: f32) -> [u8; 4] {
             if (18..=45).contains(&u) && (4..=59).contains(&v) {
                 let bar = (v & 7) == 0;
                 if bar {
-                    [190, 200, 210, 1]
+                    [194, 204, 214, 1]
                 } else {
-                    [240, 248, 255, 1]
+                    [242, 248, 255, 1]
                 }
             } else {
-                [clamp(74 + grain), clamp(78 + grain), clamp(84 + grain), 0]
+                [clamp(76 + grain), clamp(80 + grain), clamp(88 + grain), 0]
             }
         }
         WallMaterial::Door => {
@@ -1065,42 +1229,48 @@ fn sample_wall_tex(mat: WallMaterial, u: i32, v: i32, time: f32) -> [u8; 4] {
             if v >= 52 {
                 let stripe = ((u + v) / 6) & 1 == 0;
                 if stripe {
-                    [225, 185, 42, 0]
+                    [230, 190, 44, 0]
                 } else {
                     [34, 34, 38, 0]
                 }
-            } else if u == 0 || u == 31 || u == 32 || u == 63 || v == 0 || v == 24 {
-                [56, 60, 66, 0]
+            } else if u <= 1
+                || (31..=32).contains(&u)
+                || u >= 62
+                || v <= 1
+                || (24..=25).contains(&v)
+            {
+                [58, 62, 70, 0]
             } else {
                 [
-                    clamp(124 + grain),
                     clamp(130 + grain),
-                    clamp(138 + grain),
+                    clamp(136 + grain),
+                    clamp(146 + grain),
                     0,
                 ]
             }
         }
         WallMaterial::ExitDoor => {
-            // High-contrast red/crimson exit chamber plating
+            // High-contrast red/crimson exit chamber plating with glowing EXIT sign bar
             let border = !(5..=58).contains(&u) || !(6..=57).contains(&v);
             if border {
-                [clamp(92 + grain), clamp(94 + grain), clamp(102 + grain), 0]
-            } else if (24..=36).contains(&v) && (16..=48).contains(&u) {
-                [245, 72, 56, 1]
+                [clamp(94 + grain), clamp(98 + grain), clamp(108 + grain), 0]
+            } else if (24..=36).contains(&v) && (14..=50).contains(&u) {
+                let pulse = ((time * 5.0).sin() * 20.0) as i16;
+                [clamp(245), clamp(72 + pulse), clamp(56 + pulse / 2), 1]
             } else {
-                [clamp(165 + grain), clamp(58 + grain), clamp(48 + grain), 0]
+                [clamp(172 + grain), clamp(60 + grain), clamp(48 + grain), 0]
             }
         }
         WallMaterial::Step => {
             // Metallic stair riser treads
             let tread = (v & 7) < 2;
             if tread {
-                [76, 74, 70, 0]
+                [80, 76, 70, 0]
             } else {
                 [
-                    clamp(142 + grain),
-                    clamp(134 + grain),
-                    clamp(120 + grain),
+                    clamp(150 + grain),
+                    clamp(140 + grain),
+                    clamp(124 + grain),
                     0,
                 ]
             }
@@ -1109,32 +1279,32 @@ fn sample_wall_tex(mat: WallMaterial, u: i32, v: i32, time: f32) -> [u8; 4] {
             // Weathered industrial masonry / rusted brown metal
             let row = v >> 4;
             let brick_x = (u + (row & 1) * 16) & 31;
-            let mortar = (v & 15) == 0 || brick_x == 0;
+            let mortar = (v & 15) <= 1 || brick_x <= 1;
             if mortar {
-                [58, 44, 34, 0]
+                [60, 46, 36, 0]
             } else {
-                [clamp(138 + grain), clamp(98 + grain), clamp(68 + grain), 0]
+                [clamp(146 + grain), clamp(104 + grain), clamp(72 + grain), 0]
             }
         }
         WallMaterial::TekWall => {
             // Dark industrial pipework wall
-            let pipe = (u & 15) < 4;
-            let band = (v & 15) == 0;
+            let pipe = (u & 15) < 5;
+            let band = (v & 15) <= 1;
             if band {
-                [60, 64, 70, 0]
+                [62, 66, 74, 0]
             } else if pipe {
                 [
-                    clamp(122 + grain),
                     clamp(128 + grain),
-                    clamp(138 + grain),
+                    clamp(134 + grain),
+                    clamp(144 + grain),
                     0,
                 ]
             } else {
-                [clamp(78 + grain), clamp(82 + grain), clamp(90 + grain), 0]
+                [clamp(82 + grain), clamp(86 + grain), clamp(96 + grain), 0]
             }
         }
         WallMaterial::Fallback([br, bg, bb]) => {
-            let seam = (v & 31) == 0 || (u & 31) == 0;
+            let seam = (v & 31) <= 1 || (u & 31) <= 1;
             if seam {
                 [br / 2, bg / 2, bb / 2, 0]
             } else {
@@ -1149,77 +1319,88 @@ fn sample_wall_tex(mat: WallMaterial, u: i32, v: i32, time: f32) -> [u8; 4] {
     }
 }
 
-/// Sample procedural Doom floor/ceiling flat at world `(wx, wy)`.
+/// Sample procedural Doom floor/ceiling flat at world `(wx, wy)` with distance anti-aliasing.
 #[inline]
-fn sample_flat_tex(mat: FlatMaterial, wx: f32, wy: f32, time: f32) -> [u8; 3] {
+fn sample_flat_tex(mat: FlatMaterial, wx: f32, wy: f32, depth: f32, time: f32) -> [u8; 3] {
     let ix = wx.floor() as i32;
     let iy = wy.floor() as i32;
     let u = ix.rem_euclid(64);
     let v = iy.rem_euclid(64);
-    let grain = ((tex_hash(ix >> 2, iy >> 2) & 11) - 5) as i16;
+    let detail = (1.0 - (depth - 120.0) / 300.0).clamp(0.0, 1.0);
+    let grain = (((tex_hash(ix >> 3, iy >> 3) & 11) - 5) as f32 * detail) as i16;
     let clamp = |c: i16| c.clamp(0, 255) as u8;
 
     match mat {
         FlatMaterial::BlueCarpet => {
-            // Iconic Doom E1M1 Hangar navy-blue carpet
-            let weave = ((ix >> 2) ^ (iy >> 2)) & 1;
-            let boost = if weave == 0 { 10 } else { -6 };
+            // Iconic Doom E1M1 Hangar navy-blue carpet (weave fades cleanly with distance)
+            let weave = ((ix >> 3) ^ (iy >> 3)) & 1;
+            let boost = ((if weave == 0 { 9.0 } else { -6.0 }) * detail) as i16;
+            let border = u < 2 || v < 2;
+            let seam = if border && detail > 0.3 { -10 } else { 0 };
             [
-                clamp(38 + boost + grain),
-                clamp(66 + boost + grain),
-                clamp(138 + boost + grain),
+                clamp(40 + boost + seam + grain),
+                clamp(70 + boost + seam + grain),
+                clamp(148 + boost + seam + grain),
             ]
         }
         FlatMaterial::Nukage => {
-            // Glowing animated toxic emerald slime
-            let wave = ((wx * 0.08 + time * 2.5).sin() + (wy * 0.08 - time * 1.9).cos()) * 18.0;
+            // Glowing animated toxic emerald slime with smooth caustic swells
+            let wave = ((wx * 0.065 + time * 2.4).sin()
+                + (wy * 0.065 - time * 1.8).cos()
+                + ((wx + wy) * 0.04 + time * 1.5).sin() * 0.6)
+                * 18.0;
             let w = wave as i16;
-            [clamp(42 + w / 2), clamp(205 + w), clamp(48 + w / 2)]
+            [clamp(44 + w / 2), clamp(212 + w), clamp(50 + w / 2)]
         }
         FlatMaterial::FloorHex => {
             // Industrial gray hex/square floor tiles
             let seam = u < 2 || v < 2 || (31..=32).contains(&u) || (31..=32).contains(&v);
             if seam {
-                [64, 62, 58]
+                [66, 64, 60]
             } else {
-                [clamp(118 + grain), clamp(114 + grain), clamp(106 + grain)]
+                [clamp(124 + grain), clamp(118 + grain), clamp(110 + grain)]
             }
         }
         FlatMaterial::FloorStone => {
             // Warm outdoor courtyard stone pavers
             let seam = u < 2 || v < 2;
             if seam {
-                [72, 62, 50]
+                [74, 64, 52]
             } else {
-                [clamp(136 + grain), clamp(118 + grain), clamp(94 + grain)]
+                [clamp(144 + grain), clamp(124 + grain), clamp(98 + grain)]
             }
         }
         FlatMaterial::CeilingTech => {
-            // Dark ribbed tech ceiling with periodic recessed light fixtures
-            let light_panel = (20..=44).contains(&u) && (20..=44).contains(&v);
-            let seam = u < 2 || v < 2;
-            if light_panel {
-                [175, 182, 194]
-            } else if seam {
-                [46, 48, 54]
+            // Industrial steel hull ceiling with subtle recessed bays (no harsh polka-dots)
+            let rib = u < 2 || v < 2 || (31..=32).contains(&u);
+            let bay = (10..=22).contains(&u) && (12..=50).contains(&v);
+            if rib {
+                [46, 50, 58]
+            } else if bay {
+                [clamp(94 + grain), clamp(98 + grain), clamp(108 + grain)]
             } else {
-                [clamp(84 + grain), clamp(86 + grain), clamp(94 + grain)]
+                [clamp(76 + grain), clamp(80 + grain), clamp(88 + grain)]
+            }
+        }
+        FlatMaterial::CeilingDark => {
+            // Moody iron bunker ceiling
+            let seam = u < 3 || v < 3;
+            if seam {
+                [38, 40, 44]
+            } else {
+                [clamp(62 + grain), clamp(60 + grain), clamp(58 + grain)]
+            }
+        }
+        FlatMaterial::CeilingSteel => {
+            // Brushed tech-base ceiling panels
+            let seam = u < 2 || v < 2;
+            if seam {
+                [56, 60, 68]
+            } else {
+                [clamp(98 + grain), clamp(102 + grain), clamp(112 + grain)]
             }
         }
     }
-}
-
-/// Sample the panoramic Doom E1 Phobos mountain skybox.
-#[inline]
-fn sample_phobos_sky(ray_angle: f32, y: f32, horizon_y: f32, v_proj: f32) -> PackedRgba {
-    let elev = ((horizon_y - y) / v_proj.max(1.0)).clamp(0.0, 1.2);
-    // Jagged Martian mountain skyline silhouette wrapping smoothly around 2*PI
-    let a = ray_angle.rem_euclid(std::f32::consts::TAU);
-    let ridge = 0.07
-        + 0.055 * (a * 3.0).sin().abs()
-        + 0.038 * (a * 7.0 + 1.1).cos().abs()
-        + 0.022 * (a * 13.0 + 2.4).sin().abs();
-    sample_phobos_sky_precomputed(a, ridge, elev)
 }
 
 #[inline]
@@ -1244,7 +1425,7 @@ fn sample_phobos_sky_precomputed(a: f32, ridge: f32, elev: f32) -> PackedRgba {
     }
 }
 
-/// Procedural Doom pixel-art billboard sprite sampler.
+/// Procedural Doom pixel-art billboard sprite sampler with walk/attack/explosion animation.
 /// Returns `Some([r, g, b, emissive])` for opaque texels or `None` for transparent.
 #[inline]
 fn sample_sprite_pixel(e: SpriteRenderItem, u: f32, v: f32, time: f32) -> Option<[u8; 4]> {
@@ -1254,19 +1435,22 @@ fn sample_sprite_pixel(e: SpriteRenderItem, u: f32, v: f32, time: f32) -> Option
     match e.kind {
         SpriteKind::Barrel => {
             if e.explosion > 0.0 {
-                // Expanding fiery barrel explosion
+                // Multi-ring fiery barrel detonation with jagged flame tendrils
+                let angle = cy.atan2(cx);
                 let dist = (cx * cx + cy * cy).sqrt();
-                let rad = 0.35 + e.explosion * 0.65;
+                let jagged = 0.08 * (angle * 5.0 + time * 12.0).sin();
+                let rad = (0.35 + e.explosion * 0.65 + jagged).clamp(0.1, 1.05);
                 if dist > rad {
                     return None;
                 }
                 let core = 1.0 - dist / rad;
-                return Some(if core > 0.55 {
-                    [255, 245, 160, 1]
-                } else if core > 0.25 {
-                    [255, 140, 35, 1]
+                let fade = (1.0 - e.explosion * 0.65).clamp(0.25, 1.0);
+                return Some(if core > 0.58 {
+                    [255, (248.0 * fade) as u8, (185.0 * fade) as u8, 1]
+                } else if core > 0.28 {
+                    [255, (145.0 * fade) as u8, (35.0 * fade) as u8, 1]
                 } else {
-                    [190, 50, 20, 1]
+                    [(195.0 * fade) as u8, (48.0 * fade) as u8, 18, 1]
                 });
             }
             if !e.alive || cx.abs() > 0.68 || v < 0.08 {
@@ -1276,119 +1460,143 @@ fn sample_sprite_pixel(e: SpriteRenderItem, u: f32, v: f32, time: f32) -> Option
             if v < 0.22 {
                 // Bubbling glowing radioactive slime rim on top
                 let pulse = (time * 6.0).sin() * 20.0;
-                return Some([55, (220.0 + pulse) as u8, 55, 1]);
+                return Some([55, (225.0 + pulse) as u8, 55, 1]);
             }
             if (v > 0.38 && v < 0.48) || (v > 0.72 && v < 0.82) {
                 // Steel barrel bands
-                let g = (115.0 * cyl_shade) as u8;
-                return Some([g, g + 5, g, 0]);
+                let g = (120.0 * cyl_shade) as u8;
+                return Some([g, g + 6, g, 0]);
             }
             // Toxic green industrial metal body
             Some([
-                (72.0 * cyl_shade) as u8,
-                (128.0 * cyl_shade) as u8,
-                (68.0 * cyl_shade) as u8,
+                (74.0 * cyl_shade) as u8,
+                (136.0 * cyl_shade) as u8,
+                (70.0 * cyl_shade) as u8,
                 0,
             ])
         }
         SpriteKind::Imp => {
             if !e.alive {
-                // Fallen demon silhouette on the floor
-                if cx.abs() > 0.85 || v < 0.35 {
+                // Fallen demon silhouette + dark blood pool on the floor
+                if cx.abs() > 0.88 || v < 0.32 {
                     return None;
                 }
-                return Some([120, 54, 42, 0]);
+                if v > 0.65 && cx.abs() > 0.55 {
+                    return Some([120, 22, 20, 0]);
+                }
+                return Some([128, 60, 44, 0]);
             }
-            // Head + horns
-            if v < 0.26 {
-                let in_head = cx.abs() < 0.32 && v > 0.06;
-                let in_horns = cx.abs() > 0.24 && cx.abs() < 0.42 && v < 0.14;
+            let stride = e.anim_phase.sin() * 0.08;
+            // Head + spikes/horns
+            if v < 0.27 {
+                let in_head = cx.abs() < 0.34 && v > 0.05;
+                let in_horns = cx.abs() > 0.24 && cx.abs() < 0.45 && v < 0.15;
                 if in_horns {
-                    return Some([205, 190, 160, 0]);
+                    return Some([218, 202, 170, 0]);
                 }
                 if in_head {
-                    // Glowing red eyes
-                    if v > 0.13 && v < 0.19 && (cx.abs() > 0.08 && cx.abs() < 0.22) {
-                        return Some([255, 48, 32, 1]);
+                    // Wide, readable glowing crimson eyes (never sub-pixel blink out)
+                    if v > 0.12 && v < 0.21 && cx.abs() > 0.06 && cx.abs() < 0.26 {
+                        return Some([255, 48, 28, 1]);
                     }
-                    return Some([158, 106, 74, 0]);
+                    return Some([168, 110, 74, 0]);
                 }
                 return None;
             }
-            // Torso + clawed arms + fireball glow
+            // Torso + clawed arms + blazing fireball when attacking
             if v < 0.64 {
-                let fireball = cx > 0.38 && cx < 0.82 && v > 0.34 && v < 0.54;
-                if fireball {
-                    return Some([255, 175, 45, 1]);
+                let arm_y = if e.attacking { 0.28..0.52 } else { 0.36..0.58 };
+                let fireball = cx > 0.32 && cx < 0.90 && arm_y.contains(&v);
+                if fireball && (e.attacking || (cx > 0.44 && v > 0.38 && v < 0.54)) {
+                    let bright = cx > 0.48 && cx < 0.76;
+                    return Some(if bright {
+                        [255, 240, 120, 1]
+                    } else {
+                        [255, 130, 28, 1]
+                    });
                 }
-                let body_w = if v < 0.42 { 0.62 } else { 0.40 };
+                let body_w = if v < 0.44 {
+                    if e.attacking { 0.72 } else { 0.62 }
+                } else {
+                    0.40
+                };
                 if cx.abs() < body_w {
-                    let shade = 1.0 - cx.abs() * 0.35;
+                    let shade = 1.0 - cx.abs() * 0.34;
                     return Some([
-                        (155.0 * shade) as u8,
-                        (102.0 * shade) as u8,
-                        (68.0 * shade) as u8,
+                        (166.0 * shade) as u8,
+                        (108.0 * shade) as u8,
+                        (70.0 * shade) as u8,
                         0,
                     ]);
                 }
                 return None;
             }
-            // Legs
-            if (cx.abs() > 0.10 && cx.abs() < 0.42) && v < 0.98 {
-                return Some([128, 82, 54, 0]);
+            // Animated walking legs
+            let left_leg = cx < -0.06 && cx > -0.44 && v < (0.98 + stride).min(1.0);
+            let right_leg = cx > 0.06 && cx < 0.44 && v < (0.98 - stride).min(1.0);
+            if left_leg || right_leg {
+                return Some([136, 86, 56, 0]);
             }
             None
         }
         SpriteKind::Trooper => {
             if !e.alive {
-                if cx.abs() > 0.85 || v < 0.35 {
+                if cx.abs() > 0.86 || v < 0.34 {
                     return None;
                 }
-                return Some([98, 92, 68, 0]);
+                if v > 0.66 && cx.abs() > 0.52 {
+                    return Some([118, 22, 22, 0]);
+                }
+                return Some([104, 96, 72, 0]);
             }
-            if v < 0.24 {
-                if cx.abs() < 0.28 && v > 0.05 {
+            let stride = e.anim_phase.sin() * 0.07;
+            if v < 0.25 {
+                if cx.abs() < 0.30 && v > 0.04 {
                     if v < 0.14 {
-                        // Helmet
-                        return Some([82, 108, 72, 0]);
+                        // Green marine helmet
+                        return Some([86, 118, 76, 0]);
                     }
-                    if v < 0.19 && cx.abs() < 0.20 {
-                        // Red eyes/visor
-                        return Some([230, 55, 45, 1]);
+                    if v < 0.21 && cx.abs() < 0.23 {
+                        // Glowing red possessed visor
+                        return Some([245, 55, 42, 1]);
                     }
-                    return Some([188, 152, 126, 0]);
+                    return Some([192, 156, 128, 0]);
                 }
                 return None;
             }
             if v < 0.64 {
+                // Rifle muzzle flash when shooting
+                if e.attacking && cx > 0.44 && cx < 0.86 && v > 0.36 && v < 0.54 {
+                    return Some([255, 225, 110, 1]);
+                }
                 if cx.abs() < 0.48 {
-                    // Rifle across chest
-                    if v > 0.40 && v < 0.50 && cx > -0.20 {
-                        return Some([58, 60, 68, 0]);
+                    if v > 0.39 && v < 0.51 && cx > -0.22 {
+                        return Some([52, 56, 66, 0]);
                     }
-                    return Some([112, 132, 92, 0]);
+                    return Some([118, 140, 96, 0]);
                 }
                 return None;
             }
-            if cx.abs() > 0.08 && cx.abs() < 0.38 {
-                return Some([92, 84, 66, 0]);
+            let left_leg = cx < -0.06 && cx > -0.40 && v < (0.98 + stride).min(1.0);
+            let right_leg = cx > 0.06 && cx < 0.40 && v < (0.98 - stride).min(1.0);
+            if left_leg || right_leg {
+                return Some([96, 88, 68, 0]);
             }
             None
         }
         SpriteKind::Armor => {
-            if cx.abs() > 0.65 || v < 0.10 || v > 0.92 {
+            if cx.abs() > 0.66 || v < 0.10 || v > 0.92 {
                 return None;
             }
-            // Green security armor vest silhouette
-            let shoulder = v < 0.35 && cx.abs() < 0.62 && cx.abs() > 0.18;
-            let chest = v >= 0.25 && cx.abs() < 0.52;
+            let shoulder = v < 0.36 && cx.abs() < 0.64 && cx.abs() > 0.18;
+            let chest = v >= 0.24 && cx.abs() < 0.54;
             if shoulder || chest {
-                let hi = if cx.abs() < 0.22 && v > 0.35 && v < 0.72 {
-                    35
+                let hi = if cx.abs() < 0.24 && v > 0.34 && v < 0.72 {
+                    42
                 } else {
                     0
                 };
-                return Some([42, (175 + hi).min(255) as u8, 72, 0]);
+                return Some([46, (186 + hi).min(255) as u8, 78, 0]);
             }
             None
         }
@@ -1396,29 +1604,56 @@ fn sample_sprite_pixel(e: SpriteRenderItem, u: f32, v: f32, time: f32) -> Option
             if cx.abs() > 0.72 || v < 0.15 || v > 0.92 {
                 return None;
             }
-            let cross = (cx.abs() < 0.16 && v > 0.30 && v < 0.78)
-                || (cx.abs() < 0.42 && v > 0.46 && v < 0.62);
+            let cross = (cx.abs() < 0.18 && v > 0.28 && v < 0.80)
+                || (cx.abs() < 0.44 && v > 0.45 && v < 0.63);
             if cross {
-                Some([225, 36, 36, 0])
+                Some([235, 38, 38, 0])
             } else {
-                Some([228, 224, 214, 0])
+                Some([234, 230, 220, 0])
             }
         }
         SpriteKind::TechLamp => {
-            if v < 0.26 {
-                // Bright glowing cyan-white lamp globe
-                let dist = (cx * cx + ((v - 0.13) / 0.13).powi(2)).sqrt();
-                if dist < 0.75 {
-                    return Some([210, 245, 255, 1]);
+            if v < 0.28 {
+                let dist = (cx * cx + ((v - 0.14) / 0.14).powi(2)).sqrt();
+                if dist < 0.82 {
+                    return Some([215, 248, 255, 1]);
                 }
                 return None;
             }
-            // Steel lamp post + base
             let post_w = if v > 0.85 { 0.55 } else { 0.22 };
             if cx.abs() < post_w {
-                Some([96, 102, 114, 0])
+                Some([102, 108, 122, 0])
             } else {
                 None
+            }
+        }
+        SpriteKind::Fireball => {
+            let angle = cy.atan2(cx);
+            let dist = (cx * cx + cy * cy).sqrt();
+            let wobble = 0.10 * (angle * 4.0 + time * 16.0).sin();
+            let rad = 0.82 + wobble;
+            if dist > rad {
+                return None;
+            }
+            let core = 1.0 - dist / rad;
+            Some(if core > 0.55 {
+                [255, 250, 170, 1]
+            } else if core > 0.25 {
+                [255, 140, 24, 1]
+            } else {
+                [200, 42, 12, 1]
+            })
+        }
+        SpriteKind::BulletPuff => {
+            let dist = (cx * cx + cy * cy).sqrt();
+            let rad = (0.85 - e.explosion * 0.45).max(0.2);
+            if dist > rad {
+                return None;
+            }
+            if e.explosion < 0.45 {
+                Some([255, 238, 145, 1])
+            } else {
+                Some([155, 152, 148, 0])
             }
         }
     }

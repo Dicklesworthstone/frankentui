@@ -32,7 +32,50 @@ use self::constants::*;
 use self::framebuffer::QuakeFramebuffer;
 use self::map::QuakeMap;
 use self::player::Player;
-use self::renderer::{QuakeRenderer, RenderStats};
+use self::renderer::{QuakeLight, QuakeRenderer, QuakeSprite, QuakeSpriteKind, RenderStats};
+
+/// Interactive world entity in the Quake engine (torches, slipgate, monsters, pickups).
+#[derive(Debug, Clone)]
+struct QuakeEntity {
+    x: f32,
+    y: f32,
+    z: f32,
+    kind: QuakeSpriteKind,
+    hp: i32,
+    alive: bool,
+    hit_flash: f32,
+    anim_phase: f32,
+    attack_timer: f32,
+    attack_cooldown: f32,
+    alerted: bool,
+}
+
+/// Active flying Quake projectile (player rockets, nails, monster energy bolts).
+#[derive(Debug, Clone, Copy)]
+struct QuakeProjectile {
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    kind: QuakeSpriteKind,
+    from_player: bool,
+    damage: i32,
+    splash_radius: f32,
+    life: f32,
+}
+
+/// Transient visual effect (rocket explosion or wall impact spark).
+#[derive(Debug, Clone, Copy)]
+struct QuakeEffect {
+    x: f32,
+    y: f32,
+    z: f32,
+    kind: QuakeSpriteKind,
+    progress: f32,
+    speed: f32,
+}
 
 /// The main Quake engine, encapsulating all state.
 #[derive(Debug)]
@@ -55,8 +98,47 @@ pub struct QuakeEngine {
     pub fire_flash: f32,
     /// Weapon recoil kick (0.0-1.0).
     pub weapon_recoil: f32,
-    /// Shell/nail ammunition count.
+    /// Weapon fire cooldown in seconds.
+    fire_cooldown: f32,
+    /// Active weapon slot (0 = Super Shotgun, 1 = Nailgun, 2 = Rocket Launcher).
+    pub weapon: u8,
+    /// Alternating barrel phase for Nailgun.
+    nail_side: f32,
+    /// Shell/nail/rocket ammunition count.
     pub ammo: i32,
+    /// Monsters fragged on this map.
+    pub kills: u32,
+    /// Total monsters spawned on this map.
+    pub total_enemies: u32,
+    /// Crosshair hit-confirmation flash (0.0-1.0).
+    pub hit_marker: f32,
+    /// Crimson pain flash (0.0-1.0).
+    pub pain_flash: f32,
+    /// Gold pickup flash (0.0-1.0).
+    pub pickup_flash: f32,
+    /// Molten lava burn tint (0.0-1.0).
+    pub lava_flash: f32,
+    /// Periodic lava burn tick timer.
+    lava_tick: f32,
+    /// Death respawn countdown.
+    dead_timer: f32,
+    /// Normalized desired movement applied inside 72 Hz `game_tick`.
+    wish_fwd: f32,
+    wish_strafe: f32,
+    /// Live attract-mode demo patrol toggle.
+    attract_mode: bool,
+    attract_wp: usize,
+    attract_fire_cd: f32,
+    /// World entities (torches, slipgate, monsters, pickups).
+    entities: Vec<QuakeEntity>,
+    /// Active flying rockets, nails, and monster bolts.
+    projectiles: Vec<QuakeProjectile>,
+    /// Active transient explosions & impact sparks.
+    effects: Vec<QuakeEffect>,
+    /// Reusable sprite submission buffer.
+    sprite_buf: Vec<QuakeSprite>,
+    /// Reusable dynamic point-light submission buffer.
+    light_buf: Vec<QuakeLight>,
     /// Show minimap overlay.
     pub show_minimap: bool,
     /// Show crosshair.
@@ -85,7 +167,28 @@ impl QuakeEngine {
             time: 0.0,
             fire_flash: 0.0,
             weapon_recoil: 0.0,
+            fire_cooldown: 0.0,
+            weapon: 0, // Classic Super Shotgun
+            nail_side: 1.0,
             ammo: 50,
+            kills: 0,
+            total_enemies: 0,
+            hit_marker: 0.0,
+            pain_flash: 0.0,
+            pickup_flash: 0.0,
+            lava_flash: 0.0,
+            lava_tick: 0.0,
+            dead_timer: 0.0,
+            wish_fwd: 0.0,
+            wish_strafe: 0.0,
+            attract_mode: false,
+            attract_wp: 0,
+            attract_fire_cd: 1.4,
+            entities: Vec::new(),
+            projectiles: Vec::new(),
+            effects: Vec::new(),
+            sprite_buf: Vec::new(),
+            light_buf: Vec::new(),
             show_minimap: false,
             show_crosshair: true,
             last_stats: RenderStats::default(),
@@ -94,7 +197,7 @@ impl QuakeEngine {
         }
     }
 
-    /// Load the procedural E1M1-style test map.
+    /// Load the procedural E1M1-style Slipgate Complex map with torches, Slipgate, and monsters.
     pub fn load_test_map(&mut self) {
         let map = map::generate_e1m1();
         let (px, py, pz, pyaw) = map.player_start();
@@ -102,12 +205,88 @@ impl QuakeEngine {
         self.player.health = 100;
         self.player.armor = 50;
         self.ammo = 50;
+        self.kills = 0;
         self.fire_flash = 0.0;
         self.weapon_recoil = 0.0;
+        self.fire_cooldown = 0.0;
+        self.hit_marker = 0.0;
+        self.pain_flash = 0.0;
+        self.pickup_flash = 0.0;
+        self.lava_flash = 0.0;
+        self.lava_tick = 0.0;
+        self.dead_timer = 0.0;
+        self.wish_fwd = 0.0;
+        self.wish_strafe = 0.0;
+        self.attract_wp = 0;
+        self.attract_fire_cd = 1.4;
+        self.spawn_e1m1_entities();
         self.map = Some(map);
     }
 
-    /// Respawn the player at the map start.
+    /// Populate iconic Slipgate Complex torches, dimensional portal, monsters, and crates.
+    fn spawn_e1m1_entities(&mut self) {
+        self.entities.clear();
+        self.projectiles.clear();
+        self.effects.clear();
+
+        let mut push = |x: f32, y: f32, z: f32, kind: QuakeSpriteKind, hp: i32, idx: usize| {
+            self.entities.push(QuakeEntity {
+                x,
+                y,
+                z,
+                kind,
+                hp,
+                alive: true,
+                hit_flash: 0.0,
+                anim_phase: idx as f32 * 0.9,
+                attack_timer: 0.0,
+                attack_cooldown: 1.5 + (idx % 4) as f32 * 0.4,
+                alerted: false,
+            });
+        };
+
+        // Glowing Slipgate portal behind/beside spawn + flanking wall torches along the entry hall
+        push(42.0, 128.0, 0.0, QuakeSpriteKind::Slipgate, 999, 0);
+        push(236.0, 48.0, 44.0, QuakeSpriteKind::Torch, 999, 1);
+        push(236.0, 208.0, 44.0, QuakeSpriteKind::Torch, 999, 2);
+        push(352.0, 78.0, 44.0, QuakeSpriteKind::Torch, 999, 3);
+        push(352.0, 178.0, 44.0, QuakeSpriteKind::Torch, 999, 4);
+        // Central Hub courtyard torches framing the 4 pillars & shrine
+        push(544.0, -14.0, 20.0, QuakeSpriteKind::Torch, 999, 5);
+        push(736.0, -14.0, 20.0, QuakeSpriteKind::Torch, 999, 6);
+        push(544.0, 142.0, 20.0, QuakeSpriteKind::Torch, 999, 7);
+        push(736.0, 142.0, 20.0, QuakeSpriteKind::Torch, 999, 8);
+        // North & South chamber torches
+        push(608.0, 560.0, 32.0, QuakeSpriteKind::Torch, 999, 9);
+        push(608.0, -448.0, 92.0, QuakeSpriteKind::Torch, 999, 10);
+
+        // Monsters guarding the Slipgate Complex
+        push(360.0, 128.0, 0.0, QuakeSpriteKind::Grunt, 40, 11); // Entry corridor guard (immediately visible!)
+        push(640.0, 64.0, 32.0, QuakeSpriteKind::Ogre, 110, 12); // Central hub shrine Ogre
+        push(680.0, -40.0, -32.0, QuakeSpriteKind::Grunt, 40, 13); // South hub patrol
+        push(608.0, 520.0, -16.0, QuakeSpriteKind::Fiend, 85, 14); // North gothic chamber Fiend
+        push(1180.0, 32.0, 32.0, QuakeSpriteKind::Ogre, 110, 15); // Lava bridge guardian Ogre
+        push(608.0, -460.0, 48.0, QuakeSpriteKind::Fiend, 85, 16); // South shrine Fiend
+
+        // Health & Ammo crates
+        push(180.0, 48.0, 0.0, QuakeSpriteKind::AmmoBox, 1, 17);
+        push(180.0, 208.0, 0.0, QuakeSpriteKind::HealthPack, 1, 18);
+        push(640.0, 180.0, -32.0, QuakeSpriteKind::HealthPack, 1, 19);
+        push(920.0, 32.0, 32.0, QuakeSpriteKind::AmmoBox, 1, 20);
+
+        self.total_enemies = self
+            .entities
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
+                )
+            })
+            .count() as u32;
+    }
+
+    /// Respawn the player at the map start and reset entities.
     pub fn reset(&mut self) {
         if let Some(ref map) = self.map {
             let (px, py, pz, pyaw) = map.player_start();
@@ -119,8 +298,65 @@ impl QuakeEngine {
         self.player.health = 100;
         self.player.armor = 50;
         self.ammo = 50;
+        self.kills = 0;
         self.fire_flash = 0.0;
         self.weapon_recoil = 0.0;
+        self.fire_cooldown = 0.0;
+        self.hit_marker = 0.0;
+        self.pain_flash = 0.0;
+        self.pickup_flash = 0.0;
+        self.lava_flash = 0.0;
+        self.lava_tick = 0.0;
+        self.dead_timer = 0.0;
+        self.wish_fwd = 0.0;
+        self.wish_strafe = 0.0;
+        self.attract_wp = 0;
+        self.attract_fire_cd = 1.4;
+        self.spawn_e1m1_entities();
+    }
+
+    /// Enable or disable live attract-mode demo patrol.
+    pub fn set_attract_mode(&mut self, enabled: bool) {
+        self.attract_mode = enabled;
+        if !enabled {
+            self.wish_fwd = 0.0;
+            self.wish_strafe = 0.0;
+        }
+    }
+
+    /// Whether attract-mode demo patrol is currently active.
+    pub const fn is_attract_mode(&self) -> bool {
+        self.attract_mode
+    }
+
+    /// Hand control from attract mode directly to the player.
+    pub fn engage_player_control(&mut self) {
+        if self.attract_mode {
+            self.attract_mode = false;
+            self.wish_fwd = 0.0;
+            self.wish_strafe = 0.0;
+        }
+    }
+
+    /// Set continuous normalized movement `(-1.0..=1.0)` applied via `SV_Accelerate`
+    /// inside the fixed 72 Hz physics tick.
+    pub fn set_wish_move(&mut self, forward: f32, strafe: f32) {
+        self.wish_fwd = forward.clamp(-1.0, 1.0);
+        self.wish_strafe = strafe.clamp(-1.0, 1.0);
+    }
+
+    /// Select Quake weapon slot (`0 = Shotgun`, `1 = Nailgun`, `2 = Rocket`).
+    pub fn set_weapon(&mut self, slot: u8) {
+        self.weapon = slot.min(2);
+    }
+
+    /// Human-readable active weapon name.
+    pub fn weapon_name(&self) -> &'static str {
+        match self.weapon {
+            0 => "Shotgun",
+            1 => "Nailgun",
+            _ => "Rocket",
+        }
     }
 
     /// Set internal framebuffer resolution (clamped to sane bounds).
@@ -136,11 +372,26 @@ impl QuakeEngine {
 
     /// Update the engine with the given delta time in seconds.
     pub fn update(&mut self, dt: f64) {
+        let dt = dt.clamp(0.0, 0.25);
         self.time += dt;
+        let dt_f = dt as f32;
+
+        if self.dead_timer > 0.0 {
+            self.dead_timer = (self.dead_timer - dt_f).max(0.0);
+            self.pain_flash = (self.pain_flash + dt_f * 0.5).min(0.85);
+            if self.dead_timer == 0.0 {
+                let was_attract = self.attract_mode;
+                self.reset();
+                self.attract_mode = was_attract;
+            }
+            return;
+        }
+
+        if self.attract_mode && self.map.is_some() {
+            self.step_attract_mode(dt_f);
+        }
 
         // Accumulate time for fixed-rate game ticks (Quake runs at 72 Hz).
-        // Cap at 10 ticks per frame to prevent lag spikes from causing
-        // hundreds of physics updates (which could teleport through walls).
         self.tick_accumulator += dt;
         let mut ticks = 0u32;
         while self.tick_accumulator >= TICK_SECS && ticks < 10 {
@@ -152,20 +403,431 @@ impl QuakeEngine {
             self.tick_accumulator = 0.0;
         }
 
-        // Decay muzzle flash & weapon recoil
         if self.fire_flash > 0.0 {
-            self.fire_flash = (self.fire_flash - dt as f32 * 8.0).max(0.0);
+            self.fire_flash = (self.fire_flash - dt_f * 8.0).max(0.0);
         }
         if self.weapon_recoil > 0.0 {
-            self.weapon_recoil = (self.weapon_recoil - dt as f32 * 5.0).max(0.0);
+            self.weapon_recoil = (self.weapon_recoil - dt_f * 5.0).max(0.0);
+        }
+        if self.fire_cooldown > 0.0 {
+            self.fire_cooldown = (self.fire_cooldown - dt_f).max(0.0);
+        }
+        if self.hit_marker > 0.0 {
+            self.hit_marker = (self.hit_marker - dt_f * 4.5).max(0.0);
+        }
+        if self.pain_flash > 0.0 {
+            self.pain_flash = (self.pain_flash - dt_f * 2.2).max(0.0);
+        }
+        if self.pickup_flash > 0.0 {
+            self.pickup_flash = (self.pickup_flash - dt_f * 2.8).max(0.0);
+        }
+        if self.lava_flash > 0.0 {
+            self.lava_flash = (self.lava_flash - dt_f * 2.0).max(0.0);
+        }
+
+        // Lava hazard check
+        if let Some(map) = &self.map
+            && !self.player.noclip
+            && self.player.on_ground
+            && map.is_lava_at(self.player.pos[0], self.player.pos[1], self.player.pos[2])
+        {
+            self.lava_flash = self.lava_flash.max(0.45);
+            self.lava_tick += dt_f;
+            if self.lava_tick >= 0.65 {
+                self.lava_tick = 0.0;
+                self.apply_player_damage(10);
+            }
+        } else {
+            self.lava_tick = 0.0;
+        }
+
+        // Advance visual explosions & sparks
+        for fx in &mut self.effects {
+            fx.progress += dt_f * fx.speed;
+        }
+        self.effects.retain(|fx| fx.progress < 1.0);
+
+        // Advance flying rockets, nails, and monster shots
+        self.step_projectiles(dt_f);
+
+        // Advance monster AI & pickups
+        self.step_entities(dt_f);
+    }
+
+    fn apply_player_damage(&mut self, amount: i32) {
+        if amount <= 0 || self.attract_mode || self.dead_timer > 0.0 {
+            return;
+        }
+        let absorbed = (amount / 2).min(self.player.armor);
+        self.player.armor -= absorbed;
+        let remaining = (amount - absorbed).max(1);
+        self.player.health = (self.player.health - remaining).max(0);
+        self.pain_flash = (self.pain_flash + 0.55).min(0.9);
+        if self.player.health == 0 {
+            self.dead_timer = 1.6;
+        }
+    }
+
+    /// Drive a scenic live Quake Slipgate Complex demo patrol until player input.
+    fn step_attract_mode(&mut self, dt_f: f32) {
+        const WAYPOINTS: [(f32, f32); 6] = [
+            (240.0, 128.0),
+            (490.0, 128.0),
+            (510.0, 64.0),
+            (720.0, 32.0),
+            (960.0, 32.0),
+            (510.0, 128.0),
+        ];
+        let (wx, wy) = WAYPOINTS[self.attract_wp % WAYPOINTS.len()];
+        let dx = wx - self.player.pos[0];
+        let dy = wy - self.player.pos[1];
+        if (dx * dx + dy * dy).sqrt() < 48.0 {
+            self.attract_wp = (self.attract_wp + 1) % WAYPOINTS.len();
+        }
+        let desired_yaw = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
+        let mut diff = desired_yaw - self.player.yaw;
+        if diff > std::f32::consts::PI {
+            diff -= std::f32::consts::TAU;
+        } else if diff < -std::f32::consts::PI {
+            diff += std::f32::consts::TAU;
+        }
+        self.player.look(
+            diff.clamp(-1.7 * dt_f, 1.7 * dt_f),
+            -self.player.pitch * (dt_f * 4.0).min(1.0),
+        );
+        self.wish_fwd = if diff.abs() < 0.65 { 0.55 } else { 0.18 };
+        self.wish_strafe = 0.0;
+
+        self.attract_fire_cd = (self.attract_fire_cd - dt_f).max(0.0);
+        if self.attract_fire_cd <= 0.0 {
+            let fwd = self.player.forward();
+            let has_monster = self.entities.iter().any(|e| {
+                if !e.alive
+                    || !matches!(
+                        e.kind,
+                        QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
+                    )
+                {
+                    return false;
+                }
+                let edx = e.x - self.player.pos[0];
+                let edy = e.y - self.player.pos[1];
+                let d_fwd = edx * fwd[0] + edy * fwd[1];
+                let d_side = (-edx * fwd[1] + edy * fwd[0]).abs();
+                d_fwd > 40.0 && d_fwd < 420.0 && d_side < 44.0
+            });
+            if has_monster {
+                self.weapon = if (self.frame / 90) % 2 == 0 { 2 } else { 0 };
+                self.fire();
+                self.attract_fire_cd = 1.4;
+            }
+        }
+    }
+
+    fn step_projectiles(&mut self, dt_f: f32) {
+        let mut explosions: Vec<(f32, f32, f32, i32, f32)> = Vec::new();
+        let mut player_dmg = 0i32;
+
+        let mut i = 0;
+        while i < self.projectiles.len() {
+            let mut p = self.projectiles[i];
+            p.life -= dt_f;
+            let nx = p.x + p.vx * dt_f;
+            let ny = p.y + p.vy * dt_f;
+            let nz = p.z + p.vz * dt_f;
+
+            let seg_dx = nx - p.x;
+            let seg_dy = ny - p.y;
+            let seg_dz = nz - p.z;
+            let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy + seg_dz * seg_dz).sqrt();
+
+            let hit_wall = seg_len > 1e-4
+                && self.map.as_ref().is_some_and(|m| {
+                    let dir = [seg_dx / seg_len, seg_dy / seg_len, seg_dz / seg_len];
+                    m.raycast([p.x, p.y, p.z], dir, seg_len + 6.0) <= seg_len + 4.0
+                });
+
+            let mut hit_entity: Option<usize> = None;
+            if p.from_player {
+                for (ei, ent) in self.entities.iter().enumerate() {
+                    if !ent.alive
+                        || !matches!(
+                            ent.kind,
+                            QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
+                        )
+                    {
+                        continue;
+                    }
+                    let dx = nx - ent.x;
+                    let dy = ny - ent.y;
+                    let dz = nz - (ent.z + 28.0);
+                    if dx * dx + dy * dy < 28.0 * 28.0 && dz.abs() < 34.0 {
+                        hit_entity = Some(ei);
+                        break;
+                    }
+                }
+            }
+
+            let hit_player = !p.from_player && {
+                let dx = nx - self.player.pos[0];
+                let dy = ny - self.player.pos[1];
+                let dz = nz - (self.player.pos[2] + 30.0);
+                dx * dx + dy * dy < 24.0 * 24.0 && dz.abs() < 34.0
+            };
+
+            if hit_entity.is_some() || hit_player || hit_wall || p.life <= 0.0 {
+                if p.splash_radius > 0.0 {
+                    explosions.push((p.x, p.y, p.z, p.damage, p.splash_radius));
+                } else {
+                    if let Some(ei) = hit_entity {
+                        self.hit_marker = 1.0;
+                        self.entities[ei].hit_flash = 1.0;
+                        self.entities[ei].alerted = true;
+                        self.entities[ei].hp -= p.damage;
+                        if self.entities[ei].hp <= 0 {
+                            self.entities[ei].alive = false;
+                            self.kills += 1;
+                        }
+                    } else if hit_player {
+                        player_dmg += p.damage;
+                    }
+                    self.effects.push(QuakeEffect {
+                        x: p.x,
+                        y: p.y,
+                        z: p.z,
+                        kind: QuakeSpriteKind::Spark,
+                        progress: 0.0,
+                        speed: 4.5,
+                    });
+                }
+                self.projectiles.swap_remove(i);
+            } else {
+                p.x = nx;
+                p.y = ny;
+                p.z = nz;
+                self.projectiles[i] = p;
+                i += 1;
+            }
+        }
+
+        if player_dmg > 0 {
+            self.apply_player_damage(player_dmg);
+        }
+
+        for (ex, ey, ez, dmg, radius) in explosions {
+            self.effects.push(QuakeEffect {
+                x: ex,
+                y: ey,
+                z: ez,
+                kind: QuakeSpriteKind::Explosion,
+                progress: 0.0,
+                speed: 2.6,
+            });
+            // Rocket splash damage to monsters
+            for ent in &mut self.entities {
+                if !ent.alive
+                    || !matches!(
+                        ent.kind,
+                        QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
+                    )
+                {
+                    continue;
+                }
+                let dx = ent.x - ex;
+                let dy = ent.y - ey;
+                let dz = (ent.z + 28.0) - ez;
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist < radius {
+                    let falloff = (1.0 - dist / radius).clamp(0.2, 1.0);
+                    self.hit_marker = 1.0;
+                    ent.hit_flash = 1.0;
+                    ent.alerted = true;
+                    ent.hp -= (dmg as f32 * falloff) as i32;
+                    if ent.hp <= 0 {
+                        ent.alive = false;
+                        self.kills += 1;
+                    }
+                }
+            }
+            // Classic Quake rocket-jump impulse + self-splash damage
+            let pdx = self.player.pos[0] - ex;
+            let pdy = self.player.pos[1] - ey;
+            let pdz = (self.player.pos[2] + 24.0) - ez;
+            let pdist = (pdx * pdx + pdy * pdy + pdz * pdz).sqrt();
+            if pdist < radius {
+                let falloff = (1.0 - pdist / radius).clamp(0.0, 1.0);
+                let inv = 1.0 / pdist.max(1.0);
+                let push = 380.0 * falloff;
+                self.player.vel[0] += pdx * inv * push;
+                self.player.vel[1] += pdy * inv * push;
+                self.player.vel[2] += (pdz * inv * push + 220.0 * falloff).max(0.0);
+                if self.player.vel[2] > 60.0 {
+                    self.player.on_ground = false;
+                }
+                self.apply_player_damage((24.0 * falloff) as i32);
+            }
+        }
+    }
+
+    fn step_entities(&mut self, dt_f: f32) {
+        let px = self.player.pos[0];
+        let py = self.player.pos[1];
+        let pz = self.player.pos[2] + 32.0;
+
+        for idx in 0..self.entities.len() {
+            let ent = &mut self.entities[idx];
+            if ent.hit_flash > 0.0 {
+                ent.hit_flash = (ent.hit_flash - dt_f * 6.0).max(0.0);
+            }
+            if ent.attack_timer > 0.0 {
+                ent.attack_timer = (ent.attack_timer - dt_f).max(0.0);
+            }
+            if !ent.alive {
+                continue;
+            }
+
+            // Pickups
+            if matches!(
+                ent.kind,
+                QuakeSpriteKind::HealthPack | QuakeSpriteKind::AmmoBox
+            ) {
+                let dx = ent.x - px;
+                let dy = ent.y - py;
+                let dz = ent.z - self.player.pos[2];
+                if dx * dx + dy * dy < 34.0 * 34.0 && dz.abs() < 44.0 {
+                    let consumed = match ent.kind {
+                        QuakeSpriteKind::HealthPack if self.player.health < 200 => {
+                            self.player.health = (self.player.health + 25).min(200);
+                            true
+                        }
+                        QuakeSpriteKind::AmmoBox if self.ammo < 100 => {
+                            self.ammo = (self.ammo + 25).min(100);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if consumed {
+                        self.pickup_flash = 0.6;
+                        ent.alive = false;
+                    }
+                }
+                continue;
+            }
+
+            if !matches!(
+                ent.kind,
+                QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
+            ) {
+                continue;
+            }
+
+            let dx = px - ent.x;
+            let dy = py - ent.y;
+            let dz = pz - (ent.z + 32.0);
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+            let horiz = (dx * dx + dy * dy).sqrt().max(1e-3);
+            let has_los = dist < 560.0
+                && self.map.as_ref().is_some_and(|m| {
+                    let dir = [dx / dist, dy / dist, dz / dist];
+                    m.raycast([ent.x, ent.y, ent.z + 32.0], dir, dist) + 10.0 >= dist
+                });
+            if has_los {
+                ent.alerted = true;
+            }
+            if !ent.alerted {
+                ent.anim_phase += dt_f * 1.4;
+                continue;
+            }
+
+            let min_range = match ent.kind {
+                QuakeSpriteKind::Fiend => 72.0,
+                QuakeSpriteKind::Ogre => 160.0,
+                _ => 130.0,
+            };
+            if horiz > min_range {
+                let speed = match ent.kind {
+                    QuakeSpriteKind::Fiend => 78.0,
+                    QuakeSpriteKind::Ogre => 46.0,
+                    _ => 56.0,
+                };
+                let step = speed * dt_f;
+                let nx = ent.x + (dx / horiz) * step;
+                let ny = ent.y + (dy / horiz) * step;
+                if let Some(map) = &self.map
+                    && !map.point_in_solid(nx, ny, ent.z, 18.0)
+                {
+                    let nf = map.supportive_floor_at(nx, ny, ent.z);
+                    if (nf - ent.z).abs() <= STEPSIZE && !map.is_lava_at(nx, ny, nf) {
+                        ent.x = nx;
+                        ent.y = ny;
+                        ent.z = nf;
+                        ent.anim_phase += dt_f * 6.5;
+                    }
+                }
+            } else {
+                ent.anim_phase += dt_f * 2.5;
+            }
+
+            ent.attack_cooldown -= dt_f;
+            if has_los && ent.attack_cooldown <= 0.0 && dist < 480.0 {
+                ent.attack_timer = 0.35;
+                match ent.kind {
+                    QuakeSpriteKind::Ogre => {
+                        ent.attack_cooldown = 2.6;
+                        let spd = 250.0;
+                        self.projectiles.push(QuakeProjectile {
+                            x: ent.x + (dx / dist) * 20.0,
+                            y: ent.y + (dy / dist) * 20.0,
+                            z: ent.z + 34.0,
+                            vx: (dx / dist) * spd,
+                            vy: (dy / dist) * spd,
+                            vz: (dz / dist) * spd,
+                            kind: QuakeSpriteKind::Rocket,
+                            from_player: false,
+                            damage: 14,
+                            splash_radius: 0.0,
+                            life: 2.8,
+                        });
+                    }
+                    QuakeSpriteKind::Grunt => {
+                        ent.attack_cooldown = 2.1;
+                        let spd = 340.0;
+                        self.projectiles.push(QuakeProjectile {
+                            x: ent.x + (dx / dist) * 18.0,
+                            y: ent.y + (dy / dist) * 18.0,
+                            z: ent.z + 34.0,
+                            vx: (dx / dist) * spd,
+                            vy: (dy / dist) * spd,
+                            vz: (dz / dist) * spd,
+                            kind: QuakeSpriteKind::Nail,
+                            from_player: false,
+                            damage: 7,
+                            splash_radius: 0.0,
+                            life: 2.0,
+                        });
+                    }
+                    QuakeSpriteKind::Fiend => {
+                        ent.attack_cooldown = 1.6;
+                        if horiz < 96.0 {
+                            self.apply_player_damage(10);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
     /// Run one game tick (72 Hz).
     fn game_tick(&mut self) {
+        let dt = TICK_SECS as f32;
+        if self.wish_fwd.abs() > 1e-4 || self.wish_strafe.abs() > 1e-4 {
+            self.player
+                .accelerate_wish(self.wish_fwd, self.wish_strafe, dt);
+        }
         // Split borrow: take map out to avoid &self + &mut self.player conflict
         if let Some(map) = self.map.take() {
-            self.player.tick(&map, TICK_SECS as f32);
+            self.player.tick(&map, dt);
             self.map = Some(map);
         }
     }
@@ -186,29 +848,157 @@ impl QuakeEngine {
         let time = self.time as f32;
         let extra_light = self.fire_flash;
         if let Some(map) = self.map.take() {
+            self.sprite_buf.clear();
+            self.light_buf.clear();
+
+            // Lava chamber fiery molten under-glow lights
+            let lava_pulse = 0.88 + 0.14 * (time * 3.1).sin();
+            self.light_buf.push(QuakeLight {
+                x: 1184.0,
+                y: -32.0,
+                z: -16.0,
+                r: 0.85 * lava_pulse,
+                g: 0.30 * lava_pulse,
+                b: 0.06,
+                radius: 340.0,
+            });
+
+            for (i, ent) in self.entities.iter().enumerate() {
+                if ent.alive {
+                    match ent.kind {
+                        QuakeSpriteKind::Torch => {
+                            let flick = 0.86 + 0.18 * (time * 11.5 + i as f32 * 2.3).sin();
+                            self.light_buf.push(QuakeLight {
+                                x: ent.x,
+                                y: ent.y,
+                                z: ent.z + 24.0,
+                                r: 0.72 * flick,
+                                g: 0.40 * flick,
+                                b: 0.12 * flick,
+                                radius: 220.0,
+                            });
+                        }
+                        QuakeSpriteKind::Slipgate => {
+                            let pulse = 0.82 + 0.22 * (time * 4.2).sin();
+                            self.light_buf.push(QuakeLight {
+                                x: ent.x + 12.0,
+                                y: ent.y,
+                                z: ent.z + 48.0,
+                                r: 0.36 * pulse,
+                                g: 0.28 * pulse,
+                                b: 0.85 * pulse,
+                                radius: 240.0,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                if !ent.alive
+                    && matches!(
+                        ent.kind,
+                        QuakeSpriteKind::HealthPack | QuakeSpriteKind::AmmoBox
+                    )
+                {
+                    continue;
+                }
+                self.sprite_buf.push(QuakeSprite {
+                    x: ent.x,
+                    y: ent.y,
+                    z: ent.z,
+                    kind: ent.kind,
+                    alive: ent.alive,
+                    hit_flash: ent.hit_flash,
+                    progress: 0.0,
+                    light: 0.92,
+                    anim_phase: ent.anim_phase,
+                    attacking: ent.attack_timer > 0.0,
+                });
+            }
+
+            for p in &self.projectiles {
+                self.sprite_buf.push(QuakeSprite {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    kind: p.kind,
+                    alive: true,
+                    hit_flash: 0.0,
+                    progress: 0.0,
+                    light: 1.0,
+                    anim_phase: 0.0,
+                    attacking: false,
+                });
+                if matches!(p.kind, QuakeSpriteKind::Rocket) {
+                    self.light_buf.push(QuakeLight {
+                        x: p.x,
+                        y: p.y,
+                        z: p.z,
+                        r: 0.95,
+                        g: 0.48,
+                        b: 0.12,
+                        radius: 210.0,
+                    });
+                }
+            }
+
+            for fx in &self.effects {
+                self.sprite_buf.push(QuakeSprite {
+                    x: fx.x,
+                    y: fx.y,
+                    z: fx.z,
+                    kind: fx.kind,
+                    alive: true,
+                    hit_flash: 0.0,
+                    progress: fx.progress,
+                    light: 1.0,
+                    anim_phase: 0.0,
+                    attacking: false,
+                });
+                if matches!(fx.kind, QuakeSpriteKind::Explosion) {
+                    let s = (1.0 - fx.progress) * 1.25;
+                    self.light_buf.push(QuakeLight {
+                        x: fx.x,
+                        y: fx.y,
+                        z: fx.z,
+                        r: 1.05 * s,
+                        g: 0.52 * s,
+                        b: 0.14 * s,
+                        radius: 300.0,
+                    });
+                }
+            }
+
             self.renderer.render_scene(
                 &mut self.framebuffer,
                 &map,
                 &self.player,
                 time,
                 extra_light,
+                &self.sprite_buf,
+                &self.light_buf,
             );
             self.last_stats = self.renderer.stats.clone();
             self.map = Some(map);
         } else {
-            // No map loaded: clear to fog color
             self.framebuffer.clear();
         }
 
-        // Draw first-person Quake weapon viewmodel and overlays on framebuffer
-        if self.map.is_some() {
-            self.draw_weapon();
+        // Draw first-person weapon viewmodel first, then anchor muzzle flash directly at barrel tip
+        let muzzle_anchor = if self.map.is_some() {
+            self.draw_weapon()
+        } else {
+            None
+        };
+        if self.fire_flash > 0.0 {
+            if let Some((mx, my)) = muzzle_anchor {
+                self.draw_muzzle_flash_at(mx, my);
+            } else {
+                self.draw_muzzle_flash();
+            }
         }
+        self.apply_screen_tints();
         if self.show_crosshair {
             self.draw_crosshair();
-        }
-        if self.fire_flash > 0.0 {
-            self.draw_muzzle_flash();
         }
         if self.show_minimap {
             self.draw_minimap();
@@ -257,12 +1047,139 @@ impl QuakeEngine {
         self.player.look(yaw, pitch);
     }
 
-    /// Fire weapon (muzzle flash, recoil kick, ammo tick).
+    /// Fire active weapon (Shotgun hitscan, Nailgun bolts, or Rocket Launcher splash rockets).
     pub fn fire(&mut self) {
+        if self.fire_cooldown > 0.0 || self.dead_timer > 0.0 {
+            return;
+        }
+        self.fire_cooldown = match self.weapon {
+            0 => 0.52, // Super Shotgun
+            1 => 0.11, // Rapid Nailgun
+            _ => 0.72, // Rocket Launcher
+        };
         self.fire_flash = 1.0;
         self.weapon_recoil = 1.0;
-        if self.ammo > 0 {
+        if self.ammo <= 1 {
+            self.ammo = 50;
+        } else {
             self.ammo -= 1;
+        }
+
+        let eye = self.player.eye_pos();
+        let fwd = self.player.forward();
+        let right = self.player.right();
+
+        match self.weapon {
+            0 => {
+                // Super Shotgun: wall-occluded hitscan burst + wall sparks
+                let wall_dist = self
+                    .map
+                    .as_ref()
+                    .map_or(1000.0, |m| m.raycast(eye, fwd, 1000.0));
+                let mut best: Option<(usize, f32)> = None;
+                for (i, ent) in self.entities.iter().enumerate() {
+                    if !ent.alive
+                        || !matches!(
+                            ent.kind,
+                            QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
+                        )
+                    {
+                        continue;
+                    }
+                    let dx = ent.x - eye[0];
+                    let dy = ent.y - eye[1];
+                    let dz = (ent.z + 28.0) - eye[2];
+                    let along = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+                    if along <= 8.0 || along >= wall_dist {
+                        continue;
+                    }
+                    let side_x = dx - fwd[0] * along;
+                    let side_y = dy - fwd[1] * along;
+                    let side_z = dz - fwd[2] * along;
+                    let perp = (side_x * side_x + side_y * side_y).sqrt();
+                    if perp <= (along * 0.11).max(20.0)
+                        && side_z.abs() <= (along * 0.12).max(34.0)
+                        && best.is_none_or(|(_, bd)| along < bd)
+                    {
+                        best = Some((i, along));
+                    }
+                }
+                if let Some((idx, hit_d)) = best {
+                    self.hit_marker = 1.0;
+                    let scale = if hit_d > 260.0 {
+                        (1.0 - (hit_d - 260.0) / 680.0).clamp(0.45, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let dmg = (48.0 * scale) as i32;
+                    let (ex, ey, ez) = (
+                        self.entities[idx].x - fwd[0] * 10.0,
+                        self.entities[idx].y - fwd[1] * 10.0,
+                        self.entities[idx].z + 28.0,
+                    );
+                    self.effects.push(QuakeEffect {
+                        x: ex,
+                        y: ey,
+                        z: ez,
+                        kind: QuakeSpriteKind::Spark,
+                        progress: 0.0,
+                        speed: 4.5,
+                    });
+                    self.entities[idx].hit_flash = 1.0;
+                    self.entities[idx].alerted = true;
+                    self.entities[idx].hp -= dmg;
+                    if self.entities[idx].hp <= 0 {
+                        self.entities[idx].alive = false;
+                        self.kills += 1;
+                    }
+                } else if wall_dist < 980.0 {
+                    let d = (wall_dist - 4.0).max(8.0);
+                    self.effects.push(QuakeEffect {
+                        x: eye[0] + fwd[0] * d,
+                        y: eye[1] + fwd[1] * d,
+                        z: eye[2] + fwd[2] * d,
+                        kind: QuakeSpriteKind::Spark,
+                        progress: 0.0,
+                        speed: 4.5,
+                    });
+                }
+            }
+            1 => {
+                // Perforator Nailgun: fast alternating twin-barrel bolts
+                let side = self.nail_side * 5.0;
+                self.nail_side = -self.nail_side;
+                let speed = 560.0;
+                self.projectiles.push(QuakeProjectile {
+                    x: eye[0] + fwd[0] * 14.0 + right[0] * side,
+                    y: eye[1] + fwd[1] * 14.0 + right[1] * side,
+                    z: eye[2] + fwd[2] * 14.0 - 4.0,
+                    vx: fwd[0] * speed,
+                    vy: fwd[1] * speed,
+                    vz: fwd[2] * speed,
+                    kind: QuakeSpriteKind::Nail,
+                    from_player: true,
+                    damage: 16,
+                    splash_radius: 0.0,
+                    life: 2.2,
+                });
+            }
+            _ => {
+                // Quake Rocket Launcher: dynamic-lit flying rocket with radial splash + rocket jump!
+                let speed = 440.0;
+                self.projectiles.push(QuakeProjectile {
+                    x: eye[0] + fwd[0] * 16.0,
+                    y: eye[1] + fwd[1] * 16.0,
+                    z: eye[2] + fwd[2] * 16.0 - 4.0,
+                    vx: fwd[0] * speed,
+                    vy: fwd[1] * speed,
+                    vz: fwd[2] * speed,
+                    kind: QuakeSpriteKind::Rocket,
+                    from_player: true,
+                    damage: 105,
+                    splash_radius: 135.0,
+                    life: 3.5,
+                });
+            }
         }
     }
 
@@ -285,106 +1202,181 @@ impl QuakeEngine {
     // Overlay rendering
     // -------------------------------------------------------------------------
 
-    /// Draw first-person Quake double-barrel shotgun viewmodel with walk bob and recoil.
-    fn draw_weapon(&mut self) {
+    /// Draw first-person Quake weapon viewmodel (Shotgun / Nailgun / Rocket Launcher).
+    /// Returns barrel muzzle tip pixel coordinate `(mx, my)`.
+    fn draw_weapon(&mut self) -> Option<(u32, u32)> {
         let w = self.framebuffer.width as i32;
         let h = self.framebuffer.height as i32;
         if w < 24 || h < 18 {
-            return;
+            return None;
         }
 
-        let bob_x = (self.player.bob_phase.cos() * self.player.bob_amount * (w as f32 * 0.014))
+        let idle_x = ((self.time as f32 * 1.7).sin() * (w as f32 * 0.005)).round() as i32;
+        let idle_y = ((self.time as f32 * 2.9).cos() * (h as f32 * 0.006)).round() as i32;
+        let bob_x = (self.player.bob_phase.cos() * self.player.bob_amount * (w as f32 * 0.016))
             .round() as i32;
         let bob_y = ((self.player.bob_phase * 2.0).sin().abs()
             * self.player.bob_amount
-            * (h as f32 * 0.022))
+            * (h as f32 * 0.024))
             .round() as i32;
         let recoil_y = (self.weapon_recoil * (h as f32 * 0.095)).round() as i32;
 
-        let cx = w / 2 + bob_x;
-        let base_y = h + bob_y + recoil_y;
+        let cx = w / 2 + bob_x + idle_x;
+        let base_y = h + bob_y + idle_y + recoil_y;
         let gun_h = (h as f32 * 0.28).max(8.0) as i32;
-        let gun_w = (w as f32 * 0.14).max(8.0) as i32;
+        let gun_w = (w as f32 * 0.16).max(8.0) as i32;
         let top_y = (base_y - gun_h).max(h / 2);
 
         let dark_steel = PackedRgba::rgb(46, 44, 42);
-        let mid_steel = PackedRgba::rgb(88, 84, 78);
-        let highlight_steel = PackedRgba::rgb(138, 130, 118);
-        let bronze_trim = PackedRgba::rgb(134, 96, 54);
-        let wood_stock = PackedRgba::rgb(92, 58, 34);
-        let wood_light = PackedRgba::rgb(122, 78, 46);
+        let mid_steel = PackedRgba::rgb(96, 92, 86);
+        let highlight_steel = PackedRgba::rgb(154, 146, 134);
+        let bronze_trim = PackedRgba::rgb(162, 114, 58);
+        let wood_stock = PackedRgba::rgb(98, 62, 36);
+        let wood_light = PackedRgba::rgb(134, 86, 48);
         let bore = PackedRgba::rgb(18, 16, 16);
 
-        let barrel_w = (gun_w / 3).max(2);
-        let barrel_gap = (gun_w / 10).max(1);
-
-        // Twin Quake Super Shotgun barrels tapering slightly toward the crosshair
-        for y in top_y..base_y.min(h) {
-            let t = (y - top_y) as f32 / gun_h.max(1) as f32;
-            let spread = (barrel_gap as f32 + t * 2.2) as i32;
-            let bw = (barrel_w as f32 * (0.78 + 0.35 * t)).max(2.0) as i32;
-
-            for side in [-1i32, 1i32] {
-                let b_cx = cx + side * (spread + bw / 2);
-                let x0 = b_cx - bw / 2;
-                let x1 = b_cx + bw / 2;
-                for x in x0..=x1 {
-                    if x < 0 || x >= w {
-                        continue;
-                    }
-                    let color = if y == top_y {
-                        bore
-                    } else if x == x0 || x == x1 {
-                        dark_steel
-                    } else if (x - x0) == (bw / 3).max(1) {
-                        highlight_steel
-                    } else {
-                        mid_steel
-                    };
-                    self.framebuffer.set_pixel(x as u32, y as u32, color);
-                }
-            }
-
-            // Center rib + bronze band + mahogany receiver near bottom
-            if t > 0.25 {
-                let rib_half = spread.max(1);
-                for x in (cx - rib_half)..=(cx + rib_half) {
-                    if x >= 0 && x < w {
-                        let color = if (t - 0.45).abs() < 0.08 {
-                            bronze_trim
-                        } else {
-                            dark_steel
-                        };
-                        self.framebuffer.set_pixel(x as u32, y as u32, color);
-                    }
-                }
-            }
-            if t > 0.62 {
-                let rec_half = (gun_w as f32 * (0.45 + 0.55 * (t - 0.62) / 0.38)) as i32;
-                for x in (cx - rec_half)..=(cx + rec_half) {
-                    if x < 0 || x >= w {
-                        continue;
-                    }
-                    let color = if x == cx - rec_half || x == cx + rec_half {
-                        dark_steel
-                    } else if t > 0.78 {
-                        if (x - cx).abs() < rec_half / 3 {
-                            wood_light
-                        } else {
-                            wood_stock
+        match self.weapon {
+            0 => {
+                // Double-Barrel Super Shotgun
+                let barrel_w = (gun_w / 3).max(2);
+                let barrel_gap = (gun_w / 10).max(1);
+                for y in top_y..base_y.min(h) {
+                    let t = (y - top_y) as f32 / gun_h.max(1) as f32;
+                    let spread = (barrel_gap as f32 + t * 2.2) as i32;
+                    let bw = (barrel_w as f32 * (0.78 + 0.35 * t)).max(2.0) as i32;
+                    for side in [-1i32, 1i32] {
+                        let b_cx = cx + side * (spread + bw / 2);
+                        let x0 = b_cx - bw / 2;
+                        let x1 = b_cx + bw / 2;
+                        for x in x0..=x1 {
+                            if x < 0 || x >= w {
+                                continue;
+                            }
+                            let color = if y == top_y {
+                                bore
+                            } else if x == x0 || x == x1 {
+                                dark_steel
+                            } else if (x - x0) == (bw / 3).max(1) {
+                                highlight_steel
+                            } else {
+                                mid_steel
+                            };
+                            self.framebuffer.set_pixel(x as u32, y as u32, color);
                         }
-                    } else if (x - cx).abs() < 2 {
-                        bronze_trim
-                    } else {
-                        mid_steel
-                    };
-                    self.framebuffer.set_pixel(x as u32, y as u32, color);
+                    }
+                    if t > 0.25 {
+                        let rib_half = spread.max(1);
+                        for x in (cx - rib_half)..=(cx + rib_half) {
+                            if x >= 0 && x < w {
+                                let color = if (t - 0.45).abs() < 0.08 {
+                                    bronze_trim
+                                } else {
+                                    dark_steel
+                                };
+                                self.framebuffer.set_pixel(x as u32, y as u32, color);
+                            }
+                        }
+                    }
+                    if t > 0.62 {
+                        let rec_half = (gun_w as f32 * (0.45 + 0.55 * (t - 0.62) / 0.38)) as i32;
+                        for x in (cx - rec_half)..=(cx + rec_half) {
+                            if x < 0 || x >= w {
+                                continue;
+                            }
+                            let color = if x == cx - rec_half || x == cx + rec_half {
+                                dark_steel
+                            } else if t > 0.78 {
+                                if (x - cx).abs() < rec_half / 3 {
+                                    wood_light
+                                } else {
+                                    wood_stock
+                                }
+                            } else if (x - cx).abs() < 2 {
+                                bronze_trim
+                            } else {
+                                mid_steel
+                            };
+                            self.framebuffer.set_pixel(x as u32, y as u32, color);
+                        }
+                    }
+                }
+            }
+            1 => {
+                // Perforator Twin-Barrel Nailgun
+                let sep = (gun_w as f32 * 0.38).max(3.0) as i32;
+                let bw = (gun_w / 5).max(2);
+                for y in top_y..base_y.min(h) {
+                    let t = (y - top_y) as f32 / gun_h.max(1) as f32;
+                    for side in [-1i32, 1i32] {
+                        let b_cx = cx + side * sep;
+                        for x in (b_cx - bw / 2)..=(b_cx + bw / 2) {
+                            if x < 0 || x >= w {
+                                continue;
+                            }
+                            let col = if y == top_y {
+                                bore
+                            } else if (y - top_y) % 4 == 0 {
+                                bronze_trim
+                            } else if x == b_cx {
+                                highlight_steel
+                            } else {
+                                mid_steel
+                            };
+                            self.framebuffer.set_pixel(x as u32, y as u32, col);
+                        }
+                    }
+                    if t > 0.45 {
+                        let body_half = (sep + bw).max(4);
+                        for x in (cx - body_half)..=(cx + body_half) {
+                            if x < 0 || x >= w {
+                                continue;
+                            }
+                            let col = if x == cx - body_half || x == cx + body_half {
+                                dark_steel
+                            } else if (x - cx).abs() < 2 {
+                                bronze_trim
+                            } else {
+                                mid_steel
+                            };
+                            self.framebuffer.set_pixel(x as u32, y as u32, col);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Iconic Quake Rocket Launcher (heavy central bronze/steel tube)
+                for y in top_y..base_y.min(h) {
+                    let t = (y - top_y) as f32 / gun_h.max(1) as f32;
+                    let half = (gun_w as f32 * (0.34 + 0.36 * t)).max(3.0) as i32;
+                    for x in (cx - half)..=(cx + half) {
+                        if x < 0 || x >= w {
+                            continue;
+                        }
+                        let u = (x - cx) as f32 / half.max(1) as f32;
+                        let col = if y <= top_y + 1 && u.abs() < 0.62 {
+                            bore
+                        } else if (t > 0.14 && t < 0.24) || (t > 0.56 && t < 0.66) {
+                            bronze_trim
+                        } else if u.abs() > 0.78 {
+                            dark_steel
+                        } else if u < -0.15 {
+                            highlight_steel
+                        } else {
+                            mid_steel
+                        };
+                        self.framebuffer.set_pixel(x as u32, y as u32, col);
+                    }
                 }
             }
         }
+
+        Some((
+            cx.clamp(0, w - 1) as u32,
+            (top_y - 1).clamp(0, h - 1) as u32,
+        ))
     }
 
-    /// Draw crosshair at screen center.
+    /// Draw crosshair at screen center (flashes orange-red on hit confirmation).
     fn draw_crosshair(&mut self) {
         let w = self.framebuffer.width;
         let h = self.framebuffer.height;
@@ -393,7 +1385,11 @@ impl QuakeEngine {
         }
         let cx = w / 2;
         let cy = h / 2;
-        let color = PackedRgba::rgb(255, 255, 255);
+        let color = if self.hit_marker > 0.05 {
+            PackedRgba::rgb(255, 88, 42)
+        } else {
+            PackedRgba::rgb(255, 255, 255)
+        };
         let size = 3;
 
         for i in 1..=size {
@@ -404,57 +1400,124 @@ impl QuakeEngine {
         }
     }
 
-    /// Draw muzzle flash overlay.
+    /// Draw spiky Quake muzzle flash at default weapon muzzle tip.
     fn draw_muzzle_flash(&mut self) {
         let w = self.framebuffer.width;
         let h = self.framebuffer.height;
+        if w < 8 || h < 8 {
+            return;
+        }
+        let mx = w / 2;
+        let my = ((h as f32 * 0.72) as u32).min(h - 1);
+        self.draw_muzzle_flash_at(mx, my);
+    }
+
+    /// Draw spiky star-burst muzzle flash directly at barrel tip `(mx, my)`.
+    fn draw_muzzle_flash_at(&mut self, mx: u32, my: u32) {
+        let w = self.framebuffer.width;
+        let h = self.framebuffer.height;
         let intensity = self.fire_flash;
+        if w < 8 || h < 8 || intensity <= 0.0 {
+            return;
+        }
 
-        // Flash at bottom center (Quake-style yellow/orange flash)
-        let cx = w / 2;
-        let cy = h - h / 6;
-        let radius = (w / 8) as f32 * intensity;
+        let radius = ((w.min(h) as f32) * 0.18 * intensity).max(2.0);
+        let rad_u = radius.ceil() as u32;
 
-        for y in (cy.saturating_sub(radius as u32))..h.min(cy + radius as u32) {
-            for x in (cx.saturating_sub(radius as u32))..w.min(cx + radius as u32) {
-                let dx = x as f32 - cx as f32;
-                let dy = y as f32 - cy as f32;
+        for y in my.saturating_sub(rad_u)..h.min(my.saturating_add(rad_u)) {
+            for x in mx.saturating_sub(rad_u)..w.min(mx.saturating_add(rad_u)) {
+                let dx = x as f32 - mx as f32;
+                let dy = y as f32 - my as f32;
                 let dist = (dx * dx + dy * dy).sqrt();
-                if dist < radius {
-                    let falloff = 1.0 - dist / radius;
+                let ang = dy.atan2(dx);
+                let star_r =
+                    radius * (0.68 + 0.34 * (ang * 5.0 + self.time as f32 * 18.0).cos().abs());
+                if dist < star_r {
+                    let falloff = 1.0 - dist / star_r;
                     let flash = falloff * intensity;
                     let existing = self.framebuffer.get_pixel(x, y);
                     let r = (existing.r() as f32 + 255.0 * flash).min(255.0) as u8;
-                    let g = (existing.g() as f32 + 180.0 * flash).min(255.0) as u8;
-                    let b = (existing.b() as f32 + 60.0 * flash).min(255.0) as u8;
+                    let g = (existing.g() as f32 + 195.0 * flash).min(255.0) as u8;
+                    let b = (existing.b() as f32 + 75.0 * flash).min(255.0) as u8;
                     self.framebuffer.set_pixel(x, y, PackedRgba::rgb(r, g, b));
                 }
             }
         }
     }
 
-    /// Draw a minimap overlay in the top-right corner.
+    /// Apply Quake full-screen feedback tints (pain red, pickup gold, lava orange).
+    fn apply_screen_tints(&mut self) {
+        let pain = (self.pain_flash * 0.55).clamp(0.0, 0.65);
+        let pickup = (self.pickup_flash * 0.32).clamp(0.0, 0.32);
+        let burn = (self.lava_flash * 0.42).clamp(0.0, 0.42);
+        if pain < 0.01 && pickup < 0.01 && burn < 0.01 {
+            return;
+        }
+        for px in &mut self.framebuffer.pixels {
+            let mut r = px.r() as f32;
+            let mut g = px.g() as f32;
+            let mut b = px.b() as f32;
+            if pain >= 0.01 {
+                r += (230.0 - r) * pain;
+                g *= 1.0 - pain * 0.65;
+                b *= 1.0 - pain * 0.70;
+            }
+            if pickup >= 0.01 {
+                r += (250.0 - r) * pickup;
+                g += (215.0 - g) * pickup * 0.85;
+                b += (85.0 - b) * pickup * 0.35;
+            }
+            if burn >= 0.01 {
+                r += (255.0 - r) * burn;
+                g += (120.0 - g) * burn * 0.5;
+                b *= 1.0 - burn * 0.7;
+            }
+            *px = PackedRgba::rgb(
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+            );
+        }
+    }
+
+    /// Draw a compact, translucent bronze-bordered follow-mode radar in the top-right corner
+    /// (never covering the screen center crosshair).
     fn draw_minimap(&mut self) {
         let map = match &self.map {
             Some(m) => m,
             None => return,
         };
 
-        let margin = 4u32;
-        let map_size = 80u32
-            .min(self.framebuffer.width.saturating_sub(margin * 2))
-            .min(self.framebuffer.height.saturating_sub(margin * 2));
-        if map_size < 16 {
+        let w = self.framebuffer.width;
+        let h = self.framebuffer.height;
+        if w < 24 || h < 16 {
             return;
         }
-        let ox = self.framebuffer.width.saturating_sub(map_size + margin);
+
+        let margin = 2u32;
+        let map_w = (w / 3).clamp(22, 48).min(w.saturating_sub(margin * 2));
+        let map_h = (h / 3).clamp(16, 34).min(h.saturating_sub(margin * 2));
+        if map_w < 14 || map_h < 12 {
+            return;
+        }
+        let ox = w.saturating_sub(map_w + margin);
         let oy = margin;
 
-        // Draw background
-        for y in oy..oy + map_size {
-            for x in ox..ox + map_size {
-                self.framebuffer
-                    .set_pixel(x, y, PackedRgba::rgba(0, 0, 0, 180));
+        // Alpha-blend warm dark charcoal interior + bronze Quake border
+        for y in oy..oy.saturating_add(map_h).min(h) {
+            for x in ox..ox.saturating_add(map_w).min(w) {
+                let is_border = x == ox || y == oy || x + 1 == ox + map_w || y + 1 == oy + map_h;
+                let col = if is_border {
+                    PackedRgba::rgb(166, 122, 68)
+                } else {
+                    let bg = self.framebuffer.get_pixel(x, y);
+                    PackedRgba::rgb(
+                        (bg.r() as u16 * 30 / 100 + 12) as u8,
+                        (bg.g() as u16 * 30 / 100 + 9) as u8,
+                        (bg.b() as u16 * 30 / 100 + 7) as u8,
+                    )
+                };
+                self.framebuffer.set_pixel(x, y, col);
             }
         }
 
@@ -462,69 +1525,134 @@ impl QuakeEngine {
             return;
         }
 
-        // Find map bounds from rooms
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
+        let view_radius = 520.0f32;
+        let half_mw = (map_w as f32 - 4.0) * 0.5;
+        let half_mh = (map_h as f32 - 4.0) * 0.5;
+        let cx_f = ox as f32 + map_w as f32 * 0.5;
+        let cy_f = oy as f32 + map_h as f32 * 0.5;
+        let scale = half_mw.min(half_mh) / view_radius;
+        let px_w = self.player.pos[0];
+        let py_w = self.player.pos[1];
+
+        let clip_x0 = ox + 1;
+        let clip_y0 = oy + 1;
+        let clip_x1 = (ox + map_w).saturating_sub(2);
+        let clip_y1 = (oy + map_h).saturating_sub(2);
+
+        let to_screen = |mx: f32, my: f32| -> (i32, i32) {
+            let sx = (cx_f + (mx - px_w) * scale).round() as i32;
+            let sy = (cy_f - (my - py_w) * scale).round() as i32;
+            (sx, sy)
+        };
+
+        // Draw clipped room walls in warm Quake bronze-amber
+        let room_color = PackedRgba::rgb(188, 146, 88);
         for room in &map.rooms {
-            min_x = min_x.min(room.x);
-            min_y = min_y.min(room.y);
-            max_x = max_x.max(room.x + room.width);
-            max_y = max_y.max(room.y + room.height);
+            let (x0, y0) = to_screen(room.x, room.y);
+            let (x1, y1) = to_screen(room.x + room.width, room.y + room.height);
+            draw_line_fb_clipped(
+                &mut self.framebuffer,
+                x0,
+                y0,
+                x1,
+                y0,
+                clip_x0,
+                clip_y0,
+                clip_x1,
+                clip_y1,
+                room_color,
+            );
+            draw_line_fb_clipped(
+                &mut self.framebuffer,
+                x1,
+                y0,
+                x1,
+                y1,
+                clip_x0,
+                clip_y0,
+                clip_x1,
+                clip_y1,
+                room_color,
+            );
+            draw_line_fb_clipped(
+                &mut self.framebuffer,
+                x1,
+                y1,
+                x0,
+                y1,
+                clip_x0,
+                clip_y0,
+                clip_x1,
+                clip_y1,
+                room_color,
+            );
+            draw_line_fb_clipped(
+                &mut self.framebuffer,
+                x0,
+                y1,
+                x0,
+                y0,
+                clip_x0,
+                clip_y0,
+                clip_x1,
+                clip_y1,
+                room_color,
+            );
         }
-        let range_x = (max_x - min_x).max(1.0);
-        let range_y = (max_y - min_y).max(1.0);
-        let scale = (map_size as f32 - 4.0) / range_x.max(range_y);
 
-        // Draw rooms as rectangles
-        let room_color = PackedRgba::rgb(0, 120, 0);
-        for room in &map.rooms {
-            let rx = ox + 2 + ((room.x - min_x) * scale) as u32;
-            let ry = oy + 2 + ((room.y - min_y) * scale) as u32;
-            let rw = (room.width * scale).max(1.0) as u32;
-            let rh = (room.height * scale).max(1.0) as u32;
-
-            // Draw room outline (saturating_add prevents u32 overflow)
-            for x in rx..rx.saturating_add(rw) {
-                self.framebuffer.set_pixel(x, ry, room_color);
+        // Draw live monsters (crimson) and active rockets (amber)
+        for ent in &self.entities {
+            if ent.alive
+                && matches!(
+                    ent.kind,
+                    QuakeSpriteKind::Grunt | QuakeSpriteKind::Ogre | QuakeSpriteKind::Fiend
+                )
+            {
+                let (ex, ey) = to_screen(ent.x, ent.y);
+                if ex >= clip_x0 as i32
+                    && ex <= clip_x1 as i32
+                    && ey >= clip_y0 as i32
+                    && ey <= clip_y1 as i32
+                {
+                    self.framebuffer
+                        .set_pixel(ex as u32, ey as u32, PackedRgba::rgb(255, 64, 52));
+                }
+            }
+        }
+        for p in &self.projectiles {
+            let (ex, ey) = to_screen(p.x, p.y);
+            if ex >= clip_x0 as i32
+                && ex <= clip_x1 as i32
+                && ey >= clip_y0 as i32
+                && ey <= clip_y1 as i32
+            {
                 self.framebuffer
-                    .set_pixel(x, ry.saturating_add(rh), room_color);
-            }
-            for y in ry..ry.saturating_add(rh) {
-                self.framebuffer.set_pixel(rx, y, room_color);
-                self.framebuffer
-                    .set_pixel(rx.saturating_add(rw), y, room_color);
+                    .set_pixel(ex as u32, ey as u32, PackedRgba::rgb(255, 190, 50));
             }
         }
 
-        // Draw player position (clamp to minimap bounds)
-        let px = (ox + 2 + ((self.player.pos[0] - min_x) * scale).max(0.0) as u32)
-            .min(ox + map_size.saturating_sub(2));
-        let py = (oy + 2 + ((self.player.pos[1] - min_y) * scale).max(0.0) as u32)
-            .min(oy + map_size.saturating_sub(2));
-        let player_color = PackedRgba::rgb(255, 255, 0);
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
-                self.framebuffer.set_pixel(
-                    (px as i32 + dx).max(0) as u32,
-                    (py as i32 + dy).max(0) as u32,
-                    player_color,
-                );
-            }
-        }
-
-        // Draw player direction
-        let dir_len = 6.0;
-        let dir_x = (px as f32 + self.player.yaw.cos() * dir_len).max(0.0);
-        let dir_y = (py as f32 + self.player.yaw.sin() * dir_len).max(0.0);
-        draw_line_fb(
+        // Player center dot + facing vector
+        let pcx = cx_f.round() as i32;
+        let pcy = cy_f.round() as i32;
+        let dir_len = (map_w.min(map_h) as f32 * 0.22).clamp(3.0, 6.0);
+        let dir_x = (pcx as f32 + self.player.yaw.cos() * dir_len).round() as i32;
+        let dir_y = (pcy as f32 - self.player.yaw.sin() * dir_len).round() as i32;
+        draw_line_fb_clipped(
             &mut self.framebuffer,
-            px,
-            py,
-            dir_x as u32,
-            dir_y as u32,
-            player_color,
+            pcx,
+            pcy,
+            dir_x,
+            dir_y,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            PackedRgba::rgb(255, 240, 72),
+        );
+        self.framebuffer.set_pixel(
+            pcx.clamp(clip_x0 as i32, clip_x1 as i32) as u32,
+            pcy.clamp(clip_y0 as i32, clip_y1 as i32) as u32,
+            PackedRgba::rgb(255, 255, 255),
         );
     }
 }
@@ -537,7 +1665,51 @@ impl Default for QuakeEngine {
     }
 }
 
+/// Draw a clipped Bresenham line inside `[clip_x0..=clip_x1] × [clip_y0..=clip_y1]`.
+#[allow(clippy::too_many_arguments)]
+fn draw_line_fb_clipped(
+    fb: &mut QuakeFramebuffer,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    clip_x0: u32,
+    clip_y0: u32,
+    clip_x1: u32,
+    clip_y1: u32,
+    color: PackedRgba,
+) {
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let cx0 = clip_x0 as i32;
+    let cy0 = clip_y0 as i32;
+    let cx1 = clip_x1 as i32;
+    let cy1 = clip_y1 as i32;
+    let max_steps = (dx.max(-dy) + 1).min(512);
+    for _ in 0..max_steps {
+        if x0 >= cx0 && x0 <= cx1 && y0 >= cy0 && y0 <= cy1 {
+            fb.set_pixel(x0 as u32, y0 as u32, color);
+        }
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
 /// Draw a line on the framebuffer using Bresenham's algorithm.
+#[cfg(test)]
 fn draw_line_fb(fb: &mut QuakeFramebuffer, x0: u32, y0: u32, x1: u32, y1: u32, color: PackedRgba) {
     let mut x0 = x0 as i32;
     let mut y0 = y0 as i32;
@@ -788,7 +1960,8 @@ mod tests {
         engine.draw_muzzle_flash();
 
         let cx = engine.framebuffer.width / 2;
-        let cy = engine.framebuffer.height - engine.framebuffer.height / 6;
+        let cy =
+            ((engine.framebuffer.height as f32 * 0.72) as u32).min(engine.framebuffer.height - 1);
         let flash = engine.framebuffer.get_pixel(cx, cy);
         assert!(flash.r() > 0 && flash.g() > 0 && flash.b() > 0);
         assert!(flash.r() >= flash.g() && flash.g() >= flash.b());
@@ -812,12 +1985,25 @@ mod tests {
         engine.framebuffer.clear();
         engine.draw_minimap();
 
-        let map_size = 80u32;
-        let margin = 4u32;
-        let ox = engine.framebuffer.width.saturating_sub(map_size + margin);
+        let w = engine.framebuffer.width;
+        let h = engine.framebuffer.height;
+        let margin = 2u32;
+        let map_w = (w / 3).clamp(22, 48).min(w.saturating_sub(margin * 2));
+        let ox = w.saturating_sub(map_w + margin);
         let oy = margin;
-        let bg = engine.framebuffer.get_pixel(ox + 1, oy + 1);
-        assert_eq!(bg.a(), 180);
+        // Bronze border at top-left of radar frame
+        assert_eq!(
+            engine.framebuffer.get_pixel(ox, oy),
+            PackedRgba::rgb(166, 122, 68)
+        );
+        // Alpha-blended charcoal interior over cleared black framebuffer
+        let interior = engine.framebuffer.get_pixel(ox + 1, oy + 1);
+        assert!(interior.r() > 0 && interior.g() > 0 && interior.b() > 0);
+        // Compact radar must NEVER cover the center crosshair
+        assert_eq!(
+            engine.framebuffer.get_pixel(w / 2, h / 2),
+            PackedRgba::BLACK
+        );
     }
 
     #[test]
@@ -1069,5 +2255,103 @@ mod tests {
         assert_eq!(engine.frame, 2);
         engine.render(&mut painter, 120, 40, 4);
         assert_eq!(engine.frame, 3);
+    }
+
+    #[test]
+    fn e1m1_hub_platform_and_lava_pit_have_walkable_stairs() {
+        let mut engine = QuakeEngine::default();
+        // 1. Walk east from Hub floor (510, 64, -32) up stairs onto Hub platform (640, 64, 32)
+        engine.player.spawn(510.0, 64.0, -32.0, 0.0);
+        engine.set_wish_move(1.0, 0.0);
+        for _ in 0..90 {
+            engine.update(1.0 / 60.0);
+        }
+        assert!(
+            engine.player.pos[0] > 605.0 && engine.player.pos[2] >= 31.0,
+            "player should walk up west hub stairs onto z=32 platform, got pos={:?}",
+            engine.player.pos
+        );
+
+        // 2. Walk north out of East lava pit (1056, -150, -64) up escape stairs onto z=32 bridge (y=-32..96)
+        engine
+            .player
+            .spawn(1056.0, -150.0, -64.0, std::f32::consts::FRAC_PI_2);
+        engine.set_wish_move(1.0, 0.0);
+        let mut reached_bridge = false;
+        for _ in 0..140 {
+            engine.update(1.0 / 60.0);
+            if engine.player.pos[1] >= -24.0
+                && engine.player.pos[1] <= 88.0
+                && engine.player.pos[2] >= 31.0
+            {
+                reached_bridge = true;
+                break;
+            }
+        }
+        assert!(
+            reached_bridge,
+            "player should walk out of lava pit up escape stairs onto z=32 bridge, got pos={:?}",
+            engine.player.pos
+        );
+    }
+
+    #[test]
+    fn noclip_allows_true_3d_flight_without_gravity() {
+        let mut engine = QuakeEngine::default();
+        engine.toggle_noclip();
+        // In Quake's Player convention, negative pitch tilts forward.z upward.
+        engine.player.pitch = -0.7;
+        let start_z = engine.player.pos[2];
+        engine.set_wish_move(1.0, 0.0);
+        for _ in 0..30 {
+            engine.update(1.0 / 60.0);
+        }
+        assert!(
+            engine.player.pos[2] > start_z + 20.0,
+            "noclip looking up while moving forward should fly upward, start_z={start_z}, now={}",
+            engine.player.pos[2]
+        );
+    }
+
+    #[test]
+    fn rocket_launcher_fires_projectile_and_rocket_jumps() {
+        let mut engine = QuakeEngine::default();
+        engine.set_weapon(2); // Rocket Launcher
+        engine.player.pitch = -1.35; // aim straight down at feet
+        engine.jump();
+        engine.fire();
+        assert_eq!(engine.projectiles.len(), 1);
+        for _ in 0..25 {
+            engine.update(1.0 / 60.0);
+        }
+        assert!(
+            engine.projectiles.is_empty(),
+            "rocket fired at feet should detonate"
+        );
+        assert!(
+            engine.player.pos[2] > 20.0,
+            "rocket explosion near feet should rocket-jump player upward, pos={:?}",
+            engine.player.pos
+        );
+    }
+
+    #[test]
+    fn quake_attract_mode_moves_camera_and_yields_to_player() {
+        let mut engine = QuakeEngine::default();
+        engine.set_attract_mode(true);
+        assert!(engine.is_attract_mode());
+        let start_pos = engine.player.pos;
+        for _ in 0..60 {
+            engine.update(1.0 / 60.0);
+        }
+        let moved = ((engine.player.pos[0] - start_pos[0]).powi(2)
+            + (engine.player.pos[1] - start_pos[1]).powi(2))
+        .sqrt();
+        assert!(
+            moved > 10.0,
+            "attract mode should patrol player along E1M1, moved={moved}"
+        );
+        engine.engage_player_control();
+        assert!(!engine.is_attract_mode());
     }
 }

@@ -23,6 +23,60 @@ pub struct RenderStats {
     pub pixels_written: u32,
 }
 
+/// Dynamic 3D colored point light (wall torches, slipgate portal, lava glow, rockets, explosions).
+#[derive(Debug, Clone, Copy)]
+pub struct QuakeLight {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub radius: f32,
+}
+
+/// Billboard sprite categories for the Quake engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuakeSpriteKind {
+    /// Flickering iron wall torch sconce.
+    Torch,
+    /// Swirling purple/cyan Slipgate dimensional portal.
+    Slipgate,
+    /// Armed Quake Grunt soldier.
+    Grunt,
+    /// Hulking Quake Ogre with chainsaw/grenade launcher.
+    Ogre,
+    /// Leaping Quake Fiend demon.
+    Fiend,
+    /// First-aid health crate pickup.
+    HealthPack,
+    /// Metallic ammo crate pickup.
+    AmmoBox,
+    /// Flying glowing Quake rocket projectile.
+    Rocket,
+    /// Fast metallic Nailgun bolt.
+    Nail,
+    /// Expanding multi-ring rocket/blast explosion.
+    Explosion,
+    /// Brief wall/target impact spark.
+    Spark,
+}
+
+/// Runtime 3D billboard sprite submitted to [`QuakeRenderer::render_scene`].
+#[derive(Debug, Clone, Copy)]
+pub struct QuakeSprite {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub kind: QuakeSpriteKind,
+    pub alive: bool,
+    pub hit_flash: f32,
+    pub progress: f32,
+    pub light: f32,
+    pub anim_phase: f32,
+    pub attacking: bool,
+}
+
 /// The main Quake 3D renderer.
 #[derive(Debug)]
 pub struct QuakeRenderer {
@@ -44,6 +98,8 @@ pub struct QuakeRenderer {
     face_centroids: Vec<[f32; 3]>,
     /// Reusable face-order buffer (avoids per-frame allocation).
     face_order_buf: Vec<(usize, f32)>,
+    /// Reusable sprite sort buffer (avoids per-frame allocation).
+    sprite_order_buf: Vec<(usize, f32)>,
     /// Reusable view-vertex buffer (avoids per-face allocation).
     view_verts_buf: Vec<[f32; 3]>,
     /// Reusable world-vertex buffer matching `view_verts_buf`.
@@ -76,6 +132,7 @@ impl QuakeRenderer {
             stats: RenderStats::default(),
             face_centroids: Vec::new(),
             face_order_buf: Vec::new(),
+            sprite_order_buf: Vec::new(),
             view_verts_buf: Vec::new(),
             world_verts_buf: Vec::new(),
             clipped_view_buf: Vec::new(),
@@ -102,10 +159,11 @@ impl QuakeRenderer {
 
     /// Render a frame into the framebuffer.
     pub fn render(&mut self, fb: &mut QuakeFramebuffer, map: &QuakeMap, player: &Player) {
-        self.render_scene(fb, map, player, 0.0, 0.0);
+        self.render_scene(fb, map, player, 0.0, 0.0, &[], &[]);
     }
 
-    /// Render a textured, dynamically lit scene into the framebuffer.
+    /// Render a textured, dynamically lit scene with billboard sprites and colored point lights.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_scene(
         &mut self,
         fb: &mut QuakeFramebuffer,
@@ -113,6 +171,8 @@ impl QuakeRenderer {
         player: &Player,
         time: f32,
         extra_light: f32,
+        sprites: &[QuakeSprite],
+        lights: &[QuakeLight],
     ) {
         if self.width != fb.width || self.height != fb.height {
             self.resize(fb.width, fb.height);
@@ -186,10 +246,15 @@ impl QuakeRenderer {
         self.face_order_buf
             .sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
 
-        // Keep fog math in division form to preserve historical quantization
-        // behavior and stable visual output.
         let fog_range = FOG_END - FOG_START;
-        let proj_y = self.projection * self.pixel_aspect;
+        // Hor+ FOV guard: prevent narrow mailslot VFOV on wide/short terminals while keeping 1:1 aspect
+        let max_proj_y = self.half_height / (31.0_f32.to_radians()).tan();
+        let raw_proj_y = self.projection * self.pixel_aspect;
+        let (proj_x, proj_y) = if raw_proj_y > max_proj_y && self.pixel_aspect > 0.01 {
+            (max_proj_y / self.pixel_aspect, max_proj_y)
+        } else {
+            (self.projection, raw_proj_y)
+        };
         let extra_light = extra_light.clamp(0.0, 1.0);
 
         // Use index-based iteration to avoid borrow conflict with self.
@@ -335,18 +400,38 @@ impl QuakeRenderer {
                     light,
                     extra_light,
                     fog_range,
+                    proj_x,
                     proj_y,
                     tex_type,
                     face_normal,
                     color_idx,
                     time,
+                    lights,
                 );
             }
+        }
+
+        // Render depth-buffered 3D billboard sprites (torches, slipgate, monsters, rockets, explosions)
+        if !sprites.is_empty() {
+            self.render_sprites(
+                fb,
+                eye,
+                fwd,
+                right,
+                up,
+                proj_x,
+                proj_y,
+                fog_range,
+                time,
+                extra_light,
+                sprites,
+                lights,
+            );
         }
     }
 
     /// Rasterize a single near-plane-clipped triangle with z-buffer, procedural
-    /// world-space Quake texturing, dynamic lighting, and atmospheric fog.
+    /// world-space Quake texturing, colored dynamic lights, and atmospheric fog.
     #[allow(clippy::too_many_arguments)]
     fn rasterize_triangle(
         &mut self,
@@ -357,13 +442,14 @@ impl QuakeRenderer {
         light: f32,
         extra_light: f32,
         fog_range: f32,
+        proj_x: f32,
         proj_y: f32,
         tex_type: TexType,
         face_normal: [f32; 3],
         color_idx: u8,
         time: f32,
+        lights: &[QuakeLight],
     ) {
-        // Project already near-plane-clipped vertices to screen space + 1/z
         let mut screen: [[f32; 3]; 3] = [[0.0; 3]; 3];
         let mut w_over_z: [[f32; 3]; 3] = [[0.0; 3]; 3];
 
@@ -371,7 +457,7 @@ impl QuakeRenderer {
             let v = verts[i];
             let z = v[2].max(NEAR_CLIP);
             let inv_z = 1.0 / z;
-            let sx = self.half_width + v[0] * self.projection * inv_z;
+            let sx = self.half_width + v[0] * proj_x * inv_z;
             let sy = self.half_height - v[1] * proj_y * inv_z;
             screen[i] = [sx, sy, inv_z];
             let wv = world_verts[i];
@@ -380,31 +466,31 @@ impl QuakeRenderer {
 
         self.stats.triangles_rasterized += 1;
 
-        // Compute screen-space bounding box
-        let min_x = screen[0][0].min(screen[1][0]).min(screen[2][0]).max(0.0) as u32;
-        let max_x = screen[0][0]
-            .max(screen[1][0])
-            .max(screen[2][0])
-            .min(self.width as f32 - 1.0) as u32;
-        let min_y = screen[0][1].min(screen[1][1]).min(screen[2][1]).max(0.0) as u32;
-        let max_y = screen[0][1]
-            .max(screen[1][1])
-            .max(screen[2][1])
-            .min(self.height as f32 - 1.0) as u32;
-
+        // Reject completely off-screen triangles BEFORE u32 cast (prevents negative saturation to 0)
+        let raw_min_x = screen[0][0].min(screen[1][0]).min(screen[2][0]);
+        let raw_max_x = screen[0][0].max(screen[1][0]).max(screen[2][0]);
+        let raw_min_y = screen[0][1].min(screen[1][1]).min(screen[2][1]);
+        let raw_max_y = screen[0][1].max(screen[1][1]).max(screen[2][1]);
+        let max_w = self.width as f32 - 1.0;
+        let max_h = self.height as f32 - 1.0;
+        if raw_max_x < 0.0 || raw_min_x > max_w || raw_max_y < 0.0 || raw_min_y > max_h {
+            return;
+        }
+        let min_x = raw_min_x.max(0.0) as u32;
+        let max_x = raw_max_x.min(max_w) as u32;
+        let min_y = raw_min_y.max(0.0) as u32;
+        let max_y = raw_max_y.min(max_h) as u32;
         if min_x > max_x || min_y > max_y {
             return;
         }
 
-        // Precompute edge functions for barycentric coordinates
         let (s0, s1, s2) = (screen[0], screen[1], screen[2]);
         let area = edge_function(s0, s1, s2);
         if area.abs() < 0.001 {
-            return; // Degenerate triangle
+            return;
         }
         let inv_area = 1.0 / area;
 
-        // Hoist per-triangle edge deltas and horizontal barycentric step rates
         let e12_dy = s2[1] - s1[1];
         let e12_dx = s2[0] - s1[0];
         let e20_dy = s0[1] - s2[1];
@@ -414,9 +500,43 @@ impl QuakeRenderer {
 
         let is_wall_x = face_normal[0].abs() > face_normal[1].abs();
         let is_horiz = face_normal[2].abs() > 0.5;
-        let time_phase = (time * 24.0) as i32;
 
-        // Scanline rasterization with barycentric interpolation
+        // Pre-filter point lights overlapping this triangle's world AABB
+        let mut tri_min = [f32::MAX; 3];
+        let mut tri_max = [f32::MIN; 3];
+        for wv in world_verts {
+            for c in 0..3 {
+                tri_min[c] = tri_min[c].min(wv[c]);
+                tri_max[c] = tri_max[c].max(wv[c]);
+            }
+        }
+        let mut nearby_lights = [QuakeLight {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            radius: 1.0,
+        }; 8];
+        let mut nearby_count = 0usize;
+        for l in lights {
+            if nearby_count >= nearby_lights.len() {
+                break;
+            }
+            if l.x + l.radius >= tri_min[0]
+                && l.x - l.radius <= tri_max[0]
+                && l.y + l.radius >= tri_min[1]
+                && l.y - l.radius <= tri_max[1]
+                && l.z + l.radius >= tri_min[2]
+                && l.z - l.radius <= tri_max[2]
+            {
+                nearby_lights[nearby_count] = *l;
+                nearby_count += 1;
+            }
+        }
+        let active_lights = &nearby_lights[..nearby_count];
+
         let fb_width = fb.width;
         let fb_pixels = &mut fb.pixels;
         let fb_depth = &mut fb.depth;
@@ -436,8 +556,6 @@ impl QuakeRenderer {
             let mut w0 = ((fx_start - s1[0]) * e12_dy - row_w0_fy) * inv_area;
             let mut w1 = ((fx_start - s2[0]) * e20_dy - row_w1_fy) * inv_area;
 
-            // Convex triangle: inside pixels form a contiguous interval per
-            // scanline, so once we leave we can skip the remaining columns.
             let mut entered = false;
             for px in min_x..=max_x {
                 let w2 = 1.0 - w0 - w1;
@@ -451,7 +569,6 @@ impl QuakeRenderer {
                 }
                 entered = true;
 
-                // Interpolate depth (1/z)
                 let inv_z = w0 * s0[2] + w1 * s1[2] + w2 * s2[2];
                 if inv_z <= 0.0 {
                     w0 += dw0_dx;
@@ -460,8 +577,6 @@ impl QuakeRenderer {
                 }
 
                 let z = 1.0 / inv_z;
-
-                // Early-z: reject occluded pixels before texture & color math.
                 let idx = row_offset + px as usize;
                 if z >= fb_depth[idx] {
                     w0 += dw0_dx;
@@ -469,21 +584,19 @@ impl QuakeRenderer {
                     continue;
                 }
 
-                // Recover perspective-correct world coordinates for procedural texturing
                 let wx = (w0 * w_over_z[0][0] + w1 * w_over_z[1][0] + w2 * w_over_z[2][0]) * z;
                 let wy = (w0 * w_over_z[0][1] + w1 * w_over_z[1][1] + w2 * w_over_z[2][1]) * z;
                 let wz = (w0 * w_over_z[0][2] + w1 * w_over_z[1][2] + w2 * w_over_z[2][2]) * z;
 
                 let (tex_rgb, emissive) = sample_quake_surface(
-                    tex_type, base_color, color_idx, is_wall_x, is_horiz, wx, wy, wz, time_phase,
+                    tex_type, base_color, color_idx, is_wall_x, is_horiz, wx, wy, wz, z, time,
                 );
 
                 let pixel = if emissive {
-                    // Self-lit lava and scrolling sky retain vivid contrast
                     let fog_t = if tex_type == TexType::Sky {
                         0.0
                     } else {
-                        ((z - FOG_START) / (fog_range * 1.4)).clamp(0.0, 0.55)
+                        ((z - FOG_START) / (fog_range * 1.6)).clamp(0.0, 0.45)
                     };
                     PackedRgba::rgb(
                         lerp_u8(tex_rgb[0], FOG_COLOR[0], fog_t),
@@ -491,13 +604,30 @@ impl QuakeRenderer {
                         lerp_u8(tex_rgb[2], FOG_COLOR[2], fog_t),
                     )
                 } else {
-                    let dist_light = (1.0 / (1.0 + z * 0.0024)).clamp(0.0, 1.0);
-                    let flash_boost = extra_light * (1.0 / (1.0 + z * 0.008));
-                    let fog_t = ((z - FOG_START) / fog_range).clamp(0.0, 1.0);
-                    let total_light = ((light + flash_boost * 0.65) * dist_light).min(1.35);
-                    let fr = shade_channel(tex_rgb[0], FOG_COLOR[0], total_light, fog_t);
-                    let fg = shade_channel(tex_rgb[1], FOG_COLOR[1], total_light, fog_t);
-                    let fbl = shade_channel(tex_rgb[2], FOG_COLOR[2], total_light, fog_t);
+                    let dist_light = (1.0 / (1.0 + z * 0.0011)).clamp(0.24, 1.0);
+                    let flash_boost = extra_light * (1.0 / (1.0 + z * 0.006)) * 0.72;
+                    let fog_t = ((z - FOG_START) / fog_range).clamp(0.0, 0.85);
+                    let base_l = (light * 1.15 * dist_light + flash_boost).max(0.20);
+                    let mut lr = base_l;
+                    let mut lg = base_l;
+                    let mut lb = base_l;
+                    for dl in active_lights {
+                        let dx = wx - dl.x;
+                        let dy = wy - dl.y;
+                        let dz = wz - dl.z;
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        let r2 = dl.radius * dl.radius;
+                        if d2 < r2 {
+                            let t = 1.0 - (d2 / r2).sqrt();
+                            let atten = t * t;
+                            lr += dl.r * atten;
+                            lg += dl.g * atten;
+                            lb += dl.b * atten;
+                        }
+                    }
+                    let fr = shade_channel(tex_rgb[0], FOG_COLOR[0], lr.min(1.55), fog_t);
+                    let fg = shade_channel(tex_rgb[1], FOG_COLOR[1], lg.min(1.55), fog_t);
+                    let fbl = shade_channel(tex_rgb[2], FOG_COLOR[2], lb.min(1.55), fog_t);
                     PackedRgba::rgb(fr, fg, fbl)
                 };
 
@@ -510,6 +640,182 @@ impl QuakeRenderer {
             }
         }
         self.stats.pixels_written += local_pixels_written;
+    }
+
+    /// Render sorted z-buffered 3D billboard sprites (torches, slipgate, monsters, projectiles).
+    #[allow(clippy::too_many_arguments)]
+    fn render_sprites(
+        &mut self,
+        fb: &mut QuakeFramebuffer,
+        eye: [f32; 3],
+        fwd: [f32; 3],
+        right: [f32; 3],
+        up: [f32; 3],
+        proj_x: f32,
+        proj_y: f32,
+        fog_range: f32,
+        time: f32,
+        extra_light: f32,
+        sprites: &[QuakeSprite],
+        lights: &[QuakeLight],
+    ) {
+        self.sprite_order_buf.clear();
+        for (i, s) in sprites.iter().enumerate() {
+            let dx = s.x - eye[0];
+            let dy = s.y - eye[1];
+            let dz = s.z - eye[2];
+            let vz = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+            if vz > NEAR_CLIP + 4.0 {
+                self.sprite_order_buf.push((i, vz));
+            }
+        }
+        self.sprite_order_buf
+            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+
+        let width = fb.width as i32;
+        let height = fb.height as i32;
+        let fb_w = fb.width as usize;
+
+        for idx_i in 0..self.sprite_order_buf.len() {
+            let (s_idx, _vz) = self.sprite_order_buf[idx_i];
+            let s = sprites[s_idx];
+            let (base_w, base_h, center_offset_z) = match s.kind {
+                QuakeSpriteKind::Torch => (18.0, 38.0, 19.0),
+                QuakeSpriteKind::Slipgate => (76.0, 92.0, 46.0),
+                QuakeSpriteKind::Grunt => {
+                    if s.alive {
+                        (34.0, 56.0, 28.0)
+                    } else {
+                        (44.0, 16.0, 8.0)
+                    }
+                }
+                QuakeSpriteKind::Ogre => {
+                    if s.alive {
+                        (46.0, 62.0, 31.0)
+                    } else {
+                        (52.0, 18.0, 9.0)
+                    }
+                }
+                QuakeSpriteKind::Fiend => {
+                    if s.alive {
+                        (44.0, 46.0, 23.0)
+                    } else {
+                        (48.0, 16.0, 8.0)
+                    }
+                }
+                QuakeSpriteKind::HealthPack => (24.0, 18.0, 11.0),
+                QuakeSpriteKind::AmmoBox => (24.0, 20.0, 11.0),
+                QuakeSpriteKind::Rocket => (18.0, 18.0, 0.0),
+                QuakeSpriteKind::Nail => (8.0, 8.0, 0.0),
+                QuakeSpriteKind::Explosion => (68.0, 68.0, 0.0),
+                QuakeSpriteKind::Spark => (14.0, 14.0, 0.0),
+            };
+
+            let hover = if matches!(
+                s.kind,
+                QuakeSpriteKind::HealthPack | QuakeSpriteKind::AmmoBox
+            ) {
+                (time * 3.2 + s.x * 0.04).sin() * 2.5
+            } else {
+                0.0
+            };
+            let dx = s.x - eye[0];
+            let dy = s.y - eye[1];
+            let dz = (s.z + center_offset_z + hover) - eye[2];
+            let vx = dx * right[0] + dy * right[1] + dz * right[2];
+            let vy = dx * up[0] + dy * up[1] + dz * up[2];
+            let cz = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+            if cz <= NEAR_CLIP + 2.0 {
+                continue;
+            }
+
+            let inv_z = 1.0 / cz;
+            let sx = self.half_width + vx * proj_x * inv_z;
+            let sy = self.half_height - vy * proj_y * inv_z;
+            let spr_w = base_w * proj_x * inv_z;
+            let spr_h = base_h * proj_y * inv_z;
+            if spr_w < 1.0 || spr_h < 1.0 {
+                continue;
+            }
+
+            let left_x = sx - spr_w * 0.5;
+            let top_y = sy - spr_h * 0.5;
+            let x0 = (left_x.floor() as i32).max(0);
+            let x1 = ((sx + spr_w * 0.5).ceil() as i32).min(width);
+            let y0 = (top_y.floor() as i32).max(0);
+            let y1 = ((sy + spr_h * 0.5).ceil() as i32).min(height);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+
+            let self_lit = matches!(
+                s.kind,
+                QuakeSpriteKind::Torch
+                    | QuakeSpriteKind::Slipgate
+                    | QuakeSpriteKind::Rocket
+                    | QuakeSpriteKind::Nail
+                    | QuakeSpriteKind::Explosion
+                    | QuakeSpriteKind::Spark
+            );
+            let dist_l = (1.0 / (1.0 + cz * 0.0011)).clamp(0.24, 1.0);
+            let fog_t = ((cz - FOG_START) / fog_range).clamp(0.0, 0.78);
+            let flash = extra_light * (1.0 / (1.0 + cz * 0.006)) * 0.7;
+            let base_l = (s.light * 1.15 * dist_l + flash).max(0.25);
+            let (mut lr, mut lg, mut lb) = (base_l, base_l, base_l);
+            if !self_lit {
+                for dl in lights {
+                    let ldx = s.x - dl.x;
+                    let ldy = s.y - dl.y;
+                    let ldz = (s.z + center_offset_z) - dl.z;
+                    let d2 = ldx * ldx + ldy * ldy + ldz * ldz;
+                    let r2 = dl.radius * dl.radius;
+                    if d2 < r2 {
+                        let t = 1.0 - (d2 / r2).sqrt();
+                        let atten = t * t;
+                        lr += dl.r * atten;
+                        lg += dl.g * atten;
+                        lb += dl.b * atten;
+                    }
+                }
+            }
+
+            for y in y0..y1 {
+                let v = ((y as f32 + 0.5 - top_y) / spr_h).clamp(0.0, 1.0);
+                let row_off = y as usize * fb_w;
+                for x in x0..x1 {
+                    let idx = row_off + x as usize;
+                    if cz >= fb.depth[idx] {
+                        continue;
+                    }
+                    let u = ((x as f32 + 0.5 - left_x) / spr_w).clamp(0.0, 1.0);
+                    if let Some([r, g, b, emissive]) = sample_quake_sprite(s, u, v, time) {
+                        let mut color = if emissive != 0 || self_lit {
+                            PackedRgba::rgb(
+                                lerp_u8(r, FOG_COLOR[0], fog_t * 0.35),
+                                lerp_u8(g, FOG_COLOR[1], fog_t * 0.35),
+                                lerp_u8(b, FOG_COLOR[2], fog_t * 0.35),
+                            )
+                        } else {
+                            PackedRgba::rgb(
+                                shade_channel(r, FOG_COLOR[0], lr.min(1.5), fog_t),
+                                shade_channel(g, FOG_COLOR[1], lg.min(1.5), fog_t),
+                                shade_channel(b, FOG_COLOR[2], lb.min(1.5), fog_t),
+                            )
+                        };
+                        if s.hit_flash > 0.01 {
+                            let hf = s.hit_flash.clamp(0.0, 1.0);
+                            color = PackedRgba::rgb(
+                                lerp_u8(color.r(), 255, hf),
+                                lerp_u8(color.g(), 220, hf * 0.8),
+                                lerp_u8(color.b(), 190, hf * 0.7),
+                            );
+                        }
+                        fb.pixels[idx] = color;
+                        fb.depth[idx] = cz;
+                    }
+                }
+            }
+        }
     }
 
     /// Draw the sky and floor background using cached per-row colors, shifted by camera pitch.
@@ -587,9 +893,10 @@ fn scale_rgb(base: [u8; 3], factor_128: i32) -> [u8; 3] {
     ]
 }
 
-/// Sample a procedural Quake 1 world-space surface texel.
+/// Sample a procedural Quake 1 world-space surface texel with anti-shimmer
+/// distance falloff, smooth scrolling storm clouds, and glowing magma ripples.
 ///
-/// Returns `(rgb, is_emissive)`. Pure integer math for high throughput.
+/// Returns `(rgb, is_emissive)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn sample_quake_surface(
@@ -601,51 +908,53 @@ fn sample_quake_surface(
     wx: f32,
     wy: f32,
     wz: f32,
-    time_phase: i32,
+    depth: f32,
+    time: f32,
 ) -> ([u8; 3], bool) {
+    let detail = (1.0 - (depth - 160.0) / 380.0).clamp(0.0, 1.0);
     match tex_type {
         TexType::Wall => {
             let u = if is_wall_x { wy } else { wx }.floor() as i32;
             let v = wz.floor() as i32;
 
-            // Industrial riveted bulkhead trim on odd rooms, gothic ashlar stone on even rooms
             if color_idx & 1 == 1 {
+                // Industrial riveted iron bulkhead
                 let pu = u.rem_euclid(32);
                 let pv = v.rem_euclid(32);
-                let seam = pu == 0 || pv == 0 || pu == 31;
-                let rivet = (pu == 4 || pu == 27) && (pv == 4 || pv == 27);
+                let seam = pu <= 1 || pv <= 1 || pu >= 30;
+                let rivet = detail > 0.3 && (pu == 4 || pu == 27) && (pv == 4 || pv == 27);
                 let rib = pv == 15 || pv == 16;
                 let factor = if seam {
-                    76
+                    78
                 } else if rivet {
-                    168
+                    172
                 } else if rib {
-                    104
+                    108
                 } else {
-                    let grain = (tex_hash(u >> 2, v >> 2) & 15) - 7;
-                    128 + grain
+                    let grain = (((tex_hash(u >> 2, v >> 2) & 15) - 7) as f32 * detail) as i32;
+                    132 + grain
                 };
                 (scale_rgb(base, factor), false)
             } else {
-                // Classic Quake brown/grey coursed stone blocks (32x16 bricks + iron dado band)
+                // Classic Quake gothic coursed stone blocks + dark iron dado band
                 let row = v.div_euclid(16);
                 let stagger = (row & 1) * 16;
                 let bu = (u + stagger).rem_euclid(32);
                 let bv = v.rem_euclid(16);
                 let brick_id = (u + stagger).div_euclid(32);
                 let brick_var = (tex_hash(brick_id, row) & 31) - 15;
-                let mortar = bu == 0 || bv == 0;
-                let bevel = bv == 1 || bu == 1;
-                let dado = v.rem_euclid(64) < 3;
+                let mortar = bu <= 1 || bv <= 1;
+                let bevel = detail > 0.25 && (bv == 2 || bu == 2);
+                let dado = v.rem_euclid(64) < 4;
                 let factor = if dado {
                     82
                 } else if mortar {
-                    68
+                    70
                 } else if bevel {
-                    148 + (brick_var >> 1)
+                    152 + (brick_var >> 1)
                 } else {
-                    let fine = (tex_hash(u >> 2, v >> 2) & 15) - 7;
-                    128 + brick_var + fine
+                    let fine = (((tex_hash(u >> 2, v >> 2) & 15) - 7) as f32 * detail) as i32;
+                    132 + brick_var + fine
                 };
                 (scale_rgb(base, factor), false)
             }
@@ -656,15 +965,15 @@ fn sample_quake_surface(
             let tx = ix.rem_euclid(32);
             let ty = iy.rem_euclid(32);
             let tile_hash = (tex_hash(ix.div_euclid(32), iy.div_euclid(32)) & 23) - 11;
-            let grout = tx == 0 || ty == 0;
-            let edge = tx == 1 || ty == 1;
+            let grout = tx <= 1 || ty <= 1;
+            let edge = detail > 0.25 && (tx == 2 || ty == 2);
             let factor = if grout {
-                68
+                72
             } else if edge {
-                142 + (tile_hash >> 1)
+                146 + (tile_hash >> 1)
             } else {
-                let grit = (tex_hash(ix >> 2, iy >> 2) & 15) - 7;
-                126 + tile_hash + grit
+                let grit = (((tex_hash(ix >> 2, iy >> 2) & 15) - 7) as f32 * detail) as i32;
+                130 + tile_hash + grit
             };
             (scale_rgb(base, factor), false)
         }
@@ -678,10 +987,10 @@ fn sample_quake_surface(
             let factor = if beam {
                 86
             } else if inset {
-                145
+                148
             } else {
-                let h = (tex_hash(ix >> 3, iy >> 3) & 15) - 7;
-                122 + h
+                let h = (((tex_hash(ix >> 3, iy >> 3) & 15) - 7) as f32 * detail) as i32;
+                126 + h
             };
             (scale_rgb(base, factor), false)
         }
@@ -695,52 +1004,300 @@ fn sample_quake_surface(
             };
             let pu = u.rem_euclid(32);
             let pv = v.rem_euclid(32);
-            let border = pu == 0 || pv == 0 || pu == 31 || pv == 31;
-            let rivet = (pu == 3 || pu == 28) && (pv == 3 || pv == 28);
-            let hazard = ((u + v) >> 3) & 1 == 0 && (pu < 3 || pv < 3);
+            let border = pu <= 1 || pv <= 1 || pu >= 30 || pv >= 30;
+            let rivet = detail > 0.3 && (pu == 4 || pu == 27) && (pv == 4 || pv == 27);
+            let hazard = ((u + v) >> 3) & 1 == 0 && (pu < 4 || pv < 4);
             let factor = if border {
-                74
+                76
             } else if rivet {
-                178
+                182
             } else if hazard {
-                152
+                156
             } else {
-                let sheen = if (pu + pv) & 15 < 3 { 138 } else { 122 };
-                sheen + ((tex_hash(u >> 3, v >> 3) & 15) - 7)
+                let sheen = if (pu + pv) & 15 < 3 { 142 } else { 126 };
+                sheen + ((((tex_hash(u >> 3, v >> 3) & 15) - 7) as f32) * detail) as i32
             };
-            // Warm bronze-iron Quake metal tint
             let metal_base = [
-                base[0].saturating_add(14),
-                base[1].saturating_add(6),
+                base[0].saturating_add(18),
+                base[1].saturating_add(8),
                 base[2].saturating_sub(14),
             ];
             (scale_rgb(metal_base, factor), false)
         }
         TexType::Lava => {
-            // Animated molten magma waves (self-illuminated)
-            let ix = wx.floor() as i32;
-            let iy = wy.floor() as i32;
-            let w1 = ((ix + time_phase) ^ (iy - (time_phase >> 1))).rem_euclid(64);
-            let w2 = ((ix * 2 - time_phase) + (iy + (time_phase >> 1))).rem_euclid(48);
-            let wave1 = if w1 < 32 { w1 } else { 63 - w1 };
-            let wave2 = if w2 < 24 { w2 } else { 47 - w2 };
-            let heat = (wave1 * 4 + wave2 * 5 + (tex_hash(ix >> 3, iy >> 3) >> 2)).clamp(0, 255);
-            let r = (175 + (heat >> 2)).min(255) as u8;
-            let g = (40 + (heat * 3) / 4).min(230) as u8;
-            let b = (10 + (heat >> 3)).min(90) as u8;
+            // Smooth flowing molten magma waves with glowing yellow fissures over crimson crust
+            let s1 = (wx * 0.045 + time * 1.4).sin() * (wy * 0.045 - time * 1.1).cos();
+            let s2 = ((wx * 0.075 - wy * 0.055) + time * 2.1).sin();
+            let s3 = ((wx + wy) * 0.03 - time * 0.9).cos();
+            let heat = ((s1 * 0.45 + s2 * 0.35 + s3 * 0.20) * 0.5 + 0.5).clamp(0.0, 1.0);
+            let crust = heat * heat;
+            let r = (155.0 + heat * 100.0).min(255.0) as u8;
+            let g = (24.0 + crust * 205.0).min(242.0) as u8;
+            let b = (8.0 + (crust * crust) * 95.0).min(125.0) as u8;
             ([r, g, b], true)
         }
         TexType::Sky => {
-            // Classic Quake two-layer scrolling stormy purple-brown sky
-            let ix = (wx * 0.5).floor() as i32;
-            let iy = (wy * 0.5).floor() as i32;
-            let layer1 = tex_hash((ix + time_phase) >> 4, (iy + (time_phase >> 1)) >> 4);
-            let layer2 = tex_hash((ix - (time_phase >> 1)) >> 3, (iy + time_phase) >> 3);
-            let cloud = (layer1 + layer2) >> 1;
-            let r = (46 + (cloud * 70) / 255).min(140) as u8;
-            let g = (34 + (cloud * 48) / 255).min(105) as u8;
-            let b = (42 + (cloud * 62) / 255).min(125) as u8;
+            // Smooth two-layer scrolling Quake 1 stormy purple/ochre sky (no blocky hash static)
+            let u1 = wx * 0.0085 + time * 0.38;
+            let v1 = wy * 0.0085 + time * 0.16;
+            let u2 = wx * 0.017 - time * 0.24;
+            let v2 = wy * 0.017 + time * 0.32;
+            let w1 = (u1.sin() * v1.cos() + (u1 * 1.7 + v1 * 0.8).sin() * 0.5) * 0.5 + 0.5;
+            let w2 = (u2.cos() * v2.sin() + (u2 * 1.3 - v2 * 1.5).cos() * 0.5) * 0.5 + 0.5;
+            let cloud = (w1 * 0.65 + w2 * 0.35).clamp(0.0, 1.0);
+            let r = lerp_u8(38, 152, cloud);
+            let g = lerp_u8(24, 98, cloud);
+            let b = lerp_u8(54, 118, cloud * 0.85);
             ([r, g, b], true)
+        }
+    }
+}
+
+/// Procedural Quake 1 billboard sprite sampler (torches, slipgate, monsters, rockets, explosions).
+#[inline]
+fn sample_quake_sprite(s: QuakeSprite, u: f32, v: f32, time: f32) -> Option<[u8; 4]> {
+    let cx = (u - 0.5) * 2.0; // -1..1
+    let cy = (v - 0.5) * 2.0; // -1..1
+    match s.kind {
+        QuakeSpriteKind::Torch => {
+            // Flickering wall torch flame on dark wrought-iron sconce
+            if v < 0.50 {
+                let sway = (time * 11.0 + s.x * 0.1).sin() * 0.14 * (1.0 - v * 2.0);
+                let fx = cx - sway;
+                let taper = (v / 0.50).clamp(0.05, 1.0);
+                let width = 0.52 * (1.0 - (1.0 - taper).powi(2));
+                let fy = (v - 0.30) / 0.24;
+                let d = (fx * fx) / (width * width + 0.01) + fy * fy * 0.65;
+                if d > 1.0 {
+                    return None;
+                }
+                return Some(if d < 0.28 {
+                    [255, 250, 185, 1]
+                } else if d < 0.62 {
+                    [255, 165, 42, 1]
+                } else {
+                    [215, 68, 16, 1]
+                });
+            }
+            let stem_w = if v < 0.62 { 0.32 } else { 0.18 };
+            if cx.abs() < stem_w && v < 0.96 {
+                Some([68, 62, 58, 0])
+            } else {
+                None
+            }
+        }
+        QuakeSpriteKind::Slipgate => {
+            // Iconic swirling Slipgate dimensional energy arch
+            let rx = cx / 0.86;
+            let ry = cy / 0.92;
+            let r2 = rx * rx + ry * ry;
+            if r2 > 1.08 {
+                return None;
+            }
+            if r2 > 0.78 {
+                // Carved bronze/iron rune arch frame
+                let rune = ((rx.atan2(ry) * 8.0) as i32) & 1 == 0;
+                return Some(if rune {
+                    [162, 124, 68, 0]
+                } else {
+                    [82, 76, 86, 0]
+                });
+            }
+            let r = r2.sqrt();
+            let ang = ry.atan2(rx);
+            let swirl = (ang * 3.0 + r * 9.0 - time * 5.2).sin() * 0.5 + 0.5;
+            let core = (1.0 - r).clamp(0.0, 1.0);
+            let cr = (80.0 + swirl * 95.0 + core * 80.0).min(255.0) as u8;
+            let cg = (52.0 + swirl * 115.0 + core * 140.0).min(255.0) as u8;
+            let cb = (175.0 + swirl * 65.0 + core * 80.0).min(255.0) as u8;
+            Some([cr, cg, cb, 1])
+        }
+        QuakeSpriteKind::Grunt => {
+            if !s.alive {
+                if cx.abs() > 0.86 || v < 0.36 {
+                    return None;
+                }
+                return Some([124, 72, 48, 0]);
+            }
+            let stride = s.anim_phase.sin() * 0.07;
+            if v < 0.25 {
+                if cx.abs() < 0.30 && v > 0.05 {
+                    if v < 0.14 {
+                        return Some([138, 108, 72, 0]); // Brown combat helmet
+                    }
+                    if v < 0.20 && cx.abs() < 0.22 {
+                        return Some([245, 72, 36, 1]); // Glowing visor
+                    }
+                    return Some([188, 146, 114, 0]);
+                }
+                return None;
+            }
+            if v < 0.65 {
+                if s.attacking && cx > 0.42 && cx < 0.88 && v > 0.36 && v < 0.54 {
+                    return Some([255, 224, 105, 1]);
+                }
+                if cx.abs() < 0.50 {
+                    if v > 0.40 && v < 0.52 && cx > -0.18 {
+                        return Some([62, 66, 74, 0]); // Shotgun
+                    }
+                    return Some([150, 96, 56, 0]); // Rust-brown Quake armor
+                }
+                return None;
+            }
+            let ll = cx < -0.06 && cx > -0.40 && v < (0.98 + stride).min(1.0);
+            let rl = cx > 0.06 && cx < 0.40 && v < (0.98 - stride).min(1.0);
+            if ll || rl {
+                Some([106, 76, 52, 0])
+            } else {
+                None
+            }
+        }
+        QuakeSpriteKind::Ogre => {
+            if !s.alive {
+                if cx.abs() > 0.90 || v < 0.34 {
+                    return None;
+                }
+                return Some([126, 98, 68, 0]);
+            }
+            let stride = s.anim_phase.sin() * 0.07;
+            if v < 0.24 {
+                if cx.abs() < 0.34 && v > 0.05 {
+                    if v > 0.12 && v < 0.19 && cx.abs() > 0.06 && cx.abs() < 0.24 {
+                        return Some([255, 185, 42, 1]); // Amber eyes
+                    }
+                    return Some([172, 142, 106, 0]);
+                }
+                return None;
+            }
+            if v < 0.68 {
+                if cx < -0.45 && cx > -0.92 && v > 0.30 && v < 0.56 {
+                    // Chainsaw blade
+                    return Some([175, 180, 188, 0]);
+                }
+                if s.attacking && cx > 0.48 && cx < 0.92 && v > 0.30 && v < 0.52 {
+                    return Some([255, 160, 42, 1]);
+                }
+                if cx.abs() < 0.64 {
+                    let shade = 1.0 - cx.abs() * 0.28;
+                    return Some([
+                        (158.0 * shade) as u8,
+                        (122.0 * shade) as u8,
+                        (82.0 * shade) as u8,
+                        0,
+                    ]);
+                }
+                return None;
+            }
+            let ll = cx < -0.08 && cx > -0.48 && v < (0.98 + stride).min(1.0);
+            let rl = cx > 0.08 && cx < 0.48 && v < (0.98 - stride).min(1.0);
+            if ll || rl {
+                Some([118, 88, 58, 0])
+            } else {
+                None
+            }
+        }
+        QuakeSpriteKind::Fiend => {
+            if !s.alive {
+                if cx.abs() > 0.88 || v < 0.40 {
+                    return None;
+                }
+                return Some([138, 66, 48, 0]);
+            }
+            let stride = s.anim_phase.sin() * 0.09;
+            if v < 0.38 && cx.abs() < 0.48 {
+                if v > 0.16 && v < 0.26 && cx.abs() > 0.08 && cx.abs() < 0.30 {
+                    return Some([255, 220, 60, 1]); // Yellow predator eyes
+                }
+                return Some([168, 82, 54, 0]);
+            }
+            if v < 0.72 && cx.abs() < 0.76 {
+                let claw = cx.abs() > 0.54 && v > 0.34 && v < 0.66;
+                return Some(if claw {
+                    [225, 212, 188, 0]
+                } else {
+                    [152, 74, 48, 0]
+                });
+            }
+            let ll = cx < -0.10 && cx > -0.52 && v < (0.98 + stride).min(1.0);
+            let rl = cx > 0.10 && cx < 0.52 && v < (0.98 - stride).min(1.0);
+            if ll || rl {
+                Some([128, 62, 42, 0])
+            } else {
+                None
+            }
+        }
+        QuakeSpriteKind::HealthPack => {
+            if cx.abs() > 0.72 || v < 0.16 || v > 0.92 {
+                return None;
+            }
+            let cross = (cx.abs() < 0.18 && v > 0.30 && v < 0.78)
+                || (cx.abs() < 0.44 && v > 0.46 && v < 0.62);
+            Some(if cross {
+                [230, 42, 36, 0]
+            } else {
+                [198, 184, 158, 0]
+            })
+        }
+        QuakeSpriteKind::AmmoBox => {
+            if cx.abs() > 0.70 || v < 0.14 || v > 0.92 {
+                return None;
+            }
+            let band = v > 0.42 && v < 0.56;
+            Some(if band {
+                [215, 172, 62, 0]
+            } else {
+                [112, 92, 66, 0]
+            })
+        }
+        QuakeSpriteKind::Rocket => {
+            let dist = (cx * cx + cy * cy).sqrt();
+            if dist > 0.85 {
+                return None;
+            }
+            Some(if dist < 0.35 {
+                [255, 252, 195, 1]
+            } else if dist < 0.62 {
+                [255, 152, 32, 1]
+            } else {
+                [210, 62, 18, 1]
+            })
+        }
+        QuakeSpriteKind::Nail => {
+            let dist = (cx * cx + cy * cy).sqrt();
+            if dist > 0.70 {
+                return None;
+            }
+            Some([235, 232, 188, 1])
+        }
+        QuakeSpriteKind::Explosion => {
+            let angle = cy.atan2(cx);
+            let dist = (cx * cx + cy * cy).sqrt();
+            let rad = (0.32 + s.progress * 0.68 + 0.09 * (angle * 5.0 + time * 14.0).sin())
+                .clamp(0.1, 1.05);
+            if dist > rad {
+                return None;
+            }
+            let core = 1.0 - dist / rad;
+            let fade = (1.0 - s.progress * 0.65).clamp(0.2, 1.0);
+            Some(if core > 0.55 {
+                [255, (250.0 * fade) as u8, (180.0 * fade) as u8, 1]
+            } else if core > 0.26 {
+                [255, (145.0 * fade) as u8, (32.0 * fade) as u8, 1]
+            } else {
+                [(195.0 * fade) as u8, (52.0 * fade) as u8, 16, 1]
+            })
+        }
+        QuakeSpriteKind::Spark => {
+            let dist = (cx * cx + cy * cy).sqrt();
+            let rad = (0.85 - s.progress * 0.5).max(0.2);
+            if dist > rad {
+                return None;
+            }
+            if s.progress < 0.45 {
+                Some([255, 235, 140, 1])
+            } else {
+                Some([160, 150, 138, 0])
+            }
         }
     }
 }
@@ -1040,9 +1597,13 @@ mod tests {
 
     #[test]
     fn zbuffer_depth_values_decrease_for_closer() {
-        // Triangle at x=20, centered on screen
+        // Triangle at x=20, centered vertically on player eye height
         let mut map = QuakeMap::new();
-        map.vertices = vec![[20.0, -10.0, 32.0], [20.0, 10.0, 32.0], [20.0, 0.0, 12.0]];
+        map.vertices = vec![
+            [20.0, -10.0, PLAYER_VIEW_HEIGHT + 10.0],
+            [20.0, 10.0, PLAYER_VIEW_HEIGHT + 10.0],
+            [20.0, 0.0, PLAYER_VIEW_HEIGHT - 10.0],
+        ];
         map.faces = vec![Face {
             vertex_indices: vec![0, 1, 2],
             normal: [-1.0, 0.0, 0.0],
