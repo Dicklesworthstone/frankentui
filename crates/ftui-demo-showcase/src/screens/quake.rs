@@ -2675,10 +2675,17 @@ impl Screen for QuakeEasterEggScreen {
             ])
             .split(area);
 
-        let header = format!(
-            "WASD move │ ←/→/Drag look │ Space jump │ F/Click fire │ 1-3/E gun │ B[{}] │ M map │ R reset",
-            self.render_mode_label()
-        );
+        let header = if rows[0].width >= 96 {
+            format!(
+                "WASD move │ ←/→/Drag look │ Space jump │ F/Click fire │ 1-3/E gun │ B[{}] │ M map │ R reset",
+                self.render_mode_label()
+            )
+        } else {
+            format!(
+                "WASD │ ←/→/Drag │ Space │ F/Click │ 1-3/E │ B[{}] │ M map │ R rst",
+                self.render_mode_label()
+            )
+        };
         Paragraph::new(header)
             .style(Style::new().fg(theme::fg::SECONDARY).attrs(StyleFlags::DIM))
             .render(rows[0], frame);
