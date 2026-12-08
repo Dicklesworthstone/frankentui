@@ -356,7 +356,7 @@ fn sample_e1m1_material(
     let qz = (wpos.z * 1600.0).floor() as i32;
 
     // Fade crisp fine-grain detail smoothly beyond z > 0.35 so distant corridors stay crisp.
-    let detail = (1.0 - ((depth_z - 0.18) / 0.55).clamp(0.0, 0.78)) as f32;
+    let detail = 1.0 - ((depth_z - 0.18) / 0.55).clamp(0.0, 0.78);
     let blend_factor = |raw: i32| -> i32 { 128 + ((raw - 128) as f32 * detail) as i32 };
 
     let scale = |rgb: [u8; 3], factor_128: i32| -> [u8; 3] {
