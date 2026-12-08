@@ -202,7 +202,7 @@ pub use voi_telemetry::{
 };
 
 #[cfg(feature = "render-thread")]
-pub use render_thread::{OutMsg, RenderThread};
+pub use render_thread::{OutMsg, RenderThread, RenderThreadPresenter};
 
 #[cfg(feature = "stdio-capture")]
 pub use stdio_capture::{CapturedWriter, StdioCapture, StdioCaptureError};

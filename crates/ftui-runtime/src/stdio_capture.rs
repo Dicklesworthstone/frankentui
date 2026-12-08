@@ -295,23 +295,21 @@ macro_rules! ftui_eprintln {
 }
 
 #[cfg(test)]
+pub(crate) fn lock_capture_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    CAPTURE_TX.clear_poison();
+    *CAPTURE_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    guard
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    // StdioCapture uses a process-global Mutex, so tests that install/uninstall
-    // must not run concurrently. We serialize them behind a test-only lock.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     /// Helper: acquire the serialization lock and ensure no leftover capture.
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Clean up any leftover capture from a previous panicked test. Poison
-        // recovery here too: under `cargo test` these share a process, so
-        // `a_poisoned_lock_does_not_disable_an_installed_capture` would otherwise
-        // leave every later test without its cleanup.
-        CAPTURE_TX.clear_poison();
-        *CAPTURE_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        guard
+        super::lock_capture_for_test()
     }
 
     #[test]

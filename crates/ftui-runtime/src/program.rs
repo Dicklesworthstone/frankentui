@@ -3422,6 +3422,14 @@ pub struct ProgramConfig {
     /// [`Model::update`] instead of consuming them inside `Program` (`false`
     /// by default).
     pub deliver_terminal_responses: bool,
+    /// Capture [`crate::ftui_println!`] / [`crate::ftui_eprintln!`] output and
+    /// route it through the presenter's sanitized log path (`false` by default).
+    #[cfg(feature = "stdio-capture")]
+    pub stdio_capture: bool,
+    /// Offload terminal presentation and log writing onto a dedicated
+    /// [`crate::render_thread::RenderThread`] (`false` by default).
+    #[cfg(feature = "render-thread")]
+    pub render_thread: bool,
 }
 
 impl Default for ProgramConfig {
@@ -3470,6 +3478,10 @@ impl Default for ProgramConfig {
             event_coalescing: false,
             pixel_mouse: false,
             deliver_terminal_responses: false,
+            #[cfg(feature = "stdio-capture")]
+            stdio_capture: false,
+            #[cfg(feature = "render-thread")]
+            render_thread: false,
         }
     }
 }
@@ -3826,6 +3838,28 @@ impl ProgramConfig {
     #[must_use]
     pub fn with_rollout_policy(mut self, policy: RolloutPolicy) -> Self {
         self.rollout_policy = policy;
+        self
+    }
+
+    /// Enable or disable [`crate::stdio_capture::StdioCapture`] routing in `Program`.
+    ///
+    /// When enabled, `Program` installs a global capture guard at startup,
+    /// drains captured [`crate::ftui_println!`] / [`crate::ftui_eprintln!`]
+    /// bytes into the presenter's sanitized log path each loop iteration and
+    /// before shutdown, and uninstalls the guard cleanly during teardown.
+    #[cfg(feature = "stdio-capture")]
+    #[must_use]
+    pub fn with_stdio_capture(mut self, enabled: bool) -> Self {
+        self.stdio_capture = enabled;
+        self
+    }
+
+    /// Enable or disable dedicated [`crate::render_thread::RenderThread`]
+    /// presentation in [`AppBuilder::run`] (`false` by default).
+    #[cfg(feature = "render-thread")]
+    #[must_use]
+    pub fn with_render_thread(mut self, enabled: bool) -> Self {
+        self.render_thread = enabled;
         self
     }
 
@@ -5408,6 +5442,7 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
     /// Step a single headless frame through the full budget, conformal, render,
     /// present, and evidence pipeline.
     pub fn step_headless_frame(&mut self) -> io::Result<()> {
+        self.drain_stdio_capture()?;
         self.dirty = true;
         self.render_frame()
     }
@@ -5418,6 +5453,7 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
         let cmd = self.model.init();
         self.execute_cmd(cmd)?;
         self.drain_headless_tasks(task_timeout)?;
+        self.drain_stdio_capture()?;
         if self.running {
             self.reconcile_subscriptions();
             self.process_subscription_failures(false)?;
@@ -5445,6 +5481,7 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
         }
         self.handle_event(event)?;
         self.drain_headless_tasks(task_timeout)?;
+        self.drain_stdio_capture()?;
         if self.running && self.dirty {
             self.render_frame()?;
         }
@@ -5654,6 +5691,10 @@ pub struct Program<
     startup_parser: ftui_core::input_parser::InputParser,
     /// Forward [`Event::TerminalResponse`] replies to [`Model::update`].
     deliver_terminal_responses: bool,
+    /// Active stdio capture guard installed when `ProgramConfig::stdio_capture`
+    /// is enabled.
+    #[cfg(feature = "stdio-capture")]
+    stdio_capture: Option<crate::stdio_capture::StdioCapture>,
     /// Per-frame bump arena for temporary render-path allocations.
     frame_arena: FrameArena,
     /// Unified frame guardrails (memory/queue limits).
@@ -5722,6 +5763,107 @@ pub fn exit_after_env(var_name: &str) -> Option<Duration> {
     parse_exit_after_ms(&raw)
 }
 
+#[cfg(feature = "stdio-capture")]
+fn install_stdio_capture_if_enabled(
+    enabled: bool,
+) -> io::Result<Option<crate::stdio_capture::StdioCapture>> {
+    if !enabled {
+        return Ok(None);
+    }
+    crate::stdio_capture::StdioCapture::install()
+        .map(Some)
+        .map_err(|err| match err {
+            crate::stdio_capture::StdioCaptureError::AlreadyInstalled => {
+                io::Error::new(io::ErrorKind::AlreadyExists, err)
+            }
+            crate::stdio_capture::StdioCaptureError::PoisonedLock => io::Error::other(err),
+        })
+}
+
+#[cfg(feature = "crossterm-compat")]
+fn open_crossterm_session_and_writer(
+    config: &ProgramConfig,
+) -> io::Result<(
+    CrosstermEventSource,
+    BackendFeatures,
+    TerminalWriter<Stdout>,
+    Option<EvidenceSink>,
+)> {
+    let mut capabilities = TerminalCapabilities::with_overrides();
+    let mouse_capture = config.resolved_mouse_capture();
+    let requested_features = BackendFeatures {
+        mouse_capture,
+        bracketed_paste: config.bracketed_paste,
+        focus_events: config.focus_reporting,
+        kitty_keyboard: config.kitty_keyboard,
+    };
+    let initial_features =
+        sanitize_backend_features_for_capabilities(requested_features, &capabilities);
+    let session = match TerminalSession::new(SessionOptions {
+        alternate_screen: matches!(config.screen_mode, ScreenMode::AltScreen),
+        mouse_capture: initial_features.mouse_capture,
+        pixel_mouse: config.pixel_mouse,
+        bracketed_paste: initial_features.bracketed_paste,
+        focus_events: initial_features.focus_events,
+        kitty_keyboard: initial_features.kitty_keyboard,
+        intercept_signals: config.intercept_signals,
+    }) {
+        Ok(session) => session,
+        Err(_) if !console_available() => {
+            validate_console_available(false)?;
+            unreachable!()
+        }
+        Err(err) => return Err(err),
+    };
+    let events = CrosstermEventSource::new(session, initial_features);
+
+    // Raw mode is active now, so the terminal can answer probes; the
+    // writer built below must see the refined capabilities.
+    let capability_decisions = probe_live_terminal(&mut capabilities);
+    let scroll_region = verify_scroll_region(&capabilities, config.screen_mode, events.size().ok());
+
+    let mut writer = TerminalWriter::with_diff_config(
+        io::stdout(),
+        config.screen_mode,
+        config.ui_anchor,
+        capabilities,
+        config.diff_config.clone(),
+    )
+    .with_capability_decisions(capability_decisions);
+    if let Some(limit) = config.hyperlink_limit {
+        writer.set_hyperlink_limit(limit);
+    }
+    writer.set_scroll_region_verified(
+        scroll_region.verdict,
+        scroll_region.rows,
+        scroll_region.region_bottom,
+    );
+    writer.set_timing_enabled(config.frame_timing.is_some());
+
+    config
+        .evidence_sink
+        .check_terminal_ui_stdout(io::IsTerminal::is_terminal(&io::stdout()))?;
+    let evidence_sink = EvidenceSink::from_config(&config.evidence_sink)?;
+    if let Some(ref sink) = evidence_sink {
+        writer = writer.with_evidence_sink(sink.clone());
+    }
+
+    let render_trace = crate::RenderTraceRecorder::from_config(
+        &config.render_trace,
+        crate::RenderTraceContext {
+            capabilities: writer.capabilities(),
+            diff_config: config.diff_config.clone(),
+            resize_config: config.resize_coalescer.clone(),
+            conformal_config: config.conformal_config.clone(),
+        },
+    )?;
+    if let Some(recorder) = render_trace {
+        writer = writer.with_render_trace(recorder);
+    }
+
+    Ok((events, initial_features, writer, evidence_sink))
+}
+
 #[cfg(feature = "crossterm-compat")]
 impl<M: Model> Program<M, CrosstermEventSource, TerminalPresenter<Stdout>> {
     /// Create a new program with default configuration.
@@ -5737,244 +5879,40 @@ impl<M: Model> Program<M, CrosstermEventSource, TerminalPresenter<Stdout>> {
     where
         M::Message: Send + 'static,
     {
-        let resolved_lane = config.runtime_lane.resolve();
-        let effect_queue_config = config.resolved_effect_queue_config(resolved_lane);
-        let mut capabilities = TerminalCapabilities::with_overrides();
-        let mouse_capture = config.resolved_mouse_capture();
-        let requested_features = BackendFeatures {
-            mouse_capture,
-            bracketed_paste: config.bracketed_paste,
-            focus_events: config.focus_reporting,
-            kitty_keyboard: config.kitty_keyboard,
-        };
-        let initial_features =
-            sanitize_backend_features_for_capabilities(requested_features, &capabilities);
-        let session = match TerminalSession::new(SessionOptions {
-            alternate_screen: matches!(config.screen_mode, ScreenMode::AltScreen),
-            mouse_capture: initial_features.mouse_capture,
-            pixel_mouse: config.pixel_mouse,
-            bracketed_paste: initial_features.bracketed_paste,
-            focus_events: initial_features.focus_events,
-            kitty_keyboard: initial_features.kitty_keyboard,
-            intercept_signals: config.intercept_signals,
-        }) {
-            Ok(session) => session,
-            Err(_) if !console_available() => {
-                validate_console_available(false)?;
-                unreachable!()
-            }
-            Err(err) => return Err(err),
-        };
-        let events = CrosstermEventSource::new(session, initial_features);
-
-        // Raw mode is active now, so the terminal can answer probes; the
-        // writer built below must see the refined capabilities.
-        let capability_decisions = probe_live_terminal(&mut capabilities);
-        let scroll_region =
-            verify_scroll_region(&capabilities, config.screen_mode, events.size().ok());
-
-        let mut writer = TerminalWriter::with_diff_config(
-            io::stdout(),
-            config.screen_mode,
-            config.ui_anchor,
-            capabilities,
-            config.diff_config.clone(),
-        )
-        .with_capability_decisions(capability_decisions);
-        if let Some(limit) = config.hyperlink_limit {
-            writer.set_hyperlink_limit(limit);
-        }
-        writer.set_scroll_region_verified(
-            scroll_region.verdict,
-            scroll_region.rows,
-            scroll_region.region_bottom,
-        );
-
-        let frame_timing = config.frame_timing.clone();
-        writer.set_timing_enabled(frame_timing.is_some());
-
-        config
-            .evidence_sink
-            .check_terminal_ui_stdout(io::IsTerminal::is_terminal(&io::stdout()))?;
-        let evidence_sink = EvidenceSink::from_config(&config.evidence_sink)?;
-        if let Some(ref sink) = evidence_sink {
-            writer = writer.with_evidence_sink(sink.clone());
-        }
-
-        let render_trace = crate::RenderTraceRecorder::from_config(
-            &config.render_trace,
-            crate::RenderTraceContext {
-                capabilities: writer.capabilities(),
-                diff_config: config.diff_config.clone(),
-                resize_config: config.resize_coalescer.clone(),
-                conformal_config: config.conformal_config.clone(),
-            },
-        )?;
-        if let Some(recorder) = render_trace {
-            writer = writer.with_render_trace(recorder);
-        }
-
-        // Get terminal size for initial frame (or forced size override).
-        let (w, h) = config
-            .forced_size
-            .unwrap_or_else(|| events.size().unwrap_or((80, 24)));
-        let width = w.max(1);
-        let height = h.max(1);
-        writer.set_size(width, height);
-
-        let budget = render_budget_from_program_config(&config);
-        let load_governor = LoadGovernorState::new(
-            config.load_governor.clone(),
-            effect_queue_config.max_queue_depth,
-        );
-        let conformal_predictor = config
-            .conformal_config
-            .clone()
-            .map(ConformalPredictor::new)
-            .transpose()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let locale_context = config.locale_context.clone();
-        let locale_version = locale_context.version();
-        let mut resize_coalescer =
-            ResizeCoalescer::new(config.resize_coalescer.clone(), (width, height))
-                .with_screen_mode(config.screen_mode);
-        if let Some(ref sink) = evidence_sink {
-            resize_coalescer = resize_coalescer.with_evidence_sink(sink.clone());
-        }
-        let subscriptions = SubscriptionManager::new();
-        let (task_sender, task_receiver) = std::sync::mpsc::channel();
-        let inline_auto_remeasure = config
-            .inline_auto_remeasure
-            .clone()
-            .map(InlineAutoRemeasureState::new);
-        let gesture_recognizer = config
-            .gestures
-            .clone()
-            .map(ftui_core::gesture::GestureRecognizer::new);
-        let event_coalescer = if config.event_coalescing {
-            Some(ftui_core::event_coalescer::EventCoalescer::new())
-        } else {
-            None
-        };
-        let task_executor = TaskExecutor::new(
-            &effect_queue_config,
-            task_sender.clone(),
-            evidence_sink.clone(),
-        )?;
-        let guardrails = FrameGuardrails::new(config.guardrails);
-
-        // Log runtime lane and rollout policy at startup (bd-2crbt)
-        let shadow_evidence_path = if config.rollout_policy.is_shadow() {
-            evidence_sink
-                .as_ref()
-                .and_then(EvidenceSink::path)
-                .map(|p| p.display().to_string())
-        } else {
-            None
-        };
-        tracing::info!(
-            target: crate::telemetry_schema::TARGET_RUNTIME,
-            os = std::env::consts::OS,
-            console = console_available(),
-            requested_lane = config.runtime_lane.label(),
-            resolved_lane = resolved_lane.label(),
-            task_backend = task_executor.kind_name_for_logs(),
-            rollout_policy = config.rollout_policy.label(),
-            evidence_path = shadow_evidence_path.as_deref(),
-            "runtime startup: lane={}, rollout={}",
-            resolved_lane.label(),
-            config.rollout_policy.label(),
-        );
-
-        let suspend_enabled = config.job_control && events.supports_suspend();
-        let job_control_claim = (suspend_enabled && config.intercept_signals)
-            .then(ftui_core::job_control::JobControlClaim::acquire)
-            .flatten();
-
-        let mut startup_parser = ftui_core::input_parser::InputParser::new();
-        startup_parser.set_pixel_mouse(config.pixel_mouse);
-
-        Ok(Self {
+        let (events, initial_features, writer, evidence_sink) =
+            open_crossterm_session_and_writer(&config)?;
+        Self::with_event_source_and_evidence(
             model,
-            presenter: TerminalPresenter::new(writer),
             events,
-            backend_features: initial_features,
-            running: true,
-            shutdown_complete: false,
-            handling_error: false,
-            tick_rate: None,
-            executed_cmd_count: 0,
-            last_tick: Instant::now(),
-            dirty: true,
-            frame_idx: 0,
-            tick_count: 0,
-            widget_signals: Vec::new(),
-            a11y_policy: config.accessibility,
-            a11y_preferences: config.a11y_preferences,
-            a11y_evidence_text: config.accessibility_evidence_text,
-            a11y_tree: None,
-            a11y_order: Vec::new(),
-            a11y_announcements: Vec::new(),
-            a11y_pending: None,
-            a11y_changed: false,
-            a11y_dropped: 0,
-            startup_events: Vec::new(),
-            startup_parser,
-            deliver_terminal_responses: config.deliver_terminal_responses,
-            widget_refresh_config: config.widget_refresh,
-            widget_refresh_plan: WidgetRefreshPlan::new(),
-            width,
-            height,
-            forced_size: config.forced_size,
-            poll_timeout: config.poll_timeout,
-            intercept_signals: config.intercept_signals,
-            pending_signal: Arc::new(std::sync::atomic::AtomicI32::new(0)),
-            global_signal_slot: true,
-            pending_suspend: Arc::new(std::sync::atomic::AtomicI32::new(0)),
-            suspend_enabled,
-            ctrl_z_suspends: config.ctrl_z_suspends,
-            job_control_claim,
-            stop_process: ftui_core::job_control::stop_process,
-            immediate_drain_config: config.immediate_drain,
-            immediate_drain_stats: ImmediateDrainStats::default(),
-            budget,
-            load_governor,
-            conformal_predictor,
-            last_frame_time_us: None,
-            last_update_us: None,
-            frame_timing,
-            locale_context,
-            locale_version,
-            resize_coalescer,
+            initial_features,
+            TerminalPresenter::new(writer),
+            config,
             evidence_sink,
-            fairness_config_logged: false,
-            resize_behavior: config.resize_behavior,
-            fairness_guard: InputFairnessGuard::new(),
-            pending_fairness_input_duration: None,
-            event_recorder: None,
-            subscriptions,
-            #[cfg(test)]
-            task_sender,
-            task_receiver,
-            task_executor,
-            state_registry: config.persistence.registry.clone(),
-            persistence_config: config.persistence,
-            last_checkpoint: Instant::now(),
-            inline_auto_remeasure,
-            gesture_recognizer,
-            event_coalescer,
-            frame_arena: FrameArena::default(),
-            guardrails,
-            last_soft_trim_frame: None,
-            tick_strategy: config
-                .tick_strategy
-                .map(|strategy| Box::new(strategy) as Box<dyn crate::tick_strategy::TickStrategy>),
-            last_active_screen_for_strategy: None,
-            requested_lane: config.runtime_lane,
-            resolved_lane,
-            rollout_policy: config.rollout_policy,
-            shadow_frame_idx: 0,
-        })
+            false,
+        )
+    }
+}
+
+#[cfg(all(feature = "crossterm-compat", feature = "render-thread"))]
+impl<M: Model> Program<M, CrosstermEventSource, crate::render_thread::RenderThreadPresenter> {
+    /// Create a Crossterm-backed program presenting on a dedicated
+    /// [`crate::render_thread::RenderThread`].
+    pub fn with_config_render_thread(model: M, config: ProgramConfig) -> io::Result<Self>
+    where
+        M::Message: Send + 'static,
+    {
+        let (events, initial_features, writer, evidence_sink) =
+            open_crossterm_session_and_writer(&config)?;
+        let presenter = crate::render_thread::RenderThreadPresenter::start(writer)?;
+        Self::with_event_source_and_evidence(
+            model,
+            events,
+            initial_features,
+            presenter,
+            config,
+            evidence_sink,
+            false,
+        )
     }
 }
 
@@ -6005,6 +5943,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             presenter,
             config,
             evidence_sink,
+            true,
         )
     }
 
@@ -6015,6 +5954,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         presenter: P,
         config: ProgramConfig,
         evidence_sink: Option<EvidenceSink>,
+        bind_presenter_evidence: bool,
     ) -> io::Result<Self>
     where
         M::Message: Send + 'static,
@@ -6033,7 +5973,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         }
         presenter.resize(width, height);
 
-        if let Some(ref sink) = evidence_sink {
+        if bind_presenter_evidence && let Some(ref sink) = evidence_sink {
             let sink_clone = sink.clone();
             presenter.set_evidence_writer(Some(Arc::new(move |line| {
                 let _ = sink_clone.write_jsonl(line);
@@ -6114,6 +6054,8 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
 
         let mut startup_parser = ftui_core::input_parser::InputParser::new();
         startup_parser.set_pixel_mouse(config.pixel_mouse);
+        #[cfg(feature = "stdio-capture")]
+        let stdio_capture = install_stdio_capture_if_enabled(config.stdio_capture)?;
 
         Ok(Self {
             model,
@@ -6142,6 +6084,8 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             startup_events: Vec::new(),
             startup_parser,
             deliver_terminal_responses: config.deliver_terminal_responses,
+            #[cfg(feature = "stdio-capture")]
+            stdio_capture,
             widget_refresh_config: config.widget_refresh,
             widget_refresh_plan: WidgetRefreshPlan::new(),
             width,
@@ -6225,6 +6169,79 @@ const fn sanitize_backend_features_for_capabilities(
 }
 
 #[cfg(all(feature = "native-backend", unix))]
+fn open_native_session_and_writer(
+    config: &ProgramConfig,
+) -> io::Result<(
+    ftui_tty::TtyBackend,
+    BackendFeatures,
+    TerminalWriter<Stdout>,
+    Option<EvidenceSink>,
+)> {
+    let mut capabilities = ftui_core::terminal_capabilities::TerminalCapabilities::with_overrides();
+    let mouse_capture = config.resolved_mouse_capture();
+    let requested_features = BackendFeatures {
+        mouse_capture,
+        bracketed_paste: config.bracketed_paste,
+        focus_events: config.focus_reporting,
+        kitty_keyboard: config.kitty_keyboard,
+    };
+    let features = sanitize_backend_features_for_capabilities(requested_features, &capabilities);
+    let options = ftui_tty::TtySessionOptions {
+        alternate_screen: matches!(config.screen_mode, ScreenMode::AltScreen),
+        features,
+        pixel_mouse: config.pixel_mouse,
+        intercept_signals: config.intercept_signals,
+    };
+    let backend = ftui_tty::TtyBackend::open(0, 0, options)?;
+
+    // The native session is live (raw mode), so the terminal can be asked
+    // directly what it supports; see `probe_live_terminal`.
+    let capability_decisions = probe_live_terminal(&mut capabilities);
+    let scroll_region =
+        verify_scroll_region(&capabilities, config.screen_mode, backend.size().ok());
+
+    let mut writer = TerminalWriter::with_diff_config(
+        io::stdout(),
+        config.screen_mode,
+        config.ui_anchor,
+        capabilities,
+        config.diff_config.clone(),
+    )
+    .with_capability_decisions(capability_decisions);
+    if let Some(limit) = config.hyperlink_limit {
+        writer.set_hyperlink_limit(limit);
+    }
+    writer.set_scroll_region_verified(
+        scroll_region.verdict,
+        scroll_region.rows,
+        scroll_region.region_bottom,
+    );
+    writer.set_timing_enabled(config.frame_timing.is_some());
+    config
+        .evidence_sink
+        .check_terminal_ui_stdout(io::IsTerminal::is_terminal(&io::stdout()))?;
+    let evidence_sink = EvidenceSink::from_config(&config.evidence_sink)?;
+    if let Some(ref sink) = evidence_sink {
+        writer = writer.with_evidence_sink(sink.clone());
+    }
+
+    let render_trace = crate::RenderTraceRecorder::from_config(
+        &config.render_trace,
+        crate::RenderTraceContext {
+            capabilities: writer.capabilities(),
+            diff_config: config.diff_config.clone(),
+            resize_config: config.resize_coalescer.clone(),
+            conformal_config: config.conformal_config.clone(),
+        },
+    )?;
+    if let Some(recorder) = render_trace {
+        writer = writer.with_render_trace(recorder);
+    }
+
+    Ok((backend, features, writer, evidence_sink))
+}
+
+#[cfg(all(feature = "native-backend", unix))]
 impl<M: Model> Program<M, ftui_tty::TtyBackend, TerminalPresenter<Stdout>> {
     /// Open the default backend for this build (the native TTY backend).
     ///
@@ -6254,65 +6271,7 @@ impl<M: Model> Program<M, ftui_tty::TtyBackend, TerminalPresenter<Stdout>> {
     where
         M::Message: Send + 'static,
     {
-        let mut capabilities =
-            ftui_core::terminal_capabilities::TerminalCapabilities::with_overrides();
-        let mouse_capture = config.resolved_mouse_capture();
-        let requested_features = BackendFeatures {
-            mouse_capture,
-            bracketed_paste: config.bracketed_paste,
-            focus_events: config.focus_reporting,
-            kitty_keyboard: config.kitty_keyboard,
-        };
-        let features =
-            sanitize_backend_features_for_capabilities(requested_features, &capabilities);
-        let options = ftui_tty::TtySessionOptions {
-            alternate_screen: matches!(config.screen_mode, ScreenMode::AltScreen),
-            features,
-            pixel_mouse: config.pixel_mouse,
-            intercept_signals: config.intercept_signals,
-        };
-        let backend = ftui_tty::TtyBackend::open(0, 0, options)?;
-
-        // The native session is live (raw mode), so the terminal can be asked
-        // directly what it supports; see `probe_live_terminal`.
-        let capability_decisions = probe_live_terminal(&mut capabilities);
-        let scroll_region =
-            verify_scroll_region(&capabilities, config.screen_mode, backend.size().ok());
-
-        let mut writer = TerminalWriter::with_diff_config(
-            io::stdout(),
-            config.screen_mode,
-            config.ui_anchor,
-            capabilities,
-            config.diff_config.clone(),
-        )
-        .with_capability_decisions(capability_decisions);
-        writer.set_scroll_region_verified(
-            scroll_region.verdict,
-            scroll_region.rows,
-            scroll_region.region_bottom,
-        );
-        config
-            .evidence_sink
-            .check_terminal_ui_stdout(io::IsTerminal::is_terminal(&io::stdout()))?;
-        let evidence_sink = EvidenceSink::from_config(&config.evidence_sink)?;
-        if let Some(ref sink) = evidence_sink {
-            writer = writer.with_evidence_sink(sink.clone());
-        }
-
-        let render_trace = crate::RenderTraceRecorder::from_config(
-            &config.render_trace,
-            crate::RenderTraceContext {
-                capabilities: writer.capabilities(),
-                diff_config: config.diff_config.clone(),
-                resize_config: config.resize_coalescer.clone(),
-                conformal_config: config.conformal_config.clone(),
-            },
-        )?;
-        if let Some(recorder) = render_trace {
-            writer = writer.with_render_trace(recorder);
-        }
-
+        let (backend, features, writer, evidence_sink) = open_native_session_and_writer(&config)?;
         Self::with_event_source_and_evidence(
             model,
             backend,
@@ -6320,6 +6279,29 @@ impl<M: Model> Program<M, ftui_tty::TtyBackend, TerminalPresenter<Stdout>> {
             TerminalPresenter::new(writer),
             config,
             evidence_sink,
+            false,
+        )
+    }
+}
+
+#[cfg(all(feature = "native-backend", unix, feature = "render-thread"))]
+impl<M: Model> Program<M, ftui_tty::TtyBackend, crate::render_thread::RenderThreadPresenter> {
+    /// Create a native TTY program presenting on a dedicated
+    /// [`crate::render_thread::RenderThread`].
+    pub fn with_native_backend_render_thread(model: M, config: ProgramConfig) -> io::Result<Self>
+    where
+        M::Message: Send + 'static,
+    {
+        let (backend, features, writer, evidence_sink) = open_native_session_and_writer(&config)?;
+        let presenter = crate::render_thread::RenderThreadPresenter::start(writer)?;
+        Self::with_event_source_and_evidence(
+            model,
+            backend,
+            features,
+            presenter,
+            config,
+            evidence_sink,
+            false,
         )
     }
 }
@@ -6514,6 +6496,28 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         self.immediate_drain_stats
     }
 
+    #[cfg(feature = "stdio-capture")]
+    fn drain_stdio_capture(&mut self) -> io::Result<()> {
+        let Some(ref capture) = self.stdio_capture else {
+            return Ok(());
+        };
+        let text = capture.drain_to_string();
+        if !text.is_empty() {
+            self.sync_live_size_if_scroll_region_active();
+            self.presenter.write_log(&text)?;
+            if !self.dirty {
+                self.presenter.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "stdio-capture"))]
+    #[inline]
+    fn drain_stdio_capture(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// The inner event loop, separated for proper cleanup handling.
     /// Parse raw input bytes (as the tty would have delivered them) into
     /// events that the main loop delivers before it starts polling. Used for
@@ -6567,6 +6571,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             self.model.init()
         };
         self.execute_cmd(cmd)?;
+        self.drain_stdio_capture()?;
 
         let mut termination_signal = self.observed_termination_signal();
         if self.running && termination_signal.is_none() {
@@ -6795,6 +6800,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
 
             // Detect locale changes outside the event loop.
             self.check_locale_change();
+            self.drain_stdio_capture()?;
             termination_signal = termination_signal.or_else(|| self.observed_termination_signal());
             if termination_signal.is_some() {
                 self.running = false;
@@ -6947,6 +6953,16 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         self.task_executor.shutdown();
         self.reap_finished_tasks();
         if let Err(error) = self.drain_shutdown_task_results() {
+            shutdown_error.get_or_insert(error);
+        }
+        if let Err(error) = self.drain_stdio_capture() {
+            shutdown_error.get_or_insert(error);
+        }
+        #[cfg(feature = "stdio-capture")]
+        {
+            self.stdio_capture = None;
+        }
+        if let Err(error) = self.presenter.begin_shutdown() {
             shutdown_error.get_or_insert(error);
         }
 
@@ -9271,6 +9287,20 @@ impl<M: Model> AppBuilder<M> {
         self
     }
 
+    /// Enable or disable [`crate::stdio_capture::StdioCapture`] routing.
+    #[cfg(feature = "stdio-capture")]
+    pub fn with_stdio_capture(mut self, enabled: bool) -> Self {
+        self.config = self.config.with_stdio_capture(enabled);
+        self
+    }
+
+    /// Enable or disable dedicated [`crate::render_thread::RenderThread`] output.
+    #[cfg(feature = "render-thread")]
+    pub fn with_render_thread(mut self, enabled: bool) -> Self {
+        self.config = self.config.with_render_thread(enabled);
+        self
+    }
+
     /// Run the application on the default backend for this build.
     ///
     /// Selects the native TTY backend on Unix when `native-backend` is
@@ -9326,6 +9356,10 @@ impl<M: Model> AppBuilder<M> {
     where
         M::Message: Send + 'static,
     {
+        #[cfg(feature = "render-thread")]
+        if self.config.render_thread {
+            return finish_run(Program::with_config_render_thread(self.model, self.config)?);
+        }
         finish_run(Program::with_config(self.model, self.config)?)
     }
 
@@ -9351,6 +9385,13 @@ impl<M: Model> AppBuilder<M> {
     where
         M::Message: Send + 'static,
     {
+        #[cfg(feature = "render-thread")]
+        if self.config.render_thread {
+            return finish_run(Program::with_native_backend_render_thread(
+                self.model,
+                self.config,
+            )?);
+        }
         finish_run(Program::with_native_backend(self.model, self.config)?)
     }
 
@@ -14002,6 +14043,9 @@ mod tests {
 
         let mut startup_parser = ftui_core::input_parser::InputParser::new();
         startup_parser.set_pixel_mouse(config.pixel_mouse);
+        #[cfg(feature = "stdio-capture")]
+        let stdio_capture = install_stdio_capture_if_enabled(config.stdio_capture)
+            .expect("headless stdio capture install");
 
         Program {
             model,
@@ -14030,6 +14074,8 @@ mod tests {
             startup_events: Vec::new(),
             startup_parser,
             deliver_terminal_responses: config.deliver_terminal_responses,
+            #[cfg(feature = "stdio-capture")]
+            stdio_capture,
             widget_refresh_config: config.widget_refresh,
             widget_refresh_plan: WidgetRefreshPlan::new(),
             width,
@@ -23320,5 +23366,135 @@ mod tests {
             .execute_cmd(cmd)
             .expect("execute set_a11y_preferences");
         assert_eq!(program.a11y_preferences(), prefs);
+    }
+
+    #[cfg(feature = "render-thread")]
+    #[test]
+    fn program_runs_with_render_thread_presenter_and_flushes_frames_and_logs() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct RtModel;
+        impl Model for RtModel {
+            type Message = TestMsg;
+            fn init(&mut self) -> Cmd<Self::Message> {
+                Cmd::log("rt-init-log")
+            }
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                Cmd::quit()
+            }
+            fn view(&self, frame: &mut Frame) {
+                for (i, ch) in "RT_OK".chars().enumerate() {
+                    frame
+                        .buffer
+                        .set(i as u16, 0, ftui_render::cell::Cell::from_char(ch));
+                }
+            }
+        }
+
+        let out = SharedBuf(Arc::new(Mutex::new(Vec::new())));
+        let writer = TerminalWriter::new(
+            out.clone(),
+            ScreenMode::Inline { ui_height: 4 },
+            UiAnchor::Bottom,
+            TerminalCapabilities::basic(),
+        );
+        let presenter = crate::render_thread::RenderThreadPresenter::start(writer)
+            .expect("start render thread presenter");
+        let config = ProgramConfig::inline(4)
+            .with_signal_interception(false)
+            .with_render_thread(true);
+        let mut program = Program::with_event_source(
+            RtModel,
+            HeadlessEventSource::new(20, 6, BackendFeatures::default()),
+            BackendFeatures::default(),
+            presenter,
+            config,
+        )
+        .expect("construct program");
+        program
+            .init_headless(Duration::from_millis(50))
+            .expect("init_headless");
+        program
+            .step_headless_event(Event::Tick, Duration::from_millis(50))
+            .expect("step_headless_event");
+        program.shutdown_once().expect("shutdown_once");
+
+        let bytes = out.0.lock().unwrap().clone();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("rt-init-log"), "missing Cmd::log: {text:?}");
+        assert!(text.contains("RT_OK"), "missing rendered frame: {text:?}");
+    }
+
+    #[cfg(feature = "stdio-capture")]
+    #[test]
+    fn program_with_stdio_capture_routes_println_and_releases_guard_on_shutdown() {
+        let _capture_lock = crate::stdio_capture::lock_capture_for_test();
+        struct CaptureModel;
+        impl Model for CaptureModel {
+            type Message = TestMsg;
+            fn init(&mut self) -> Cmd<Self::Message> {
+                crate::ftui_println!("from-init-println");
+                Cmd::none()
+            }
+            fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+                crate::ftui_eprintln!("from-update-eprintln");
+                Cmd::quit()
+            }
+            fn view(&self, _frame: &mut Frame) {}
+            fn on_shutdown(&mut self) -> Cmd<Self::Message> {
+                crate::ftui_println!("from-shutdown-println");
+                Cmd::none()
+            }
+        }
+
+        let config = ProgramConfig::inline(4)
+            .with_signal_interception(false)
+            .with_stdio_capture(true);
+        let mut program = headless_program_with_config(CaptureModel, config);
+        assert!(crate::stdio_capture::StdioCapture::is_installed());
+
+        program
+            .init_headless(Duration::from_millis(50))
+            .expect("init_headless");
+        program
+            .step_headless_event(Event::Tick, Duration::from_millis(50))
+            .expect("step_headless_event");
+        program.shutdown_once().expect("shutdown_once");
+
+        // Shutdown must release the process-global capture guard immediately.
+        assert!(
+            !crate::stdio_capture::StdioCapture::is_installed(),
+            "stdio capture guard leaked after Program shutdown"
+        );
+
+        let bytes = program
+            .presenter
+            .into_inner()
+            .expect("extract headless output buffer");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("from-init-println"),
+            "missing init ftui_println! in writer output: {text:?}"
+        );
+        assert!(
+            text.contains("from-update-eprintln"),
+            "missing update ftui_eprintln! in writer output: {text:?}"
+        );
+        assert!(
+            text.contains("from-shutdown-println"),
+            "missing shutdown ftui_println! in writer output: {text:?}"
+        );
     }
 }
