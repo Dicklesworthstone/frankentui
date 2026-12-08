@@ -887,11 +887,9 @@ impl DoomEngine {
                         self.kills += 1;
                     }
                 }
-                SpriteKind::Barrel => {
-                    if self.entities[i].fuse_delay <= 0.0 {
-                        self.entities[i].fuse_delay = 0.14;
-                        self.entities[i].hit_flash = 1.0;
-                    }
+                SpriteKind::Barrel if self.entities[i].fuse_delay <= 0.0 => {
+                    self.entities[i].fuse_delay = 0.14;
+                    self.entities[i].hit_flash = 1.0;
                 }
                 _ => {}
             }

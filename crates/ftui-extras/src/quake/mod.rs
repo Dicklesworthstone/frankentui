@@ -538,7 +538,11 @@ impl QuakeEngine {
                 d_fwd > 40.0 && d_fwd < 420.0 && d_side < 44.0
             });
             if has_monster {
-                self.weapon = if (self.frame / 90) % 2 == 0 { 2 } else { 0 };
+                self.weapon = if (self.frame / 90).is_multiple_of(2) {
+                    2
+                } else {
+                    0
+                };
                 self.fire();
                 self.attract_fire_cd = 1.4;
             }

@@ -1028,10 +1028,10 @@ impl Painter {
         #[inline]
         fn avg2(a: PackedRgba, b: PackedRgba) -> PackedRgba {
             PackedRgba::rgba(
-                ((u16::from(a.r()) + u16::from(b.r()) + 1) / 2) as u8,
-                ((u16::from(a.g()) + u16::from(b.g()) + 1) / 2) as u8,
-                ((u16::from(a.b()) + u16::from(b.b()) + 1) / 2) as u8,
-                ((u16::from(a.a()) + u16::from(b.a()) + 1) / 2) as u8,
+                (u16::from(a.r()) + u16::from(b.r())).div_ceil(2) as u8,
+                (u16::from(a.g()) + u16::from(b.g())).div_ceil(2) as u8,
+                (u16::from(a.b()) + u16::from(b.b())).div_ceil(2) as u8,
+                (u16::from(a.a()) + u16::from(b.a())).div_ceil(2) as u8,
             )
         }
 
