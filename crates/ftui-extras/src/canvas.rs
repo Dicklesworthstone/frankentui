@@ -962,30 +962,76 @@ impl Painter {
     /// full-color canvases preserve 2×2 sub-pixel sharpness instead of
     /// collapsing to a single-color `'█'`.
     fn block_cell(&self, px_x: i32, px_y: i32) -> (char, Option<PackedRgba>, Option<PackedRgba>) {
-        let tl = self.get(px_x, px_y);
-        let tr = self.get(px_x + 1, px_y);
-        let bl = self.get(px_x, px_y + 1);
-        let br = self.get(px_x + 1, px_y + 1);
-
-        if tl && tr && bl && br {
-            let c0 = self.color_at(px_x, px_y);
-            let c1 = self.color_at(px_x + 1, px_y);
-            let c2 = self.color_at(px_x, px_y + 1);
-            let c3 = self.color_at(px_x + 1, px_y + 1);
-            if let (Some(c0), Some(c1), Some(c2), Some(c3)) = (c0, c1, c2, c3) {
-                if c0 != c1 || c0 != c2 || c0 != c3 {
-                    return Self::quantize_quadrant([c0, c1, c2, c3]);
+        let (raw_tl, raw_tr, raw_bl, raw_br, c0, c1, c2, c3) =
+            if px_x >= 0 && px_y >= 0 && px_x + 1 < self.width_i32 && px_y + 1 < self.height_i32 {
+                let w = self.width_usize;
+                let row0 = px_y as usize * w + px_x as usize;
+                let row1 = row0 + w;
+                if self.is_full_coverage_current() {
+                    (
+                        true,
+                        true,
+                        true,
+                        true,
+                        self.colors[row0],
+                        self.colors[row0 + 1],
+                        self.colors[row1],
+                        self.colors[row1 + 1],
+                    )
+                } else {
+                    let g = self.generation;
+                    let tl = self.pixels[row0] == g;
+                    let tr = self.pixels[row0 + 1] == g;
+                    let bl = self.pixels[row1] == g;
+                    let br = self.pixels[row1 + 1] == g;
+                    (
+                        tl,
+                        tr,
+                        bl,
+                        br,
+                        if tl { self.colors[row0] } else { None },
+                        if tr { self.colors[row0 + 1] } else { None },
+                        if bl { self.colors[row1] } else { None },
+                        if br { self.colors[row1 + 1] } else { None },
+                    )
                 }
-                return ('█', Some(c0), None);
+            } else {
+                let tl = self.get(px_x, px_y);
+                let tr = self.get(px_x + 1, px_y);
+                let bl = self.get(px_x, px_y + 1);
+                let br = self.get(px_x + 1, px_y + 1);
+                (
+                    tl,
+                    tr,
+                    bl,
+                    br,
+                    if tl { self.color_at(px_x, px_y) } else { None },
+                    if tr { self.color_at(px_x + 1, px_y) } else { None },
+                    if bl { self.color_at(px_x, px_y + 1) } else { None },
+                    if br { self.color_at(px_x + 1, px_y + 1) } else { None },
+                )
+            };
+
+        // Fully transparent subpixels (`alpha == 0`) behave as unlit so background
+        // transparency shows through instead of emitting SGR 39 default foreground.
+        let tl = raw_tl && !c0.is_some_and(|c| c.a() == 0);
+        let tr = raw_tr && !c1.is_some_and(|c| c.a() == 0);
+        let bl = raw_bl && !c2.is_some_and(|c| c.a() == 0);
+        let br = raw_br && !c3.is_some_and(|c| c.a() == 0);
+
+        if tl && tr && bl && br
+            && let (Some(c0), Some(c1), Some(c2), Some(c3)) = (c0, c1, c2, c3)
+        {
+            if c0 != c1 || c0 != c2 || c0 != c3 {
+                return Self::quantize_quadrant([c0, c1, c2, c3]);
             }
+            return ('█', Some(c0), None);
         }
 
-        let first_color = self.first_set_color(&[
-            (px_x, px_y),
-            (px_x + 1, px_y),
-            (px_x, px_y + 1),
-            (px_x + 1, px_y + 1),
-        ]);
+        let first_color = if tl { c0 } else { None }
+            .or(if tr { c1 } else { None })
+            .or(if bl { c2 } else { None })
+            .or(if br { c3 } else { None });
 
         let ch = match (tl, tr, bl, br) {
             (false, false, false, false) => ' ',
@@ -1021,8 +1067,9 @@ impl Painter {
             let dr = i32::from(a.r()) - i32::from(b.r());
             let dg = i32::from(a.g()) - i32::from(b.g());
             let db = i32::from(a.b()) - i32::from(b.b());
-            // Perceptually weighted squared distance (2:4:1 red:green:blue).
-            (2 * dr * dr + 4 * dg * dg + db * db) as u32
+            let da = i32::from(a.a()) - i32::from(b.a());
+            // Perceptually weighted squared distance (2:4:1 red:green:blue + 2 alpha).
+            (2 * dr * dr + 4 * dg * dg + db * db + 2 * da * da) as u32
         }
 
         #[inline]
