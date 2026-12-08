@@ -7907,6 +7907,8 @@ mod tests {
 
     #[test]
     fn a11y_telemetry_hooks_fire() {
+        let _render_lock =
+            theme::ScopedRenderLock::new(theme::ThemeId::CyberpunkAurora, false, 1.0);
         let events: Arc<Mutex<Vec<A11yEventKind>>> = Arc::new(Mutex::new(Vec::new()));
         let events_clone = Arc::clone(&events);
 
@@ -9876,6 +9878,8 @@ mod tests {
 
     #[test]
     fn every_scripted_tour_step_still_shows_something_at_80x24() {
+        let _render_lock =
+            theme::ScopedRenderLock::new(theme::ThemeId::CyberpunkAurora, false, 1.0);
         // The browser demo is often narrow, and a phone is narrower still. A
         // step that only reads at 140 columns is a step most viewers never see
         // work. This is the whole-step check rather than the per-key one:
@@ -9934,6 +9938,8 @@ mod tests {
 
     #[test]
     fn every_scripted_tour_step_is_answered_by_its_screen() {
+        let _render_lock =
+            theme::ScopedRenderLock::new(theme::ThemeId::CyberpunkAurora, false, 1.0);
         // A step whose keys the screen ignores narrates a feature without
         // showing it - which is how the tour came to press `w` at a Quake
         // player who could not move. Replaying a step's own actions has to
@@ -10647,6 +10653,8 @@ mod tests {
 
     #[test]
     fn palette_cycle_theme_via_action() {
+        let _render_lock =
+            theme::ScopedRenderLock::new(theme::ThemeId::CyberpunkAurora, false, 1.0);
         // Create app - this sets base_theme to CyberpunkAurora internally
         let mut app = AppModel::new();
         let before = app.base_theme;
