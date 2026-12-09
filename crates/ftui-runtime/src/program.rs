@@ -6402,6 +6402,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         if self.observed_termination_signal().is_some() {
             return Ok(());
         }
+        self.drain_stdio_capture()?;
         self.presenter.suspend()?;
         if !self.events.suspend()? {
             // Nothing was released, so stopping would strand a raw terminal.
@@ -6505,7 +6506,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         if !text.is_empty() {
             self.sync_live_size_if_scroll_region_active();
             self.presenter.write_log(&text)?;
-            if !self.dirty {
+            if !self.dirty && !self.presenter.auto_flushes_logs() {
                 self.presenter.flush()?;
             }
         }

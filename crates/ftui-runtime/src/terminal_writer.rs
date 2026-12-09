@@ -312,7 +312,7 @@ fn estimate_diff_scan_cost(
     }
 }
 
-fn sanitize_auto_bounds(min_height: u16, max_height: u16) -> (u16, u16) {
+pub(crate) fn sanitize_auto_bounds(min_height: u16, max_height: u16) -> (u16, u16) {
     let min = min_height.max(1);
     let max = max_height.max(min);
     (min, max)

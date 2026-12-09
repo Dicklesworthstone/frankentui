@@ -216,6 +216,12 @@ pub trait BackendPresenter {
         Ok(())
     }
 
+    /// Whether queued log chunks are flushed asynchronously without requiring
+    /// an explicit synchronous [`flush`](Self::flush) barrier.
+    fn auto_flushes_logs(&self) -> bool {
+        false
+    }
+
     /// Release presenter-owned terminal state ahead of a job-control stop:
     /// close an open synchronized-output block, reset the scroll region, show
     /// the cursor. On resume the runtime calls [`resize`](Self::resize), which

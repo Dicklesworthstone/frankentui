@@ -24,15 +24,16 @@
 //! channel. The caller is responsible for polling [`RenderThread::check_error`]
 //! to detect failures.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use web_time::Instant;
 
-use crate::terminal_writer::{ScreenMode, TerminalWriter};
+use crate::terminal_writer::{ScreenMode, TerminalWriter, sanitize_auto_bounds};
 use ftui_backend::{BackendPresenter, DiffStrategy, PresentTimings};
 use ftui_core::osc52::ClipboardSelection;
 use ftui_core::terminal_capabilities::TerminalCapabilities;
@@ -47,13 +48,13 @@ use ftui_render::sanitize::SanitizeMode;
 #[derive(Default)]
 struct RenderThreadShared {
     scroll_region_active: AtomicBool,
+    presented_seq: AtomicU64,
     telemetry: Mutex<RenderThreadTelemetry>,
 }
 
 #[derive(Default)]
 struct RenderThreadTelemetry {
     last_diff_strategy: Option<DiffStrategy>,
-    last_diff_elapsed: Option<Duration>,
     last_present_timings: Option<PresentTimings>,
 }
 
@@ -83,6 +84,7 @@ const RENDER_THREAD_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Pending coalesced render payload waiting to be presented on the render thread.
 struct PendingRender {
+    seq: u64,
     buffer: Buffer,
     pool: Option<GraphemePool>,
     links: Option<LinkRegistry>,
@@ -119,6 +121,7 @@ pub enum OutMsg {
     /// Render a frame together with optional grapheme/hyperlink tables and a
     /// full-repaint hint (used by [`RenderThreadPresenter`]).
     RenderFrame {
+        seq: u64,
         buffer: Box<Buffer>,
         pool: Option<Box<GraphemePool>>,
         links: Option<Box<LinkRegistry>>,
@@ -138,6 +141,8 @@ pub enum OutMsg {
     SetMode(ScreenMode),
     /// Update or clear the cached inline auto-measured UI height on the writer.
     SetAutoUiHeight(Option<u16>),
+    /// Reset the writer's managed hyperlink registry limit and diff baseline.
+    SetHyperlinkLimit(usize),
     /// Attach or detach a JSONL evidence callback on the writer.
     SetEvidenceWriter(Option<EvidenceCallback>),
     /// Enable or disable per-present timing instrumentation on the writer.
@@ -268,18 +273,31 @@ fn sync_shared_state<W: Write>(
     shared
         .scroll_region_active
         .store(writer.scroll_region_active(), Ordering::Release);
-    if capture_present_telemetry {
-        let diff_strategy = writer.last_diff_strategy();
-        let timings = writer.take_last_present_timings();
-        let diff_elapsed = timings.map(|t| Duration::from_micros(t.diff_us));
-        if let Ok(mut guard) = shared.telemetry.lock() {
-            guard.last_diff_strategy = diff_strategy;
-            if let Some(elapsed) = diff_elapsed {
-                guard.last_diff_elapsed = Some(elapsed);
-            }
-            if let Some(t) = timings {
-                guard.last_present_timings = Some(t);
-            }
+    let diff_strategy = writer.last_diff_strategy();
+    let timings = if capture_present_telemetry {
+        Some(writer.take_last_present_timings())
+    } else {
+        None
+    };
+    if let Ok(mut guard) = shared.telemetry.lock() {
+        guard.last_diff_strategy = diff_strategy;
+        if let Some(t) = timings {
+            guard.last_present_timings = t;
+        }
+    }
+}
+
+fn discard_pending_render<W: Write>(
+    latest_render: &mut Option<PendingRender>,
+    writer: &mut TerminalWriter<W>,
+    apply_links: bool,
+) {
+    if let Some(pending) = latest_render.take() {
+        if let Some(pool) = pending.pool {
+            *writer.pool_mut() = pool;
+        }
+        if apply_links && let Some(links) = pending.links {
+            *writer.links_mut() = links;
         }
     }
 }
@@ -300,6 +318,12 @@ fn present_pending<W: Write>(
         pending.full_repaint = false;
     }
     let result = writer.present_ui(&pending.buffer, pending.cursor, pending.cursor_visible);
+    if result.is_ok()
+        && pending.seq != 0
+        && let Some(shared) = shared
+    {
+        shared.presented_seq.store(pending.seq, Ordering::Release);
+    }
     sync_shared_state(writer, shared, result.is_ok());
     result
 }
@@ -506,19 +530,22 @@ fn process_msg_with_shared<W: Write>(
             cursor,
             cursor_visible,
         } => {
-            let prev_full_repaint = latest_render
-                .as_ref()
-                .is_some_and(|pending| pending.full_repaint);
+            let (prev_pool, prev_links, prev_full_repaint) = match latest_render.take() {
+                Some(prev) => (prev.pool, prev.links, prev.full_repaint),
+                None => (None, None, false),
+            };
             *latest_render = Some(PendingRender {
+                seq: 0,
                 buffer: *buffer,
-                pool: None,
-                links: None,
+                pool: prev_pool,
+                links: prev_links,
                 cursor,
                 cursor_visible,
                 full_repaint: prev_full_repaint,
             });
         }
         OutMsg::RenderFrame {
+            seq,
             buffer,
             pool,
             links,
@@ -526,13 +553,15 @@ fn process_msg_with_shared<W: Write>(
             cursor_visible,
             full_repaint,
         } => {
-            let prev_full_repaint = latest_render
-                .as_ref()
-                .is_some_and(|pending| pending.full_repaint);
+            let (prev_pool, prev_links, prev_full_repaint) = match latest_render.take() {
+                Some(prev) => (prev.pool, prev.links, prev.full_repaint),
+                None => (None, None, false),
+            };
             *latest_render = Some(PendingRender {
+                seq,
                 buffer: *buffer,
-                pool: pool.map(|p| *p),
-                links: links.map(|l| *l),
+                pool: pool.map(|p| *p).or(prev_pool),
+                links: links.map(|l| *l).or(prev_links),
                 cursor,
                 cursor_visible,
                 full_repaint: full_repaint || prev_full_repaint,
@@ -548,7 +577,7 @@ fn process_msg_with_shared<W: Write>(
                 .as_ref()
                 .is_some_and(|pending| pending.buffer.width() != w || pending.buffer.height() != h)
             {
-                *latest_render = None;
+                discard_pending_render(latest_render, writer, true);
             }
             writer.set_size(w, h);
             sync_shared_state(writer, shared, false);
@@ -569,7 +598,7 @@ fn process_msg_with_shared<W: Write>(
                 return;
             }
             if writer.screen_mode() != mode {
-                *latest_render = None;
+                discard_pending_render(latest_render, writer, true);
             }
             writer.set_screen_mode(mode);
             sync_shared_state(writer, shared, false);
@@ -580,10 +609,27 @@ fn process_msg_with_shared<W: Write>(
             );
         }
         OutMsg::SetAutoUiHeight(height) => {
+            if let Err(e) = flush_queued_logs(logs, writer) {
+                let _ = err_tx.try_send(e);
+                *io_failed = true;
+                return;
+            }
             match height {
                 Some(h) => writer.set_auto_ui_height(h),
                 None => writer.clear_auto_ui_height(),
             }
+            let target_h = writer.render_height_hint();
+            if latest_render
+                .as_ref()
+                .is_some_and(|pending| pending.buffer.height() != target_h)
+            {
+                discard_pending_render(latest_render, writer, true);
+            }
+            sync_shared_state(writer, shared, false);
+        }
+        OutMsg::SetHyperlinkLimit(limit) => {
+            discard_pending_render(latest_render, writer, false);
+            writer.set_hyperlink_limit(limit);
             sync_shared_state(writer, shared, false);
         }
         OutMsg::SetEvidenceWriter(cb) => {
@@ -591,6 +637,12 @@ fn process_msg_with_shared<W: Write>(
         }
         OutMsg::SetTimingEnabled(enabled) => {
             writer.set_timing_enabled(enabled);
+            if !enabled
+                && let Some(shared) = shared
+                && let Ok(mut guard) = shared.telemetry.lock()
+            {
+                guard.last_present_timings = None;
+            }
         }
         OutMsg::Osc52Set { selection, data } => {
             if let Err(e) = flush_queued_logs(logs, writer) {
@@ -598,7 +650,9 @@ fn process_msg_with_shared<W: Write>(
                 *io_failed = true;
                 return;
             }
-            if let Err(e) = writer.write_osc52_set(selection, &data) {
+            if let Err(e) = writer.write_osc52_set(selection, &data)
+                && e.kind() != io::ErrorKind::InvalidInput
+            {
                 let _ = err_tx.try_send(e);
                 *io_failed = true;
             }
@@ -609,7 +663,9 @@ fn process_msg_with_shared<W: Write>(
                 *io_failed = true;
                 return;
             }
-            if let Err(e) = writer.write_osc52_query(selection) {
+            if let Err(e) = writer.write_osc52_query(selection)
+                && e.kind() != io::ErrorKind::InvalidInput
+            {
                 let _ = err_tx.try_send(e);
                 *io_failed = true;
             }
@@ -642,7 +698,7 @@ fn process_msg_with_shared<W: Write>(
         }
         OutMsg::Suspend(ack) => {
             let log_err = flush_queued_logs(logs, writer).err();
-            *latest_render = None;
+            discard_pending_render(latest_render, writer, true);
             // Always release terminal state best-effort before SIGTSTP even if
             // queued logs failed, matching TerminalPresenter::suspend().
             writer.release_for_suspend();
@@ -661,6 +717,12 @@ fn process_msg_with_shared<W: Write>(
     }
 }
 
+struct InFlightFrame {
+    seq: u64,
+    link_epoch: u64,
+    buffer: Buffer,
+}
+
 /// [`BackendPresenter`] adapter that drives terminal output through a dedicated
 /// [`RenderThread`] (Mode B).
 ///
@@ -672,6 +734,7 @@ fn process_msg_with_shared<W: Write>(
 pub struct RenderThreadPresenter {
     thread: Option<RenderThread>,
     shared: Arc<RenderThreadShared>,
+    latched_error: Mutex<Option<(io::ErrorKind, String)>>,
     capabilities: TerminalCapabilities,
     screen_mode: ScreenMode,
     width: u16,
@@ -679,7 +742,9 @@ pub struct RenderThreadPresenter {
     auto_ui_height: Option<u16>,
     pool: GraphemePool,
     links: LinkRegistry,
-    last_presented: Option<Buffer>,
+    in_flight: VecDeque<InFlightFrame>,
+    next_present_seq: u64,
+    link_epoch: u64,
     had_remote_links: bool,
     cursor_visible: bool,
 }
@@ -694,6 +759,9 @@ impl RenderThreadPresenter {
         let height = writer.height();
         let auto_ui_height = writer.auto_ui_height();
         let cursor_visible = writer.cursor_visible();
+        let pool = writer.pool().clone();
+        let links = writer.links().clone();
+        let had_remote_links = !links.is_empty();
         let shared = Arc::new(RenderThreadShared::default());
         shared
             .scroll_region_active
@@ -702,23 +770,49 @@ impl RenderThreadPresenter {
         Ok(Self {
             thread: Some(thread),
             shared,
+            latched_error: Mutex::new(None),
             capabilities,
             screen_mode,
             width,
             height,
             auto_ui_height,
-            pool: GraphemePool::new(),
-            links: LinkRegistry::new(),
-            last_presented: None,
-            had_remote_links: false,
+            pool,
+            links,
+            in_flight: VecDeque::new(),
+            next_present_seq: 1,
+            link_epoch: 0,
+            had_remote_links,
             cursor_visible,
         })
     }
 
+    fn latch_error(&self, err: &io::Error) {
+        if let Ok(mut guard) = self.latched_error.lock()
+            && guard.is_none()
+        {
+            *guard = Some((err.kind(), err.to_string()));
+        }
+    }
+
+    fn take_latched_error(&self) -> Option<io::Error> {
+        self.latched_error
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(k, msg)| io::Error::new(*k, msg.clone())))
+    }
+
     /// Poll for an asynchronous I/O error reported by the background render thread.
+    ///
+    /// Once an error is observed, it stays latched so fire-and-forget methods
+    /// cannot silently consume and discard the underlying [`io::Error`].
     #[must_use]
     pub fn check_error(&self) -> Option<io::Error> {
-        self.thread.as_ref().and_then(RenderThread::check_error)
+        if let Some(err) = self.take_latched_error() {
+            return Some(err);
+        }
+        let err = self.thread.as_ref().and_then(RenderThread::check_error)?;
+        self.latch_error(&err);
+        Some(err)
     }
 
     fn send_msg(&mut self, msg: OutMsg) -> io::Result<()> {
@@ -732,7 +826,7 @@ impl RenderThreadPresenter {
             ));
         };
         if thread.send(msg).is_err() {
-            if let Some(err) = thread.check_error() {
+            if let Some(err) = self.check_error() {
                 return Err(err);
             }
             return Err(io::Error::new(
@@ -743,6 +837,41 @@ impl RenderThreadPresenter {
         Ok(())
     }
 
+    fn send_best_effort(&mut self, msg: OutMsg) {
+        if self.take_latched_error().is_some() {
+            return;
+        }
+        if let Some(ref thread) = self.thread {
+            let _ = thread.send(msg);
+        }
+    }
+
+    fn prune_in_flight(&mut self) {
+        let acked = self.shared.presented_seq.load(Ordering::Acquire);
+        if acked == 0 {
+            return;
+        }
+        while let Some(front) = self.in_flight.front() {
+            if front.seq < acked {
+                self.in_flight.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_in_flight(&mut self, buffer: Buffer) -> u64 {
+        self.prune_in_flight();
+        let seq = self.next_present_seq;
+        self.next_present_seq = self.next_present_seq.wrapping_add(1).max(1);
+        self.in_flight.push_back(InFlightFrame {
+            seq,
+            link_epoch: self.link_epoch,
+            buffer,
+        });
+        seq
+    }
+
     fn send_sync(
         &mut self,
         make_msg: impl FnOnce(mpsc::SyncSender<io::Result<()>>) -> OutMsg,
@@ -750,7 +879,12 @@ impl RenderThreadPresenter {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send_msg(make_msg(tx))?;
         match rx.recv_timeout(RENDER_THREAD_SYNC_TIMEOUT) {
-            Ok(result) => result,
+            Ok(result) => {
+                if let Err(ref err) = result {
+                    self.latch_error(err);
+                }
+                result
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "timed out waiting for render thread acknowledgement",
@@ -826,8 +960,9 @@ impl BackendPresenter for RenderThreadPresenter {
         let links = self.take_links_payload();
         let cursor_visible = self.cursor_visible;
         let cloned = buf.clone();
-        self.last_presented = Some(cloned.clone());
+        let seq = self.record_in_flight(cloned.clone());
         self.send_msg(OutMsg::RenderFrame {
+            seq,
             buffer: Box::new(cloned),
             pool,
             links,
@@ -846,8 +981,9 @@ impl BackendPresenter for RenderThreadPresenter {
         self.cursor_visible = cursor_visible;
         let pool = (!self.pool.is_empty()).then(|| Box::new(self.pool.clone()));
         let links = self.take_links_payload();
-        self.last_presented = Some(buf.clone());
+        let seq = self.record_in_flight(buf.clone());
         self.send_msg(OutMsg::RenderFrame {
+            seq,
             buffer: Box::new(buf),
             pool,
             links,
@@ -858,15 +994,13 @@ impl BackendPresenter for RenderThreadPresenter {
     }
 
     fn gc(&mut self) {
-        if let Some(ref prev) = self.last_presented {
-            self.pool.gc(&[prev]);
-        } else {
-            self.pool.gc(&[]);
-        }
+        self.prune_in_flight();
+        let roots: Vec<&Buffer> = self.in_flight.iter().map(|entry| &entry.buffer).collect();
+        self.pool.gc(&roots);
     }
 
     fn notify_resize(&mut self, cols: u16, rows: u16) {
-        let _ = self.send_msg(OutMsg::NotifyResize { w: cols, h: rows });
+        self.send_best_effort(OutMsg::NotifyResize { w: cols, h: rows });
     }
 
     fn scroll_region_active(&self) -> bool {
@@ -877,8 +1011,7 @@ impl BackendPresenter for RenderThreadPresenter {
         self.width = cols;
         self.height = rows;
         self.auto_ui_height = None;
-        self.last_presented = None;
-        let _ = self.send_msg(OutMsg::Resize { w: cols, h: rows });
+        self.send_best_effort(OutMsg::Resize { w: cols, h: rows });
     }
 
     fn screen_mode(&self) -> ScreenMode {
@@ -888,14 +1021,13 @@ impl BackendPresenter for RenderThreadPresenter {
     fn set_screen_mode(&mut self, mode: ScreenMode) {
         if self.screen_mode != mode {
             self.auto_ui_height = None;
-            self.last_presented = None;
         }
         self.screen_mode = mode;
-        let _ = self.send_msg(OutMsg::SetMode(mode));
+        self.send_best_effort(OutMsg::SetMode(mode));
     }
 
     fn set_evidence_writer(&mut self, w: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
-        let _ = self.send_msg(OutMsg::SetEvidenceWriter(w.map(EvidenceCallback)));
+        self.send_best_effort(OutMsg::SetEvidenceWriter(w.map(EvidenceCallback)));
     }
 
     fn last_diff_strategy(&self) -> Option<DiffStrategy> {
@@ -911,7 +1043,7 @@ impl BackendPresenter for RenderThreadPresenter {
             .telemetry
             .lock()
             .ok()
-            .and_then(|g| g.last_diff_elapsed)
+            .and_then(|g| g.last_present_timings.map(|t| Duration::from_micros(t.diff_us)))
     }
 
     fn begin_shutdown(&mut self) -> Result<(), Self::Error> {
@@ -930,17 +1062,26 @@ impl BackendPresenter for RenderThreadPresenter {
         self.send_sync(OutMsg::Flush)
     }
 
+    fn auto_flushes_logs(&self) -> bool {
+        true
+    }
+
     fn suspend(&mut self) -> Result<(), Self::Error> {
-        self.last_presented = None;
-        self.send_sync(OutMsg::Suspend)
+        let res = self.send_sync(OutMsg::Suspend);
+        self.in_flight.clear();
+        res
     }
 
     fn begin_link_frame(&mut self) {
-        if let Some(ref prev) = self.last_presented {
-            self.links.begin_frame(&[prev]);
-        } else {
-            self.links.begin_frame(&[]);
-        }
+        self.prune_in_flight();
+        let epoch = self.link_epoch;
+        let roots: Vec<&Buffer> = self
+            .in_flight
+            .iter()
+            .filter(|entry| entry.link_epoch == epoch)
+            .map(|entry| &entry.buffer)
+            .collect();
+        self.links.begin_frame(&roots);
     }
 
     fn pool_and_links_mut(&mut self) -> (&mut GraphemePool, &mut LinkRegistry) {
@@ -957,8 +1098,7 @@ impl BackendPresenter for RenderThreadPresenter {
                 min_height,
                 max_height,
             } => {
-                let min = min_height.min(max_height);
-                let max = min_height.max(max_height);
+                let (min, max) = sanitize_auto_bounds(min_height, max_height);
                 Some((min.min(self.height), max.min(self.height)))
             }
             _ => None,
@@ -980,10 +1120,9 @@ impl BackendPresenter for RenderThreadPresenter {
                 min_height,
                 max_height,
             } => {
-                let raw_min = min_height.min(max_height);
-                let raw_max = min_height.max(max_height);
-                let max = raw_max.min(self.height);
-                let min = raw_min.min(max);
+                let (min, max) = sanitize_auto_bounds(min_height, max_height);
+                let max = max.min(self.height);
+                let min = min.min(max);
                 if let Some(current) = self.auto_ui_height {
                     current.clamp(min, max).min(self.height).max(min)
                 } else {
@@ -997,13 +1136,13 @@ impl BackendPresenter for RenderThreadPresenter {
         if let Some((min, max)) = self.inline_auto_bounds() {
             let clamped = height.clamp(min, max);
             self.auto_ui_height = Some(clamped);
-            let _ = self.send_msg(OutMsg::SetAutoUiHeight(Some(clamped)));
+            self.send_best_effort(OutMsg::SetAutoUiHeight(Some(clamped)));
         }
     }
 
     fn clear_auto_ui_height(&mut self) {
         self.auto_ui_height = None;
-        let _ = self.send_msg(OutMsg::SetAutoUiHeight(None));
+        self.send_best_effort(OutMsg::SetAutoUiHeight(None));
     }
 
     fn take_last_present_timings(&mut self) -> Option<PresentTimings> {
@@ -1023,6 +1162,8 @@ impl BackendPresenter for RenderThreadPresenter {
         selection: ClipboardSelection,
         data: &[u8],
     ) -> Result<(), Self::Error> {
+        ftui_core::osc52::encode_set(selection, data)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         self.send_msg(OutMsg::Osc52Set {
             selection,
             data: data.to_vec(),
@@ -1030,16 +1171,23 @@ impl BackendPresenter for RenderThreadPresenter {
     }
 
     fn write_osc52_query(&mut self, selection: ClipboardSelection) -> Result<(), Self::Error> {
+        ftui_core::osc52::encode_query(selection)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         self.send_msg(OutMsg::Osc52Query(selection))
     }
 
     fn set_timing_enabled(&mut self, enabled: bool) {
-        let _ = self.send_msg(OutMsg::SetTimingEnabled(enabled));
+        if !enabled && let Ok(mut guard) = self.shared.telemetry.lock() {
+            guard.last_present_timings = None;
+        }
+        self.send_best_effort(OutMsg::SetTimingEnabled(enabled));
     }
 
     fn set_hyperlink_limit(&mut self, limit: usize) {
         self.links = LinkRegistry::with_frame_limit(limit);
-        self.last_presented = None;
+        self.had_remote_links = false;
+        self.link_epoch = self.link_epoch.wrapping_add(1);
+        self.send_best_effort(OutMsg::SetHyperlinkLimit(limit));
     }
 }
 
@@ -1752,5 +1900,275 @@ mod tests {
             output.contains("👨‍👩‍👧‍👦"),
             "missing grapheme cluster synced to render thread: {output:?}"
         );
+    }
+
+    #[test]
+    fn coalescing_and_resize_preserve_one_shot_link_clear() {
+        let (mut writer, _tw) = test_writer();
+        writer.set_size(20, 12);
+        let id = writer.links_mut().register("https://stale.example");
+        assert!(writer.links().get(id).is_some());
+
+        let (err_tx, _err_rx) = mpsc::sync_channel(4);
+        let mut logs = Vec::new();
+        let mut latest_render = None;
+        let mut shutdown = false;
+        let mut io_failed = false;
+
+        // Frame 1 carries one-shot empty LinkRegistry to clear stale remote links.
+        process_msg(
+            OutMsg::RenderFrame {
+                seq: 1,
+                buffer: Box::new(Buffer::new(20, 5)),
+                pool: None,
+                links: Some(Box::new(LinkRegistry::new())),
+                cursor: None,
+                cursor_visible: true,
+                full_repaint: false,
+            },
+            &mut logs,
+            &mut latest_render,
+            &mut writer,
+            &mut shutdown,
+            &err_tx,
+            &mut io_failed,
+        );
+        // Frame 2 coalesces in the same batch with links=None — must NOT drop Frame 1's clear!
+        process_msg(
+            OutMsg::RenderFrame {
+                seq: 2,
+                buffer: Box::new(Buffer::new(20, 5)),
+                pool: None,
+                links: None,
+                cursor: None,
+                cursor_visible: true,
+                full_repaint: false,
+            },
+            &mut logs,
+            &mut latest_render,
+            &mut writer,
+            &mut shutdown,
+            &err_tx,
+            &mut io_failed,
+        );
+        assert!(
+            latest_render.as_ref().is_some_and(|p| p.links.is_some()),
+            "coalesced frame must preserve earlier one-shot link update"
+        );
+        // Resize discards the mismatched pending frame but must still apply its pending link clear.
+        process_msg(
+            OutMsg::Resize { w: 24, h: 12 },
+            &mut logs,
+            &mut latest_render,
+            &mut writer,
+            &mut shutdown,
+            &err_tx,
+            &mut io_failed,
+        );
+        assert!(latest_render.is_none());
+        assert!(
+            writer.links().is_empty(),
+            "discarding pending frame on resize must still apply pending link clear"
+        );
+    }
+
+    #[test]
+    fn managed_links_do_not_alias_across_coalesced_in_flight_frames() {
+        let mut caps = TerminalCapabilities::basic();
+        caps.osc8_hyperlinks = true;
+        let tw = TestWriter::new();
+        let mut writer = TerminalWriter::new(
+            tw.clone(),
+            ScreenMode::AltScreen,
+            crate::terminal_writer::UiAnchor::Bottom,
+            caps,
+        );
+        writer.set_size(10, 4);
+        writer.set_hyperlink_limit(4);
+
+        let mut presenter = RenderThreadPresenter::start(writer).expect("start presenter");
+        // Frame 0: link A at (0,0)
+        presenter.begin_link_frame();
+        let id_a = presenter.pool_and_links_mut().1.register("https://a.test");
+        let mut f0 = Buffer::new(10, 4);
+        f0.set(0, 0, Cell::from_char('X').with_attrs(ftui_render::cell::CellAttrs::new(
+            ftui_render::cell::StyleFlags::empty(),
+            id_a,
+        )));
+        presenter.present_ui_owned(f0, None, true).expect("f0");
+
+        // Enqueue Frame 1 (no links) without waiting for Frame 0 ACK:
+        presenter.begin_link_frame();
+        let f1 = Buffer::new(10, 4);
+        presenter.present_ui_owned(f1, None, true).expect("f1");
+
+        // Now Frame 2 registers link B while Frame 0 may still be the displayed baseline:
+        // ID `id_a` MUST remain protected so link B cannot alias `id_a`.
+        presenter.begin_link_frame();
+        let id_b = presenter.pool_and_links_mut().1.register("https://b.test");
+        assert_ne!(
+            id_a, id_b,
+            "in-flight frame protection must prevent link ID aliasing"
+        );
+        let mut f2 = Buffer::new(10, 4);
+        f2.set(0, 0, Cell::from_char('X').with_attrs(ftui_render::cell::CellAttrs::new(
+            ftui_render::cell::StyleFlags::empty(),
+            id_b,
+        )));
+        presenter.present_ui_owned(f2, None, true).expect("f2");
+        presenter.begin_shutdown().expect("shutdown");
+
+        let out = String::from_utf8_lossy(&tw.output()).into_owned();
+        assert!(
+            out.contains("https://b.test"),
+            "coalesced frame with new URL must emit https://b.test, got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn set_auto_ui_height_flushes_logs_and_matches_sanitize_auto_bounds() {
+        let tw = TestWriter::new();
+        let mut writer = TerminalWriter::new(
+            tw.clone(),
+            ScreenMode::InlineAuto {
+                min_height: 0,
+                max_height: 0,
+            },
+            crate::terminal_writer::UiAnchor::Bottom,
+            TerminalCapabilities::basic(),
+        );
+        writer.set_size(20, 6);
+        let mut presenter = RenderThreadPresenter::start(writer).expect("start");
+        // TerminalWriter::sanitize_auto_bounds clamps (0, 0) -> (1, 1).
+        assert_eq!(presenter.inline_auto_bounds(), Some((1, 1)));
+        assert_eq!(presenter.render_height_hint(), 1);
+        presenter.set_screen_mode(ScreenMode::InlineAuto {
+            min_height: 5,
+            max_height: 3,
+        });
+        assert_eq!(presenter.inline_auto_bounds(), Some((5, 5)));
+        assert_eq!(presenter.render_height_hint(), 5);
+        presenter.begin_shutdown().expect("shutdown");
+
+        // Verify SetAutoUiHeight flushes queued logs BEFORE expanding to full height.
+        let tw2 = TestWriter::new();
+        let mut writer2 = TerminalWriter::new(
+            tw2.clone(),
+            ScreenMode::InlineAuto {
+                min_height: 2,
+                max_height: 6,
+            },
+            crate::terminal_writer::UiAnchor::Bottom,
+            TerminalCapabilities::basic(),
+        );
+        writer2.set_size(20, 6);
+        writer2.set_auto_ui_height(2);
+        let (err_tx, _err_rx) = mpsc::sync_channel(4);
+        let mut logs = Vec::new();
+        let mut latest_render = None;
+        let mut shutdown = false;
+        let mut io_failed = false;
+
+        process_msg(
+            OutMsg::Log {
+                bytes: b"before-expand\n".to_vec(),
+                mode: SanitizeMode::Strip,
+            },
+            &mut logs,
+            &mut latest_render,
+            &mut writer2,
+            &mut shutdown,
+            &err_tx,
+            &mut io_failed,
+        );
+        process_msg(
+            OutMsg::SetAutoUiHeight(Some(6)),
+            &mut logs,
+            &mut latest_render,
+            &mut writer2,
+            &mut shutdown,
+            &err_tx,
+            &mut io_failed,
+        );
+        writer2.flush().expect("flush");
+        let out = String::from_utf8_lossy(&tw2.output()).into_owned();
+        assert!(
+            out.contains("before-expand"),
+            "SetAutoUiHeight must flush earlier logs before expanding to full height: {out:?}"
+        );
+    }
+
+    #[test]
+    fn osc52_oversized_returns_invalid_input_without_killing_render_thread() {
+        let mut caps = TerminalCapabilities::basic();
+        caps.osc52_clipboard = true;
+        let tw = TestWriter::new();
+        let mut writer = TerminalWriter::new(
+            tw.clone(),
+            ScreenMode::AltScreen,
+            crate::terminal_writer::UiAnchor::Bottom,
+            caps,
+        );
+        writer.set_size(20, 5);
+        let mut presenter = RenderThreadPresenter::start(writer).expect("start");
+
+        let oversized = vec![b'A'; ftui_core::osc52::MAX_CLIPBOARD_BYTES + 16];
+        let err = presenter
+            .write_osc52_set(ClipboardSelection::Clipboard, &oversized)
+            .expect_err("oversized OSC 52 payload must return InvalidInput");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(presenter.check_error().is_none());
+
+        // Subsequent frame must still succeed (render thread is alive).
+        let mut buf = Buffer::new(20, 5);
+        buf.set(0, 0, Cell::from_char('O'));
+        buf.set(1, 0, Cell::from_char('K'));
+        presenter.present_ui_owned(buf, None, true).expect("present");
+        presenter.begin_shutdown().expect("shutdown");
+        assert!(String::from_utf8_lossy(&tw.output()).contains("OK"));
+    }
+
+    #[test]
+    fn best_effort_methods_do_not_discard_latched_render_thread_error() {
+        struct PermissionDeniedWriter;
+        impl Write for PermissionDeniedWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated terminal write failure",
+                ))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated terminal flush failure",
+                ))
+            }
+        }
+
+        let mut writer = TerminalWriter::new(
+            PermissionDeniedWriter,
+            ScreenMode::AltScreen,
+            crate::terminal_writer::UiAnchor::Bottom,
+            TerminalCapabilities::basic(),
+        );
+        writer.set_size(10, 4);
+        let mut presenter = RenderThreadPresenter::start(writer).expect("start");
+        let _ = presenter.present_ui_owned(Buffer::new(10, 4), None, true);
+        // Wait briefly for the render thread to hit PermissionDenied.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while presenter.check_error().is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Fire-and-forget calls must NOT erase the real PermissionDenied error.
+        presenter.resize(12, 5);
+        presenter.set_timing_enabled(false);
+        presenter.set_screen_mode(ScreenMode::AltScreen);
+
+        let err = presenter
+            .present_ui_owned(Buffer::new(12, 5), None, true)
+            .expect_err("latched PermissionDenied must surface");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
