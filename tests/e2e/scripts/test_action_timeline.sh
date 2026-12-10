@@ -174,11 +174,12 @@ DEMO_BIN="$(ensure_demo_bin || true)"
 if [[ -z "$DEMO_BIN" ]]; then
     LOG_FILE="$E2E_LOG_DIR/action_timeline_missing.log"
     for t in timeline_initial timeline_navigate_down timeline_filter_toggle timeline_vim_nav timeline_details_toggle timeline_follow_toggle; do
-        log_test_skip "$t" "ftui-demo-showcase binary missing"
-        record_result "$t" "skipped" 0 "$LOG_FILE" "binary missing"
-        jsonl_log "{\"run_id\":\"$RUN_ID\",\"case\":\"$t\",\"status\":\"skipped\",\"reason\":\"binary missing\"}"
+        log_test_fail "$t" "ftui-demo-showcase binary missing"
+        record_result "$t" "failed" 0 "$LOG_FILE" "binary missing"
+        jsonl_log "{\"run_id\":\"$RUN_ID\",\"case\":\"$t\",\"status\":\"failed\",\"reason\":\"binary missing\"}"
     done
-    exit 0
+    echo "ERROR: ftui-demo-showcase binary missing (refusing vacuous exit 0)" >&2
+    exit 2
 fi
 
 # Control bytes
@@ -468,7 +469,7 @@ if [[ "${E2E_BENCHMARK:-}" == "1" ]]; then
             --runs 10 \
             --export-json "$BENCH_RESULTS" \
             --export-markdown "$E2E_RESULTS_DIR/action_timeline_bench.md" \
-            "FTUI_HARNESS_VIEW=action_timeline FTUI_DEMO_EXIT_AFTER_MS=200 $DEMO_BIN" \
+            "FTUI_DEMO_SCREEN=22 FTUI_DEMO_EXIT_AFTER_MS=200 $DEMO_BIN" \
             2>&1 | tee "$E2E_LOG_DIR/hyperfine.log" || true
 
         # Log benchmark results to JSONL

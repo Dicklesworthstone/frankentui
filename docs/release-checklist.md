@@ -31,7 +31,10 @@ This checklist mirrors the fail-closed preflight gate in [`scripts/release_prefl
 4. **Run the Fail-Closed Release Preflight Gate:**
    ```bash
    bash scripts/release_preflight_test.sh
-   bash scripts/release_preflight.sh vX.Y.Z --strict --out /tmp/preflight_vX_Y_Z.jsonl
+   bash scripts/release_preflight.sh vX.Y.Z --strict \
+     --dsr-receipt /path/to/dsr_quality_receipt.json \
+     --verify-package \
+     --out /tmp/preflight_vX_Y_Z.jsonl
    ```
 5. **Commit, Tag, and Sync Branches:**
    ```bash
@@ -55,13 +58,13 @@ Every run emits one JSONL line per check (`{"check":"...","status":"pass|fail|pe
 | `getting_started` | `docs/getting-started.md` references `X.Y.Z` and contains no stale claim that only a 3-crate subset is published. | `bd-g00-root-epic-ewths.38.3` |
 | `changelog_entry` | `CHANGELOG.md` has both a `## [vX.Y.Z]` section heading and a `\| [vX.Y.Z]` row in `## Version Timeline`. | `bd-g00-root-epic-ewths.10.1` |
 | `git_tag_on_main` | Tag `vX.Y.Z` (if already created) or `HEAD` is an ancestor of `origin/main` (`main`). | `bd-g00-root-epic-ewths.10.1` |
-| `ci_green_on_commit` | `.config/dsr-quality.yaml` defines the required DSR quality tools (`frankentui-truth-gates`, `frankentui-full-gates`, `frankentui-fuzz-campaign`) and `scripts/release_publish_crates.sh` is executable. | `bd-g00-root-epic-ewths.6.23` |
-| `claims_ledger` | `scripts/check_readme_claims.py` passes `--schema-check`, `--proof-refs`, and `--experimental-check`. | `bd-g00-root-epic-ewths.5.3` |
+| `ci_green_on_commit` | `.config/dsr-quality.yaml` defines the required DSR quality tools (`frankentui-truth-gates`, `frankentui-full-gates`, `frankentui-fuzz-campaign`), `scripts/release_publish_crates.sh` is executable, and `--dsr-receipt` / `PREFLIGHT_DSR_RECEIPT` verifies a passing DSR receipt bound to `HEAD` (fails closed under `--strict`). | `bd-hv1k5.5` |
+| `claims_ledger` | `scripts/check_readme_claims.py` passes `--schema-check`, `--proof-refs`, `--experimental-check`, and full `--check`. | `bd-hv1k5.5` |
 | `compat_matrix` | `docs/compat-matrix.md` exists and has zero failing terminal identity rows. | `bd-g00-root-epic-ewths.22.5` |
 | `consumer_smoke` | `scripts/consumer_smoke_e2e.sh --selftest` passes its isolated consumer smoke harness checks. | `bd-g00-root-epic-ewths.10.3` |
-| `perf_gate` | `scripts/check_baseline_benches.py` and `tests/baseline.json` pass benchmark-ID and schema validation. | `bd-g00-root-epic-ewths.9.3` |
+| `perf_gate` | `scripts/check_baseline_benches.py`, `scripts/render_perf_readme.py --check`, and retained `docs/perf/regression_report_*.jsonl` verify zero unresolved IDs and zero failing performance rows. | `bd-hv1k5.5` |
 | `cratesio_state` | Queries crates.io (or `FTUI_PREFLIGHT_CRATESIO_FIXTURE`): `0/17` crates at `X.Y.Z` is ready for fresh publish; `17/17` is recorded as idempotent re-run; `1..16/17` fails closed as partial publication requiring resume investigation. | `bd-g00-root-epic-ewths.6.21` |
-| `publish_dry_run` | Resolves the 17-crate topological DAG (`ftui-i18n` through `ftui`) matching `scripts/release_publish_crates.sh`. | `bd-g00-root-epic-ewths.6.21` |
+| `publish_dry_run` | Resolves the 17-crate topological DAG (`ftui-i18n` through `ftui`) matching `scripts/release_publish_crates.sh` and runs `cargo package --locked --no-verify` under `--verify-package`. | `bd-hv1k5.5` |
 
 ### When a Check Emits `pending:<slug>`
 

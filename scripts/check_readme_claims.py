@@ -13,7 +13,9 @@ import difflib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tomllib
 
 
 COLUMNS = ('id', 'claim', 'location', 'kind', 'decision', 'owner', 'proof',
@@ -333,22 +335,32 @@ def find_consumers(modules, sources):
 
 
 TEST_FN_RE = re.compile(r'\bfn\s+([a-z_][a-z0-9_]*)\s*[(<]')
+TEST_ATTR_RE = re.compile(r'#\[(?:[\w:]+::)?test(?:\s*\(|])')
+IGNORE_ATTR_RE = re.compile(r'#\[\s*ignore\b')
+
+WHITELISTED_CMD_ARGV = {
+    'python3 scripts/repo_facts.py --check': [sys.executable, '-B', 'scripts/repo_facts.py', '--check'],
+    'python3 scripts/check_workflows.py': [sys.executable, '-B', 'scripts/check_workflows.py'],
+    'python3 scripts/render_todo_bead_map.py --check': [sys.executable, '-B', 'scripts/render_todo_bead_map.py', '--check'],
+    'python3 scripts/render_perf_readme.py --check': [sys.executable, '-B', 'scripts/render_perf_readme.py', '--check'],
+    'python3 scripts/check_baseline_benches.py': [sys.executable, '-B', 'scripts/check_baseline_benches.py'],
+    'python3 scripts/check_env_docs.py': [sys.executable, '-B', 'scripts/check_env_docs.py'],
+    'python3 scripts/doctor_frankentui_validate_jsonl.py --self-test': [
+        sys.executable, '-B', 'scripts/doctor_frankentui_validate_jsonl.py', '--self-test',
+    ],
+    'node --test crates/ftui-showcase-wasm/sdk/showcase-host.test.mjs': [
+        'node', '--test', 'crates/ftui-showcase-wasm/sdk/showcase-host.test.mjs',
+    ],
+}
+SELF_CMD_PROOFS = {
+    'python3 scripts/check_readme_claims.py --check',
+    'python3 scripts/check_readme_claims.py --experimental-check',
+}
 
 
 def collect_test_fn_names(crates_dir):
-    """Map each `fn name` under crates/ to the (crate, file stem) pairs defining it.
-
-    Bare names are not enough to police a proof: `default_config_values` is
-    defined in five different modules (gesture, hover_stabilizer, key_sequence,
-    pty_capture, voi_sampling), so a proof naming the wrong one would pass a
-    name-only check. Recording crate and file stem lets `check_proof_refs`
-    verify as much of `test:<crate>::<module>::<name>` as is unambiguous.
-
-    Inline `#[cfg(test)] mod tests` means a proof's middle segment is usually
-    the *file* stem rather than a real module path, which is why the stem is
-    what gets matched.
-    """
-    index: dict[str, set[tuple[str, str]]] = {}
+    """Map each `fn name` under crates/ to (crate, stem, is_test_attr, is_ignored) tuples."""
+    index: dict[str, set[tuple[str, str, bool, bool]]] = {}
     for source in crates_dir.glob('*/**/*.rs'):
         try:
             text = source.read_text(encoding='utf-8', errors='replace')
@@ -358,41 +370,41 @@ def collect_test_fn_names(crates_dir):
             crate = source.relative_to(crates_dir).parts[0]
         except ValueError:  # pragma: no cover - source is always under crates/
             continue
-        for name in TEST_FN_RE.findall(text):
-            index.setdefault(name, set()).add((crate, source.stem))
+        lines = text.splitlines()
+        in_proptest = False
+        brace_depth = 0
+        for idx, line in enumerate(lines):
+            if 'proptest!' in line:
+                in_proptest = True
+                brace_depth = line.count('{') - line.count('}')
+            elif in_proptest:
+                brace_depth += line.count('{') - line.count('}')
+                if brace_depth <= 0:
+                    in_proptest = False
+            match = TEST_FN_RE.search(line)
+            if not match:
+                continue
+            name = match.group(1)
+            window = '\n'.join(lines[max(0, idx - 12):idx])
+            is_test_attr = bool(TEST_ATTR_RE.search(window)) or in_proptest
+            is_ignored = bool(IGNORE_ATTR_RE.search(window))
+            index.setdefault(name, set()).add((crate, source.stem, is_test_attr, is_ignored))
     return index
 
 
 def check_proof_refs(rows, crates_dir, root):
     """Every `test:` and `path:` proof must point at something that exists.
 
-    This does **not** prove a claim -- it checks that the evidence cited is
-    real. On 2026-09-19 three rows cited test names that did not exist
-    (`history_records_on_enter`, `render_plasma_frame_deterministic`,
-    `russian_rules`), each a near-miss for a real test written from memory
-    rather than looked up. A fabricated proof is worse than the `bead:`
-    placeholder it replaced, because it reads as settled.
-
-    Exactly what is caught, so nobody over-trusts a green run:
-
-    1. a `test:` proof whose final segment names no `fn` anywhere in crates/;
-    2. one whose first segment names a real crate that does not define it;
-    3. one whose path segments name no file that defines it;
-    4. a `path:` proof pointing at a file that does not exist.
-
-    Not caught: a bogus *inner* module segment when a sibling segment is right
-    (`progress::indeterminate_tests::x` passes because `progress.rs` defines
-    `x`), and a real test that pins the wrong thing. Distinguishing a fake
-    inner module from a real one needs the module tree, and proofs legitimately
-    appear as `crate::file::name`, `crate::file::tests::name` and
-    `crate::dir::file::tests::name`.
+    For `proven` rows, `test:` must additionally resolve to a real `#[test]` (or
+    `proptest!`) function that is NOT marked `#[ignore]`.
     """
     errors = []
     index = collect_test_fn_names(crates_dir)
     if not index:
         return errors
-    crates = {crate for sites in index.values() for crate, _ in sites}
+    crates = {crate for sites in index.values() for crate, _, _, _ in sites}
     for row in rows:
+        is_proven = row.get('status') == 'proven'
         for proof in row['proof'].split('; '):
             kind, _, payload = proof.partition(':')
             if kind == 'test':
@@ -408,31 +420,39 @@ def check_proof_refs(rows, crates_dir, root):
                         f"cannot be run is worse than no proof."
                     )
                     continue
-                # Only police a crate segment that names a real crate, so a
-                # proof written as bare `test:some_name` stays acceptable.
                 crate = segments[0] if len(segments) > 1 else None
-                if crate in crates and not any(c == crate for c, _ in sites):
-                    found = ', '.join(sorted({c for c, _ in sites}))
+                if crate in crates and not any(c == crate for c, _, _, _ in sites):
+                    found = ', '.join(sorted({c for c, _, _, _ in sites}))
                     errors.append(
                         f"{row['id']}: cites `{payload}`, but `fn {name}` is not "
                         f"in {crate} -- it is in {found}."
                     )
                     continue
-                # Likewise the module path, when the name is ambiguous enough
-                # for the wrong one to matter. Any middle segment may be the
-                # file stem: proofs are written both as `crate::file::name` and
-                # as the true Rust path `crate::file::tests::name`, and a
-                # nested module adds `crate::dir::file::tests::name`. Requiring
-                # *some* middle segment to match the defining file accepts all
-                # three without pretending to resolve real module paths.
+                scoped = [s for s in sites if crate not in crates or s[0] == crate]
                 middle = set(segments[1:-1])
-                stems = {s for c, s in sites if crate not in crates or c == crate}
+                stems = {s[1] for s in scoped}
                 if middle and stems and not (middle & stems):
                     errors.append(
                         f"{row['id']}: cites `{payload}`, but `fn {name}` is "
                         f"defined in {', '.join(sorted(stems))}.rs, which none "
                         f"of its path segments name."
                     )
+                    continue
+                if middle:
+                    matched_sites = [s for s in scoped if s[1] in middle] or scoped
+                else:
+                    matched_sites = scoped
+                if is_proven:
+                    if not any(s[2] for s in matched_sites):
+                        errors.append(
+                            f"{row['id']}: cites `{payload}`, but `fn {name}` has no "
+                            f"`#[test]` / `proptest!` attribute (helper fn cannot prove a claim)."
+                        )
+                    elif not any(s[2] and not s[3] for s in matched_sites):
+                        errors.append(
+                            f"{row['id']}: cites `{payload}`, but `fn {name}` is marked "
+                            f"`#[ignore]` (ignored test cannot prove a claim)."
+                        )
             elif kind == 'path':
                 target = payload.strip()
                 if target and not (root / target).exists():
@@ -683,12 +703,127 @@ def check_owners(rows, bead_statuses):
     return errors
 
 
+def verify_whitelisted_cmd(payload, root, cache):
+    """Execute a whitelisted deterministic `cmd:` proof once per run."""
+    if payload in SELF_CMD_PROOFS:
+        return None
+    if payload in cache:
+        return cache[payload]
+    if payload == 'test "$(git rev-parse origin/main)" = "$(git rev-parse origin/master)"':
+        p1 = subprocess.run(
+            ['git', '-C', str(root), 'rev-parse', 'origin/main'],
+            capture_output=True, text=True, check=False,
+        )
+        p2 = subprocess.run(
+            ['git', '-C', str(root), 'rev-parse', 'origin/master'],
+            capture_output=True, text=True, check=False,
+        )
+        if p1.returncode != 0 or p2.returncode != 0:
+            err = f'git rev-parse origin/main|origin/master failed ({p1.returncode}/{p2.returncode})'
+        elif p1.stdout.strip() != p2.stdout.strip():
+            err = f'origin/main ({p1.stdout.strip()[:12]}) != origin/master ({p2.stdout.strip()[:12]})'
+        else:
+            err = None
+        cache[payload] = err
+        return err
+    argv = WHITELISTED_CMD_ARGV.get(payload)
+    if argv is None:
+        err = f'unwhitelisted cmd proof `{payload}` cannot be verified'
+        cache[payload] = err
+        return err
+    try:
+        proc = subprocess.run(
+            argv, cwd=str(root), capture_output=True, text=True, timeout=60, check=False,
+        )
+    except OSError as exc:
+        err = f'cmd `{payload}` failed to execute: {exc}'
+        cache[payload] = err
+        return err
+    if proc.returncode != 0:
+        tail = (proc.stderr.strip() or proc.stdout.strip() or f'exit {proc.returncode}').splitlines()[-1]
+        err = f'cmd `{payload}` exited {proc.returncode}: {tail}'
+    else:
+        err = None
+    cache[payload] = err
+    return err
+
+
+def verify_count_proof(payload, crates_dir, root):
+    """Deterministically evaluate structured `count:` proofs against the repository tree."""
+    if not crates_dir.exists() or not (root / 'Cargo.toml').is_file():
+        return None
+    if 'Widget/StatefulWidget impls' in payload:
+        m = re.search(r'>=\s*(\d+)', payload)
+        threshold = int(m.group(1)) if m else 80
+        stats = count_widgets(crates_dir)
+        actual = stats['workspace_impls']
+        if actual < threshold:
+            return f'count proof failed: workspace Widget/StatefulWidget impls={actual} < {threshold}'
+        return None
+    if 'forbid(unsafe_code)' in payload:
+        ws = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))['workspace']
+        members = ws.get('members', [])
+        unconditional = 0
+        cfg_not_test = 0
+        missing = []
+        for member in members:
+            crate_root = root / member
+            src_root = crate_root / 'src/lib.rs'
+            if not src_root.is_file():
+                src_root = crate_root / 'src/main.rs'
+            if not src_root.is_file():
+                missing.append(member)
+                continue
+            txt = src_root.read_text(encoding='utf-8', errors='replace')
+            if '#![forbid(unsafe_code)]' in txt:
+                unconditional += 1
+            elif '#![cfg_attr(not(test), forbid(unsafe_code))]' in txt:
+                cfg_not_test += 1
+            else:
+                missing.append(member)
+        if missing:
+            return f'count proof failed: crate roots missing forbid(unsafe_code): {missing}'
+        m_uncond = re.search(r'(\d+)\s+unconditional', payload)
+        if m_uncond and int(m_uncond.group(1)) != unconditional:
+            return (
+                f'count proof failed: expected {m_uncond.group(1)} unconditional '
+                f'forbid(unsafe_code), found {unconditional} (+ {cfg_not_test} cfg_attr(not(test)))'
+            )
+        if 'unconditional' not in payload and cfg_not_test > 0:
+            return (
+                f'count proof inaccurate: {cfg_not_test} crate(s) use '
+                f'cfg_attr(not(test), forbid(unsafe_code)), not unconditional #![forbid(unsafe_code)]'
+            )
+        return None
+    if 'publish=false' in payload:
+        ws = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))['workspace']
+        members = ws.get('members', [])
+        unpub = 0
+        for member in members:
+            manifest = tomllib.loads((root / member / 'Cargo.toml').read_text(encoding='utf-8'))
+            if manifest.get('package', {}).get('publish') is False:
+                unpub += 1
+        pub = len(members) - unpub
+        m = re.search(r'(\d+)\s+crates\s+minus\s+(\d+)\s+publish=false\s*=\s*(\d+)', payload)
+        if not m:
+            return f'count proof syntax unrecognized: `{payload}`'
+        exp_total, exp_unpub, exp_pub = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if (len(members), unpub, pub) != (exp_total, exp_unpub, exp_pub):
+            return (
+                f'count proof failed: expected ({exp_total}, {exp_unpub}, {exp_pub}), '
+                f'found ({len(members)}, {unpub}, {pub})'
+            )
+        return None
+    return f'unrecognized count proof `{payload}` cannot be verified deterministically'
+
+
 def check_all_proofs(rows, crates_dir, root, today=None):
-    """Run full proof verification (`test:`, `path:`, `ident:`, `manual:`, `bead:`)."""
+    """Run full proof verification (`test:`, `path:`, `ident:`, `cmd:`, `count:`, `manual:`, `bead:`)."""
     errors = list(check_proof_refs(rows, crates_dir, root))
     today = today or date.today()
 
-    # Collect searchable corpus for `ident:` proofs lazily on demand.
+    # Collect searchable corpus for `ident:` proofs strictly from production crates/**/*.rs
+    # (never README.md / AGENTS.md / docs/**/*.md, which allowed prose self-matching).
     ident_Needles = {
         proof.partition(':')[2].strip()
         for row in rows
@@ -696,15 +831,8 @@ def check_all_proofs(rows, crates_dir, root, today=None):
         if proof.startswith('ident:') and proof.partition(':')[2].strip()
     }
     found_idents = set()
-    if ident_Needles and root.exists():
-        search_files = list(crates_dir.glob('*/**/*.rs')) if crates_dir.exists() else []
-        for extra in ('README.md', 'AGENTS.md'):
-            candidate = root / extra
-            if candidate.exists():
-                search_files.append(candidate)
-        docs_dir = root / 'docs'
-        if docs_dir.exists():
-            search_files.extend(docs_dir.glob('**/*.md'))
+    if ident_Needles and crates_dir.exists():
+        search_files = list(crates_dir.glob('*/**/*.rs'))
         remaining = set(ident_Needles)
         for path in search_files:
             if not remaining:
@@ -717,6 +845,7 @@ def check_all_proofs(rows, crates_dir, root, today=None):
             found_idents.update(matched)
             remaining -= matched
 
+    cmd_cache = {}
     for row in rows:
         ident = row['id']
         status = row['status']
@@ -729,11 +858,19 @@ def check_all_proofs(rows, crates_dir, root, today=None):
         for proof in proofs:
             kind, _, payload = proof.partition(':')
             payload = payload.strip()
-            if kind == 'ident' and ident_Needles and root.exists():
+            if kind == 'ident' and ident_Needles and crates_dir.exists():
                 if payload not in found_idents:
                     errors.append(
-                        f'{ident}: cites `ident:{payload}`, which was not found in crates/ or docs.'
+                        f'{ident}: cites `ident:{payload}`, which was not found in crates/**/*.rs.'
                     )
+            elif kind == 'cmd' and status == 'proven' and root.exists():
+                cmd_err = verify_whitelisted_cmd(payload, root, cmd_cache)
+                if cmd_err:
+                    errors.append(f'{ident}: {cmd_err}')
+            elif kind == 'count' and status == 'proven' and root.exists():
+                count_err = verify_count_proof(payload, crates_dir, root)
+                if count_err:
+                    errors.append(f'{ident}: {count_err}')
             elif kind == 'manual':
                 day_str, _, _ = payload.partition(':')
                 if iso_date(day_str) and status == 'proven' and not non_manual_kinds:

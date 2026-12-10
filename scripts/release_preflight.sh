@@ -44,6 +44,8 @@ out_path = None
 root = default_root
 strict = False
 diagnostic_pending = False
+dsr_receipt_arg = os.environ.get("PREFLIGHT_DSR_RECEIPT")
+verify_package = os.environ.get("PREFLIGHT_VERIFY_PACKAGE") == "1"
 
 i = 1
 while i < len(args):
@@ -65,6 +67,18 @@ while i < len(args):
         i += 2
     elif arg.startswith("--root="):
         root = Path(arg.split("=", 1)[1]).resolve()
+        i += 1
+    elif arg == "--dsr-receipt":
+        if i + 1 >= len(args):
+            sys.stderr.write("ERROR: --dsr-receipt requires a file path\n")
+            sys.exit(2)
+        dsr_receipt_arg = args[i + 1]
+        i += 2
+    elif arg.startswith("--dsr-receipt="):
+        dsr_receipt_arg = arg.split("=", 1)[1]
+        i += 1
+    elif arg == "--verify-package":
+        verify_package = True
         i += 1
     elif arg == "--strict":
         strict = True
@@ -357,7 +371,7 @@ except Exception as exc:
     record("git_tag_on_main", "fail", f"git ancestry check failed: {exc}", t0)
 
 # ---------------------------------------------------------------------------
-# 8. ci_green_on_commit (DSR native verification contract)
+# 8. ci_green_on_commit (DSR native verification contract + receipt bound to HEAD)
 # ---------------------------------------------------------------------------
 t0 = time.monotonic()
 dsr_cfg = root / ".config/dsr-quality.yaml"
@@ -383,14 +397,64 @@ elif dsr_cfg.is_file() and pub_script.is_file() and os.access(pub_script, os.X_O
                 t0,
             )
         else:
-            record(
-                "ci_green_on_commit",
-                "pass",
-                "DSR quality tools (truth-gates, full-gates, fuzz-campaign) and release_publish_crates.sh configured",
-                t0,
+            head_sha_proc = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            head_sha = head_sha_proc.stdout.strip() if head_sha_proc.returncode == 0 else ""
+            receipt_path = Path(dsr_receipt_arg).resolve() if dsr_receipt_arg else None
+            if receipt_path is None:
+                record(
+                    "ci_green_on_commit",
+                    "fail" if strict else "pending:dsr-receipt",
+                    "missing DSR verification receipt on HEAD (pass --dsr-receipt PATH or PREFLIGHT_DSR_RECEIPT)",
+                    t0,
+                )
+            elif not receipt_path.is_file():
+                record(
+                    "ci_green_on_commit",
+                    "fail",
+                    f"DSR receipt file not found: {receipt_path}",
+                    t0,
+                )
+            else:
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                receipt_sha = str(
+                    receipt.get("git_sha")
+                    or receipt.get("git_commit")
+                    or receipt.get("commit")
+                    or ""
+                ).strip()
+                receipt_status = str(receipt.get("status") or receipt.get("verdict") or "").strip().lower()
+                receipt_passed = receipt_status in ("pass", "passed", "ok", "green") or receipt.get("passed") is True
+                if not receipt_sha or not head_sha or not (
+                    receipt_sha == head_sha
+                    or (len(receipt_sha) >= 7 and head_sha.startswith(receipt_sha))
+                ):
+                    record(
+                        "ci_green_on_commit",
+                        "fail",
+                        f"DSR receipt commit mismatch: receipt={receipt_sha or '<missing>'} vs HEAD={head_sha or '<unknown>'}",
+                        t0,
+                    )
+                elif not receipt_passed:
+                    record(
+                        "ci_green_on_commit",
+                        "fail",
+                        f"DSR receipt status is not passing: {receipt_status or receipt.get('passed')!r}",
+                        t0,
+                    )
+                else:
+                    record(
+                        "ci_green_on_commit",
+                        "pass",
+                        f"DSR quality receipt verified for HEAD {head_sha[:12]} ({receipt_path.name})",
+                        t0,
+                    )
     except Exception as exc:
-        record("ci_green_on_commit", "fail", f"failed to inspect .config/dsr-quality.yaml: {exc}", t0)
+        record("ci_green_on_commit", "fail", f"failed to inspect DSR config/receipt: {exc}", t0)
 else:
     record(
         "ci_green_on_commit",
@@ -408,7 +472,7 @@ if not claims_script.is_file():
     record("claims_ledger", "pending:g06-impl", "scripts/check_readme_claims.py not present", t0)
 else:
     claims_failed = None
-    for flag in ("--schema-check", "--proof-refs", "--experimental-check"):
+    for flag in ("--schema-check", "--proof-refs", "--experimental-check", "--check"):
         proc = subprocess.run(
             [sys.executable, "-B", str(claims_script), flag],
             cwd=str(root),
@@ -420,7 +484,7 @@ else:
             claims_failed = (proc.stderr.strip() or proc.stdout.strip() or f"check_readme_claims.py {flag} failed").splitlines()[-1]
             break
     if claims_failed is None:
-        record("claims_ledger", "pass", "check_readme_claims.py schema, proof-refs, and experimental checks green", t0)
+        record("claims_ledger", "pass", "check_readme_claims.py schema, proof-refs, experimental, and full --check green", t0)
     else:
         record("claims_ledger", "fail", claims_failed, t0)
 
@@ -472,9 +536,11 @@ else:
 t0 = time.monotonic()
 bench_check = root / "scripts/check_baseline_benches.py"
 baseline_json = root / "tests/baseline.json"
+render_perf_script = root / "scripts/render_perf_readme.py"
 if not bench_check.is_file() or not baseline_json.is_file():
     record("perf_gate", "pending:g25-impl", "scripts/check_baseline_benches.py or tests/baseline.json not present", t0)
 else:
+    perf_errors = []
     proc = subprocess.run(
         [sys.executable, "-B", str(bench_check)],
         cwd=str(root),
@@ -482,11 +548,47 @@ else:
         text=True,
         check=False,
     )
-    if proc.returncode == 0:
-        record("perf_gate", "pass", "check_baseline_benches.py and tests/baseline.json verified", t0)
+    if proc.returncode != 0:
+        perf_errors.append(
+            (proc.stderr.strip() or proc.stdout.strip() or "check_baseline_benches.py failed").splitlines()[-1]
+        )
+    if render_perf_script.is_file():
+        rproc = subprocess.run(
+            [sys.executable, "-B", str(render_perf_script), "--check"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if rproc.returncode != 0:
+            perf_errors.append(
+                (rproc.stderr.strip() or rproc.stdout.strip() or "render_perf_readme.py --check failed").splitlines()[-1]
+            )
+    perf_dir = root / "docs/perf"
+    if perf_dir.is_dir():
+        for report in sorted(perf_dir.glob("regression_report_*.jsonl")):
+            for line_no, raw in enumerate(report.read_text(encoding="utf-8").splitlines(), 1):
+                if not raw.strip():
+                    continue
+                try:
+                    row = json.loads(raw)
+                except ValueError as exc:
+                    perf_errors.append(f"{report.name}:{line_no}: invalid JSON ({exc})")
+                    continue
+                row_status = str(row.get("status") or row.get("outcome") or "").lower()
+                if row_status in ("fail", "failed", "regression", "incomplete", "error"):
+                    perf_errors.append(
+                        f"{report.name}:{line_no}: non-passing perf row ({row.get('metric') or row.get('id')}: {row_status})"
+                    )
+    if not perf_errors:
+        record(
+            "perf_gate",
+            "pass",
+            "check_baseline_benches.py, render_perf_readme.py --check, and regression_report JSONL verified",
+            t0,
+        )
     else:
-        msg = (proc.stderr.strip() or proc.stdout.strip() or "check_baseline_benches.py failed").splitlines()[-1]
-        record("perf_gate", "fail", msg, t0)
+        record("perf_gate", "fail", "; ".join(perf_errors[:3]), t0)
 
 # ---------------------------------------------------------------------------
 # 13. cratesio_state
@@ -572,11 +674,34 @@ except Exception as exc:
 t0 = time.monotonic()
 if not publish_order or len(publish_order) != len(publishable_crates):
     record("publish_dry_run", "fail", "topological publish order could not be resolved", t0)
+elif verify_package:
+    pkg_failures = []
+    for crate in publish_order:
+        pproc = subprocess.run(
+            ["cargo", "package", "--locked", "--no-verify", "--allow-dirty", "-p", crate],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if pproc.returncode != 0:
+            err_line = (pproc.stderr.strip() or pproc.stdout.strip() or f"cargo package failed for {crate}").splitlines()[-1]
+            pkg_failures.append(f"{crate}: {err_line}")
+            break
+    if pkg_failures:
+        record("publish_dry_run", "fail", "; ".join(pkg_failures), t0)
+    else:
+        record(
+            "publish_dry_run",
+            "pass",
+            f"topological order and cargo package --no-verify verified for {len(publish_order)} crates",
+            t0,
+        )
 else:
     record(
         "publish_dry_run",
         "pass",
-        f"topological publish order resolved ({len(publish_order)} crates: {publish_order[0]} .. {publish_order[-1]})",
+        f"topological publish order resolved ({len(publish_order)} crates: {publish_order[0]} .. {publish_order[-1]}; pass --verify-package for cargo package dry-run)",
         t0,
     )
 

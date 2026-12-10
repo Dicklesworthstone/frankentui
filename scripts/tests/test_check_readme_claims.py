@@ -262,6 +262,50 @@ class TestCheckReadmeClaims(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertGreaterEqual(summary['proven_ratio'], crc.MIN_PROVEN_RATIO)
 
+    def test_ident_rejects_doc_only_prose(self):
+        # Phrase present in README.md but absent from crates/**/*.rs must fail.
+        row = {
+            'id': 'Z01',
+            'status': 'proven',
+            'proof': 'ident:Theorem 4 (Diff-Dirty Equivalence)',
+        }
+        errs = crc.check_all_proofs([row], ROOT_DIR / 'crates', ROOT_DIR)
+        self.assertTrue(
+            any('not found in crates/**/*.rs' in e for e in errs),
+            f'expected crates-only ident rejection, got {errs}',
+        )
+
+    def test_proven_test_rejects_helper_fn_and_ignored_test(self):
+        # `Buffer::new` is a regular fn (no #[test]), and `probe_splitter_fraction` is #[ignore].
+        helper_row = {
+            'id': 'Z02',
+            'status': 'proven',
+            'proof': 'test:ftui-render::buffer::new',
+        }
+        ignored_row = {
+            'id': 'Z03',
+            'status': 'proven',
+            'proof': 'test:ftui-demo-showcase::app::probe_splitter_fraction',
+        }
+        errs = crc.check_proof_refs([helper_row, ignored_row], ROOT_DIR / 'crates', ROOT_DIR)
+        self.assertTrue(any('Z02' in e and '#[test]' in e for e in errs), f'expected helper rejection: {errs}')
+        self.assertTrue(any('Z03' in e and '#[ignore]' in e for e in errs), f'expected ignored rejection: {errs}')
+
+    def test_proven_cmd_rejects_unwhitelisted_and_count_rejects_mismatch(self):
+        bad_cmd = {
+            'id': 'Z04',
+            'status': 'proven',
+            'proof': 'cmd:echo not-whitelisted',
+        }
+        bad_count = {
+            'id': 'Z05',
+            'status': 'proven',
+            'proof': 'count:20 of 20 crate roots carry #![forbid(unsafe_code)]',
+        }
+        errs = crc.check_all_proofs([bad_cmd, bad_count], ROOT_DIR / 'crates', ROOT_DIR)
+        self.assertTrue(any('Z04' in e and 'unwhitelisted' in e for e in errs), f'expected unwhitelisted cmd fail: {errs}')
+        self.assertTrue(any('Z05' in e and 'cfg_attr(not(test)' in e for e in errs), f'expected count inaccuracy fail: {errs}')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -59,10 +59,11 @@ ALL_CASES=(
 if [[ ! -x "${E2E_HARNESS_BIN:-}" ]]; then
     LOG_FILE="$E2E_LOG_DIR/embedded_terminal_missing.log"
     for t in "${ALL_CASES[@]}"; do
-        log_test_skip "$t" "ftui-harness binary missing"
-        record_result "$t" "skipped" 0 "$LOG_FILE" "binary missing"
+        log_test_fail "$t" "ftui-harness binary missing"
+        record_result "$t" "failed" 0 "$LOG_FILE" "binary missing"
     done
-    exit 0
+    echo "ERROR: E2E_HARNESS_BIN missing or not executable: ${E2E_HARNESS_BIN:-<unset>}" >&2
+    exit 2
 fi
 
 # Emit JSONL log entry for analysis

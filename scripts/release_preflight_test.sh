@@ -123,15 +123,29 @@ def build_fixture(name: str) -> tuple[Path, Path]:
 
     subprocess.run(["git", "-C", str(fx), "add", "."], check=True)
     subprocess.run(["git", "-C", str(fx), "commit", "-m", "init"], check=True, capture_output=True)
-    return fx, crates_fixture
+    head_sha = subprocess.run(
+        ["git", "-C", str(fx), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    receipt = test_root / f"{name}_dsr_receipt.json"
+    receipt.write_text(
+        json.dumps({"git_sha": head_sha, "status": "pass", "tool": "frankentui-full-gates"}),
+        encoding="utf-8",
+    )
+    return fx, crates_fixture, receipt
 
 
-def run_case(name: str, fx: Path, crates_fixture: Path, extra_args=()):
+def run_case(name: str, fx: Path, crates_fixture: Path, extra_args=(), dsr_receipt: Path | None = None):
     jsonl = test_root / f"{name}.jsonl"
     env = dict(os.environ)
     env["PREFLIGHT_CRATESIO_FIXTURE"] = str(crates_fixture)
+    cmd = ["bash", str(preflight), "v0.9.0", "--root", str(fx), "--out", str(jsonl), *extra_args]
+    if dsr_receipt is not None:
+        cmd.extend(["--dsr-receipt", str(dsr_receipt)])
     proc = subprocess.run(
-        ["bash", str(preflight), "v0.9.0", "--root", str(fx), "--out", str(jsonl), *extra_args],
+        cmd,
         env=env,
         capture_output=True,
         text=True,
@@ -141,57 +155,95 @@ def run_case(name: str, fx: Path, crates_fixture: Path, extra_args=()):
 
 
 # (a) All-pass fixture
-fx_a, cf_a = build_fixture("case_a_all_pass")
-rc, rows, _ = run_case("case_a_all_pass", fx_a, cf_a, ("--strict",))
+fx_a, cf_a, rcpt_a = build_fixture("case_a_all_pass")
+rc, rows, _ = run_case("case_a_all_pass", fx_a, cf_a, ("--strict",), dsr_receipt=rcpt_a)
 assert rc == 0, f"case (a) expected exit 0, got {rc}: {rows}"
 assert all(r["status"] == "pass" for r in rows.values()), f"case (a) non-pass rows: {rows}"
 print("PASS: (a) all-pass fixture")
 
+# (a2) Missing or mismatched DSR receipt in --strict MUST fail closed
+rc_miss, rows_miss, _ = run_case("case_a2_missing_receipt", fx_a, cf_a, ("--strict",), dsr_receipt=None)
+assert rc_miss == 1 and rows_miss["ci_green_on_commit"]["status"] == "fail", (
+    f"case (a2) missing receipt must fail in --strict: rc={rc_miss} row={rows_miss['ci_green_on_commit']}"
+)
+bad_rcpt = test_root / "case_a2_bad_sha_receipt.json"
+bad_rcpt.write_text(json.dumps({"git_sha": "deadbeef00000000", "status": "pass"}), encoding="utf-8")
+rc_bad, rows_bad, _ = run_case("case_a2_bad_sha_receipt", fx_a, cf_a, ("--strict",), dsr_receipt=bad_rcpt)
+assert rc_bad == 1 and rows_bad["ci_green_on_commit"]["status"] == "fail", (
+    f"case (a2) mismatched SHA receipt must fail in --strict: rc={rc_bad} row={rows_bad['ci_green_on_commit']}"
+)
+print("PASS: (a2) missing and mismatched-SHA DSR receipts rejected in --strict")
+
+# (a3) claims_ledger MUST invoke --check (failing only on --check rejects preflight)
+fx_a3, cf_a3, rcpt_a3 = build_fixture("case_a3_claims_check")
+(fx_a3 / "scripts/check_readme_claims.py").write_text(
+    "import sys\nsys.exit(1 if '--check' in sys.argv else 0)\n",
+    encoding="utf-8",
+)
+rc_a3, rows_a3, _ = run_case("case_a3_claims_check", fx_a3, cf_a3, ("--strict",), dsr_receipt=rcpt_a3)
+assert rc_a3 == 1 and rows_a3["claims_ledger"]["status"] == "fail", (
+    f"case (a3) expected claims_ledger --check failure: rc={rc_a3} row={rows_a3['claims_ledger']}"
+)
+print("PASS: (a3) claims_ledger runs full --check and fails closed on violation")
+
+# (a4) perf_gate MUST fail on non-passing docs/perf/regression_report_*.jsonl row
+fx_a4, cf_a4, rcpt_a4 = build_fixture("case_a4_perf_regression")
+(fx_a4 / "docs/perf").mkdir(parents=True, exist_ok=True)
+(fx_a4 / "docs/perf/regression_report_2026-12-10.jsonl").write_text(
+    json.dumps({"metric": "frame_render", "status": "fail"}) + "\n",
+    encoding="utf-8",
+)
+rc_a4, rows_a4, _ = run_case("case_a4_perf_regression", fx_a4, cf_a4, ("--strict",), dsr_receipt=rcpt_a4)
+assert rc_a4 == 1 and rows_a4["perf_gate"]["status"] == "fail", (
+    f"case (a4) expected perf_gate failure on failing regression_report row: rc={rc_a4} row={rows_a4['perf_gate']}"
+)
+print("PASS: (a4) perf_gate rejects failing regression_report JSONL rows")
+
 # (b) README version drift -> fail
-fx_b, cf_b = build_fixture("case_b_readme_drift")
+fx_b, cf_b, rcpt_b = build_fixture("case_b_readme_drift")
 (fx_b / "README.md").write_text(
     (fx_b / "README.md").read_text(encoding="utf-8").replace('"=0.9.0"', '"0.5"'),
     encoding="utf-8",
 )
-rc, rows, _ = run_case("case_b_readme_drift", fx_b, cf_b)
+rc, rows, _ = run_case("case_b_readme_drift", fx_b, cf_b, dsr_receipt=rcpt_b)
 assert rc == 1, f"case (b) expected exit 1, got {rc}"
 assert rows["readme_version"]["status"] == "fail", f"case (b) expected readme_version fail: {rows['readme_version']}"
 print("PASS: (b) README version drift rejected")
 
 # (c) Missing changelog heading -> fail
-fx_c, cf_c = build_fixture("case_c_missing_changelog")
+fx_c, cf_c, rcpt_c = build_fixture("case_c_missing_changelog")
 (fx_c / "CHANGELOG.md").write_text("# Changelog\n\n## Version Timeline\n", encoding="utf-8")
-rc, rows, _ = run_case("case_c_missing_changelog", fx_c, cf_c)
+rc, rows, _ = run_case("case_c_missing_changelog", fx_c, cf_c, dsr_receipt=rcpt_c)
 assert rc == 1, f"case (c) expected exit 1, got {rc}"
 assert rows["changelog_entry"]["status"] == "fail", f"case (c) expected changelog_entry fail: {rows['changelog_entry']}"
 print("PASS: (c) missing changelog heading rejected")
 
 # (d) Crate list mismatch -> fail
-fx_d, cf_d = build_fixture("case_d_crate_list_mismatch")
+fx_d, cf_d, rcpt_d = build_fixture("case_d_crate_list_mismatch")
 (fx_d / "README.md").write_text(
     "# FrankenTUI\n\n### Crates.io Dependency\n\nOnly `ftui`:\n\n```toml\nftui = \"=0.9.0\"\n```\n",
     encoding="utf-8",
 )
-rc, rows, _ = run_case("case_d_crate_list_mismatch", fx_d, cf_d)
+rc, rows, _ = run_case("case_d_crate_list_mismatch", fx_d, cf_d, dsr_receipt=rcpt_d)
 assert rc == 1, f"case (d) expected exit 1, got {rc}"
 assert rows["readme_crate_list"]["status"] == "fail", f"case (d) expected readme_crate_list fail: {rows['readme_crate_list']}"
 print("PASS: (d) README crate list mismatch rejected")
 
 # (e) Pending handling: fail-closed by default and under --strict, diagnostic under --diagnostic-pending
-fx_e, cf_e = build_fixture("case_e_pending")
+fx_e, cf_e, rcpt_e = build_fixture("case_e_pending")
 # Rename check_readme_claims.py instead of deleting (Rule 1 compliance)
 (fx_e / "scripts/check_readme_claims.py").rename(fx_e / "scripts/check_readme_claims.py.bak")
-rc_default, rows_default, _ = run_case("case_e_pending_default", fx_e, cf_e)
+rc_default, rows_default, _ = run_case("case_e_pending_default", fx_e, cf_e, dsr_receipt=rcpt_e)
 assert rc_default == 1, f"case (e) default must fail closed on pending, got {rc_default}"
 assert rows_default["claims_ledger"]["status"] == "pending:g06-impl"
-rc_strict, rows_strict, _ = run_case("case_e_pending_strict", fx_e, cf_e, ("--strict", "--diagnostic-pending"))
+rc_strict, rows_strict, _ = run_case("case_e_pending_strict", fx_e, cf_e, ("--strict", "--diagnostic-pending"), dsr_receipt=rcpt_e)
 assert rc_strict == 1, f"case (e) --strict must fail closed on pending, got {rc_strict}"
-rc_diag, rows_diag, _ = run_case("case_e_pending_diag", fx_e, cf_e, ("--diagnostic-pending",))
+rc_diag, rows_diag, _ = run_case("case_e_pending_diag", fx_e, cf_e, ("--diagnostic-pending",), dsr_receipt=rcpt_e)
 assert rc_diag == 0, f"case (e) --diagnostic-pending expected exit 0, got {rc_diag}"
 print("PASS: (e) pending fail-closed by default/--strict and diagnostic-only under --diagnostic-pending")
 
 # (f) Partial crates.io publication state -> fail
-fx_f, cf_f = build_fixture("case_f_partial_cratesio")
+fx_f, cf_f, rcpt_f = build_fixture("case_f_partial_cratesio")
 cf_f.write_text(
     json.dumps(
         {
@@ -201,7 +253,7 @@ cf_f.write_text(
     ),
     encoding="utf-8",
 )
-rc, rows, _ = run_case("case_f_partial_cratesio", fx_f, cf_f)
+rc, rows, _ = run_case("case_f_partial_cratesio", fx_f, cf_f, dsr_receipt=rcpt_f)
 assert rc == 1, f"case (f) expected exit 1 on partial crates.io state, got {rc}"
 assert rows["cratesio_state"]["status"] == "fail"
 print("PASS: (f) partial crates.io publication state rejected")
@@ -278,6 +330,72 @@ for neg_name, neg_args, expected_substr in (
     assert summary["outcome"] == "FAIL", f"{neg_name} expected outcome FAIL, got {summary['outcome']}"
     assert expected_substr in summary.get("error", ""), f"{neg_name} expected {expected_substr!r} in {summary.get('error')!r}"
 print("PASS: (h) G43 consumer_smoke_e2e.sh negative controls (poisoned config, missing toolchain, offline empty cache) rejected")
+
+# (j) Hardened verification gate negative controls (bd-hv1k5.6):
+#     1. cross_platform_e2e.sh --windows-smoke fails closed (exit 2 + MISSING_MINGW_TOOLCHAIN) when mingw is absent.
+#     2. build-wasm.sh syntax valid + contains POSIX RCH shim v9 self-probe (no hardcoded RCH_CARGO_WRAPPER_BYPASS=1).
+#     3. frankenterm_js_release_rehearsal_e2e.sh open-blocker check detects non-empty blockers -> NO_GO_OPEN_BLOCKERS.
+gate_neg_root = test_root / "gate_neg_controls"
+fake_bin = gate_neg_root / "fakebin"
+fake_bin.mkdir(parents=True, exist_ok=True)
+for tool in ("bash", "python3", "uname", "date", "mkdir", "dirname", "cat"):
+    resolved = shutil.which(tool)
+    assert resolved, f"required tool {tool} not found on PATH"
+    dst = fake_bin / tool
+    if not dst.exists():
+        os.symlink(resolved, dst)
+
+cross_logs = gate_neg_root / "cross_logs"
+cross_env = {
+    "PATH": str(fake_bin),
+    "HOME": os.environ.get("HOME", "/tmp"),
+    "LOG_DIR": str(cross_logs),
+}
+cross_proc = subprocess.run(
+    ["bash", str(project_root / "scripts/cross_platform_e2e.sh"), "--windows-smoke"],
+    cwd=str(project_root),
+    env=cross_env,
+    capture_output=True,
+    text=True,
+    check=False,
+)
+assert cross_proc.returncode == 2, (
+    f"cross_platform_e2e.sh must exit 2 without mingw, got {cross_proc.returncode}: {cross_proc.stderr}"
+)
+smoke_jsonl = (cross_logs / "windows-smoke.jsonl").read_text(encoding="utf-8")
+assert "MISSING_MINGW_TOOLCHAIN" in smoke_jsonl, f"expected MISSING_MINGW_TOOLCHAIN in {smoke_jsonl}"
+
+build_wasm_text = (project_root / "build-wasm.sh").read_text(encoding="utf-8")
+assert "\nexport RCH_CARGO_WRAPPER_BYPASS=1\n" not in build_wasm_text, "build-wasm.sh still hardcodes RCH_CARGO_WRAPPER_BYPASS=1"
+assert "RCH_CARGO_WRAPPER_BYPASS=1 cargo -V" in build_wasm_text, "build-wasm.sh missing RCH shim v9 self-probe"
+assert subprocess.run(["bash", "-n", str(project_root / "build-wasm.sh")], check=False).returncode == 0
+fake_cargo = fake_bin / "cargo"
+fake_cargo.write_text(
+    "#!/usr/bin/env bash\n"
+    'if [[ "${RCH_CARGO_WRAPPER_BYPASS:-}" == "1" ]]; then exit 1; fi\n'
+    "echo cargo-mock-ok\n",
+    encoding="utf-8",
+)
+fake_cargo.chmod(0o755)
+probe_proc = subprocess.run(
+    [
+        "bash",
+        "-c",
+        'if [[ "${RCH_CARGO_WRAPPER_BYPASS:-}" != "0" ]] && RCH_CARGO_WRAPPER_BYPASS=1 cargo -V >/dev/null 2>&1; then '
+        'export RCH_CARGO_WRAPPER_BYPASS=1; else unset RCH_CARGO_WRAPPER_BYPASS || true; export RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}"; fi; '
+        'test -z "${RCH_CARGO_WRAPPER_BYPASS:-}" && test "$RCH_QUEUE_WHEN_BUSY" = "1" && cargo -V',
+    ],
+    env={"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
+    capture_output=True,
+    text=True,
+    check=False,
+)
+assert probe_proc.returncode == 0 and "cargo-mock-ok" in probe_proc.stdout, f"RCH v9 probe failed: {probe_proc.stderr}"
+
+rehearsal_text = (project_root / "scripts/frankenterm_js_release_rehearsal_e2e.sh").read_text(encoding="utf-8")
+assert "NO_GO_OPEN_BLOCKERS" in rehearsal_text, "rehearsal script missing NO_GO_OPEN_BLOCKERS enforcement"
+assert subprocess.run(["bash", "-n", str(project_root / "scripts/frankenterm_js_release_rehearsal_e2e.sh")], check=False).returncode == 0
+print("PASS: (j) cross_platform_e2e missing-mingw, build-wasm RCH v9 probe, and frankenterm rehearsal blocker controls verified")
 
 if "--verify-live-consumer" in sys.argv[4:]:
     import hashlib

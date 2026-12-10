@@ -156,6 +156,13 @@ tools:
       - bash build-wasm.sh --check-features
       - if [ "${RCH_CARGO_WRAPPER_BYPASS:-}" != "0" ] && RCH_CARGO_WRAPPER_BYPASS=1 cargo -V >/dev/null 2>&1; then export RCH_CARGO_WRAPPER_BYPASS=1; else unset RCH_CARGO_WRAPPER_BYPASS; export RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}"; fi && RUSTUP_TOOLCHAIN=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])') CARGO_BUILD_FINGERPRINT=content CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never cargo -Zchecksum-freshness check --locked --target wasm32-unknown-unknown -p ftui-web -p ftui-showcase-wasm
       - bash build-wasm.sh "${DSR_BROWSER_OUTPUT:?Set DSR_BROWSER_OUTPUT to a new absolute directory outside the checkout}"
+  # Real Chrome CDP pixel & contract-fault smoke against build-wasm.sh output (bd-hv1k5.5).
+  frankentui-browser-smoke:
+    repo: Dicklesworthstone/frankentui
+    language: rust
+    required_checks:
+      - node --test crates/ftui-showcase-wasm/sdk/showcase-host.test.mjs
+      - node scripts/browser_showcase_smoke.mjs "${DSR_BROWSER_OUTPUT:?Set DSR_BROWSER_OUTPUT to a build-wasm.sh output directory}/site" "${DSR_BROWSER_SMOKE_OUTPUT:?Set DSR_BROWSER_SMOKE_OUTPUT to a new absolute directory outside the checkout}" "${DSR_CHROME_CDP_URL:?Set DSR_CHROME_CDP_URL to a running Chrome CDP endpoint}"
   frankentui-wasm-matrix:
     repo: Dicklesworthstone/frankentui
     language: rust
