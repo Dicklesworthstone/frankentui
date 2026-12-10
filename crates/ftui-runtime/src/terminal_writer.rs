@@ -1381,6 +1381,15 @@ impl<W: Write> TerminalWriter<W> {
             let clamped = height.clamp(min, max);
             let previous_effective = self.auto_ui_height.unwrap_or(min);
             if self.auto_ui_height != Some(clamped) {
+                if clamped >= self.term_height
+                    && previous_effective < self.term_height
+                    && !self.pending_logs.is_empty()
+                    && !self.holding_logs_across_resize()
+                {
+                    let _output_guard = terminal_output_lock();
+                    let _ = self.flush_pending_logs(false);
+                    let _ = self.writer().flush();
+                }
                 self.auto_ui_height = Some(clamped);
                 if clamped != previous_effective {
                     self.stash_displayed_frame();
