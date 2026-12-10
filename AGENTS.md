@@ -91,13 +91,13 @@ We only use **Cargo** in this project, NEVER any other package manager.
 - **Configuration:** Cargo.toml workspace with `workspace = true` pattern
 - **Unsafe code:** Forbidden (`#![forbid(unsafe_code)]`)
 
-### Builds, Verification, and Releases: DSR Only
+### Builds, Verification, and Releases: DSR Only (NEVER GitHub Actions)
 
-**NEVER use GitHub Actions for this project. Use `dsr` (Doodlestein Self-Releaser).**
-This is the owner's explicit instruction, reaffirmed on 2026-09-06. It overrides
+**NEVER use GitHub Actions for CI, releases, checks, badges, or ANYTHING ELSE in this project. We ONLY ever use `/dsr` (`dsr` — Doodlestein Self-Releaser).**
+This is the owner's explicit, absolute instruction, reaffirmed on 2026-09-06 and 2026-12-10. It overrides
 older workflow instructions, skill fallback advice, and Beads that ask for
 GitHub Actions jobs or green-run streaks.
-GitHub Actions was disabled in the repository settings on 2026-09-06; keep it disabled.
+GitHub Actions was disabled in the repository settings on 2026-09-06; keep it disabled permanently.
 
 - Do not create, enable, dispatch, rerun, monitor, or wait for GitHub Actions workflows.
 - Do not use Actions status or run IDs as release acceptance criteria.
