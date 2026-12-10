@@ -57,9 +57,9 @@ they were meant to hold apply as stated here:
 
 **The default branch is `main`. The `master` branch exists only for legacy URL compatibility.**
 
-- **All work happens on `main`** — commits, PRs, feature branches all merge to `main`
+- **All work happens directly on `main`** — never create or work on feature branches, and never leave work stranded off `main`
 - **Never reference `master` in code or docs** — if you see `master` anywhere, it's a bug that needs fixing
-- **The `master` branch must stay synchronized with `main`** — after pushing to `main`, also push to `master`:
+- **The `master` branch must stay synchronized with `main`** — keep local `master` aligned and, after pushing to `main`, also push to `master`:
   ```bash
   git push origin main:master
   ```
@@ -67,6 +67,17 @@ they were meant to hold apply as stated here:
 **If you see `master` referenced anywhere:**
 1. Update it to `main`
 2. Ensure `master` is synchronized: `git push origin main:master`
+
+---
+
+## Git Worktrees: ABSOLUTELY FORBIDDEN
+
+**NEVER use git worktrees (`git worktree add`, etc.) for this project for ANY reason.**
+
+- Always work directly in the single canonical `/data/projects/frankentui` checkout on `main`.
+- Do NOT create git worktrees, feature branches, shadow clones, or side-by-side working copies of this repository.
+- Multi-agent collaboration in this repo happens directly on `main` using Beads (`br`) + MCP Agent Mail file reservations—never via separate worktrees or branches, which fragment accretive changes and cause confusion.
+- Keep `main` and `master` matching both locally and on `origin` (`git push origin main && git push origin main:master`).
 
 ---
 
