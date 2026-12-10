@@ -2120,7 +2120,7 @@ mod tests {
         writer.set_size(20, 5);
         let mut presenter = RenderThreadPresenter::start(writer).expect("start");
 
-        let oversized = vec![b'A'; ftui_core::osc52::MAX_CLIPBOARD_BYTES + 16];
+        let oversized = vec![b'A'; ftui_core::osc52::MAX_OSC52_PAYLOAD + 16];
         let err = presenter
             .write_osc52_set(ClipboardSelection::Clipboard, &oversized)
             .expect_err("oversized OSC 52 payload must return InvalidInput");
