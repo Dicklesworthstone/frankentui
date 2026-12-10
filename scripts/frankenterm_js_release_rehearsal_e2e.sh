@@ -157,12 +157,42 @@ rehearse "stress_soak_campaign" "FTUI_RELEASE_STRESS" "stress_campaign_executed"
     -p ftui-web --test frankenterm_js_release_stress_e2e
 
 # ── Signoff summary: link every lane to its checklist item ─────────────────
+# Fail closed if any harvested release_readiness artifact reports open blockers.
 SUMMARY="$PACKET_DIR/rehearsal_summary.json"
+OPEN_BLOCKERS_JSON=$(python3 - "$PACKET_DIR" <<'PY'
+import json, pathlib, sys
+packet = pathlib.Path(sys.argv[1])
+blockers = []
+for p in sorted(packet.glob("*.json")):
+    if p.name == "rehearsal_summary.json":
+        continue
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    raw = doc.get("blockers")
+    if isinstance(raw, list):
+        for b in raw:
+            if b:
+                blockers.append({"artifact": p.name, "blocker": b})
+print(json.dumps(blockers))
+PY
+)
+OPEN_BLOCKER_COUNT=$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$OPEN_BLOCKERS_JSON")
+if [[ $FAILED -ne 0 ]]; then
+    VERDICT="NO_GO"
+elif [[ "$OPEN_BLOCKER_COUNT" -gt 0 ]]; then
+    VERDICT="NO_GO_OPEN_BLOCKERS"
+else
+    VERDICT="GO_FOR_SIGNOFF"
+fi
 {
     echo "{"
     echo "  \"schema\": \"frankenterm-release-rehearsal-v1\","
     echo "  \"generated_at\": \"$(e2e_timestamp)\","
-    echo "  \"verdict\": \"$([[ $FAILED -eq 0 ]] && echo GO_FOR_SIGNOFF || echo NO_GO)\","
+    echo "  \"verdict\": \"$VERDICT\","
+    echo "  \"open_blocker_count\": $OPEN_BLOCKER_COUNT,"
+    echo "  \"open_blockers\": $OPEN_BLOCKERS_JSON,"
     echo "  \"lanes_passed\": $PASSED,"
     echo "  \"lanes_failed\": $FAILED,"
     echo "  \"lanes\": ["
@@ -172,10 +202,11 @@ SUMMARY="$PACKET_DIR/rehearsal_summary.json"
 } > "$SUMMARY"
 
 echo "============================================================"
+echo "  Verdict: $VERDICT  Open blockers: $OPEN_BLOCKER_COUNT"
 echo "  Lanes: $((PASSED + FAILED))  Passed: $PASSED  Failed: $FAILED"
 echo "  Signoff packet: $PACKET_DIR"
 echo "  Summary: $SUMMARY"
 echo "============================================================"
-python3 -c "import json,sys; json.load(open('$SUMMARY')); print('  summary JSON valid')"
+python3 -c "import json,sys; json.load(open(sys.argv[1])); print('  summary JSON valid')" "$SUMMARY"
 
-[[ $FAILED -eq 0 ]]
+[[ $FAILED -eq 0 && "$OPEN_BLOCKER_COUNT" -eq 0 ]]
