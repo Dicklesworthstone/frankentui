@@ -121,9 +121,15 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUST
 export CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never
 export CARGO_BUILD_FINGERPRINT=content
 export CARGO_HTTP_USER_AGENT='frankentui-build (+https://github.com/Dicklesworthstone/frankentui)'
-# `cargo` on a DSR host's PATH can be an RCH shim; RCH is not to be used until
-# bd-g00-root-epic-ewths.6.24 (its transfers prune with rm -rf / rsync --delete).
-export RCH_CARGO_WRAPPER_BYPASS=1
+# `cargo` on a DSR host's PATH can be an RCH shim. Preserve local bypass on
+# native/pre-v9 DSR hosts, while unsetting bypass cleanly on RCH shim v9
+# (which refuses RCH_CARGO_WRAPPER_BYPASS=1 under RCH_REQUIRE_REMOTE).
+if [[ "${RCH_CARGO_WRAPPER_BYPASS:-}" != "0" ]] && RCH_CARGO_WRAPPER_BYPASS=1 cargo -V >/dev/null 2>&1; then
+  export RCH_CARGO_WRAPPER_BYPASS=1
+else
+  unset RCH_CARGO_WRAPPER_BYPASS || true
+  export RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}"
+fi
 
 renderer_revision=88b402b8be9c70a4405895d4172e449940cab2fe
 renderer_archive_sha256=46e23154a20e22672465e406f5f79f5b9e800198c8f655e073d0e79ad0d05306

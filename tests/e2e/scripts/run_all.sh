@@ -123,15 +123,23 @@ log_info "Mode: $([ "$QUICK" = true ] && echo quick || echo normal)"
     git log -1 --oneline 2>/dev/null || echo "N/A"
 } > "$E2E_LOG_DIR/00_environment.log"
 
-log_info "Building ftui-harness..."
-if $VERBOSE; then
-    cargo build -p ftui-harness 2>&1 | tee "$E2E_LOG_DIR/01_build.log"
+export CARGO_BUILD_FINGERPRINT=content
+CARGO_PREFIX=()
+if [[ "${RCH_CARGO_WRAPPER_BYPASS:-}" != "0" ]] && RCH_CARGO_WRAPPER_BYPASS=1 cargo -V >/dev/null 2>&1; then
+    CARGO_PREFIX=(env RCH_CARGO_WRAPPER_BYPASS=1)
 else
-    cargo build -p ftui-harness > "$E2E_LOG_DIR/01_build.log" 2>&1
+    CARGO_PREFIX=(env -u RCH_CARGO_WRAPPER_BYPASS "RCH_QUEUE_WHEN_BUSY=${RCH_QUEUE_WHEN_BUSY:-1}")
 fi
 
-cargo build -p ftui-harness --example minimal > "$E2E_LOG_DIR/02_minimal_build.log" 2>&1
-cargo build -p ftui-pty --bin pty_canonicalize > "$E2E_LOG_DIR/03_parser_build.log" 2>&1
+log_info "Building ftui-harness..."
+if $VERBOSE; then
+    "${CARGO_PREFIX[@]}" cargo -Zchecksum-freshness build -p ftui-harness 2>&1 | tee "$E2E_LOG_DIR/01_build.log"
+else
+    "${CARGO_PREFIX[@]}" cargo -Zchecksum-freshness build -p ftui-harness > "$E2E_LOG_DIR/01_build.log" 2>&1
+fi
+
+"${CARGO_PREFIX[@]}" cargo -Zchecksum-freshness build -p ftui-harness --example minimal > "$E2E_LOG_DIR/02_minimal_build.log" 2>&1
+"${CARGO_PREFIX[@]}" cargo -Zchecksum-freshness build -p ftui-pty --bin pty_canonicalize > "$E2E_LOG_DIR/03_parser_build.log" 2>&1
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$PROJECT_ROOT/target}"
 E2E_HARNESS_BIN="$TARGET_DIR/debug/ftui-harness"
