@@ -94,15 +94,24 @@ PY
     return 1
   fi
 
-  python3 - "$label" "$outcome" "$rc" "$elapsed_ms" "$cursor_restore" "$SMOKE_JSONL" <<'PY'
+  local host_platform
+  host_platform="$(uname -s)"
+  local is_native_windows="false"
+  if [[ "$host_platform" == MINGW* || "$host_platform" == MSYS* || "$host_platform" == CYGWIN* || "${OS:-}" == "Windows_NT" ]]; then
+    is_native_windows="true"
+  fi
+  python3 - "$label" "$outcome" "$rc" "$elapsed_ms" "$cursor_restore" "$host_platform" "$is_native_windows" "$SMOKE_JSONL" <<'PY'
 import json, pathlib, sys
-label, outcome, rc, elapsed_ms, cursor_restore, out_path = sys.argv[1:7]
+label, outcome, rc, elapsed_ms, cursor_restore, host_platform, is_native_windows, out_path = sys.argv[1:9]
+native_win = is_native_windows == "true"
 record = {
     "binary": label,
     "outcome": outcome,
     "exit_code": int(rc),
     "elapsed_ms": int(elapsed_ms),
     "cursor_restore": cursor_restore == "true",
+    "host_platform": host_platform.lower(),
+    "cross_compile_only": not native_win,
 }
 with pathlib.Path(out_path).open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(record) + "\n")
@@ -112,6 +121,31 @@ PY
 log_json "env" "platform=$(uname -s) mode=$MODE term=${TERM:-unknown} shell=${SHELL:-unknown}"
 
 if [[ "$MODE" == "windows-smoke" ]]; then
+  HOST_PLATFORM="$(uname -s)"
+  IS_NATIVE_WINDOWS=false
+  if [[ "$HOST_PLATFORM" == MINGW* || "$HOST_PLATFORM" == MSYS* || "$HOST_PLATFORM" == CYGWIN* || "${OS:-}" == "Windows_NT" ]]; then
+    IS_NATIVE_WINDOWS=true
+  fi
+  if [[ "$IS_NATIVE_WINDOWS" != "true" ]] && ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    log_json "error" "MISSING_MINGW_TOOLCHAIN host_platform=$HOST_PLATFORM target=x86_64-pc-windows-gnu"
+    python3 - "$HOST_PLATFORM" "$SMOKE_JSONL" <<'PY'
+import json, pathlib, sys
+host_platform, out_path = sys.argv[1:3]
+record = {
+    "event": "MISSING_MINGW_TOOLCHAIN",
+    "outcome": "fail",
+    "exit_code": 2,
+    "host_platform": host_platform.lower(),
+    "cross_compile_only": True,
+    "target": "x86_64-pc-windows-gnu",
+    "detail": "x86_64-w64-mingw32-gcc not found on PATH; refusing silent exit 0 in --windows-smoke",
+}
+with pathlib.Path(out_path).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\n")
+PY
+    echo "ERROR: MISSING_MINGW_TOOLCHAIN: x86_64-w64-mingw32-gcc is required for --windows-smoke on non-Windows host ($HOST_PLATFORM)" >&2
+    exit 2
+  fi
   TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   CARGO_PREFIX=()
   if [[ "${RCH_CARGO_WRAPPER_BYPASS:-}" != "0" ]] && RCH_CARGO_WRAPPER_BYPASS=1 cargo -V >/dev/null 2>&1; then
@@ -126,7 +160,7 @@ if [[ "$MODE" == "windows-smoke" ]]; then
   run_step "test_simulator_resize" "${CARGO_PREFIX[@]}" cargo test -p ftui-runtime --lib simulator_resize_reflows_view
   run_step "test_exit_after_env" "${CARGO_PREFIX[@]}" cargo test -p ftui-runtime --lib exit_after_env_parses_ms_and_rejects_garbage
   run_step "test_not_a_console" "${CARGO_PREFIX[@]}" cargo test -p ftui-runtime --lib with_config_reports_not_a_console_cleanly
-  if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+  if [[ "$IS_NATIVE_WINDOWS" != "true" ]]; then
     run_step "win_gnu_clippy" "${CARGO_PREFIX[@]}" cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
     run_step "win_gnu_runtime_native_feature" "${CARGO_PREFIX[@]}" cargo check -p ftui-runtime --features native-backend --target x86_64-pc-windows-gnu
     run_step "win_gnu_tests_no_run" "${CARGO_PREFIX[@]}" cargo test -p ftui-tty -p ftui --test default_backend --target x86_64-pc-windows-gnu --no-run
