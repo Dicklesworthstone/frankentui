@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -316,7 +317,115 @@ def check_numbered_scrollback(transcript: str, expected: int) -> dict[str, Any]:
     }
 
 
-def ensure_binaries(out_dir: Path, target_dir: Path) -> tuple[dict[str, Path], int, str | None]:
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def latest_source_commit_timestamp(root: Path = ROOT) -> int | None:
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "log",
+            "-1",
+            "--format=%ct",
+            "--",
+            "crates/",
+            "Cargo.toml",
+            "Cargo.lock",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    return int(raw) if raw.isdigit() else None
+
+
+def source_worktree_dirty(root: Path = ROOT) -> list[str]:
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "status",
+            "--porcelain",
+            "--",
+            "crates/",
+            "Cargo.toml",
+            "Cargo.lock",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def evaluate_binary_freshness(
+    bins: dict[str, Path],
+    *,
+    source_commit_ts: int | None,
+    dirty_paths: list[str],
+    now_dirty_mtime: float | None = None,
+) -> dict[str, Any]:
+    """Check whether all target binaries are present and newer than HEAD source."""
+    stale: list[dict[str, Any]] = []
+    missing: list[str] = []
+    hashes: dict[str, dict[str, Any]] = {}
+    for name, path in sorted(bins.items()):
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            missing.append(name)
+            continue
+        mtime = path.stat().st_mtime
+        digest = sha256_file(path)
+        hashes[name] = {"path": str(path), "mtime": int(mtime), "sha256": digest}
+        if source_commit_ts is not None and mtime < source_commit_ts:
+            stale.append(
+                {
+                    "binary": name,
+                    "binary_mtime": int(mtime),
+                    "source_commit_ts": source_commit_ts,
+                    "age_behind_s": int(source_commit_ts - mtime),
+                }
+            )
+        elif dirty_paths and now_dirty_mtime is not None and mtime < now_dirty_mtime:
+            stale.append(
+                {
+                    "binary": name,
+                    "binary_mtime": int(mtime),
+                    "dirty_source_mtime": int(now_dirty_mtime),
+                    "age_behind_s": int(now_dirty_mtime - mtime),
+                }
+            )
+    fresh = not missing and not stale
+    return {
+        "fresh": fresh,
+        "status": "fresh" if fresh else ("missing" if missing else "stale_binary"),
+        "source_commit_ts": source_commit_ts,
+        "dirty_source_files": dirty_paths,
+        "missing": missing,
+        "stale": stale,
+        "binaries": hashes,
+    }
+
+
+def ensure_binaries(
+    out_dir: Path,
+    target_dir: Path,
+    *,
+    skip_build: bool = False,
+    allow_stale: bool = False,
+) -> tuple[dict[str, Path], int, str | None, dict[str, Any]]:
     bins = {
         "showcase": target_dir / "debug" / "ftui-demo-showcase",
         "harness": target_dir / "debug" / "ftui-harness",
@@ -326,8 +435,41 @@ def ensure_binaries(out_dir: Path, target_dir: Path) -> tuple[dict[str, Path], i
         "agent_shell": target_dir / "debug" / "examples" / "agent_shell",
         "pty_canonicalize": target_dir / "debug" / "pty_canonicalize",
     }
-    if all(p.is_file() and os.access(p, os.X_OK) for p in bins.values()):
-        return bins, 0, None
+    src_ts = latest_source_commit_timestamp(ROOT)
+    dirty_paths = source_worktree_dirty(ROOT)
+    dirty_mtime: float | None = None
+    for line in dirty_paths:
+        rel = line[3:].strip().split(" -> ")[-1]
+        candidate = ROOT / rel
+        if candidate.is_file():
+            m = candidate.stat().st_mtime
+            dirty_mtime = m if dirty_mtime is None else max(dirty_mtime, m)
+
+    freshness = evaluate_binary_freshness(
+        bins,
+        source_commit_ts=src_ts,
+        dirty_paths=dirty_paths,
+        now_dirty_mtime=dirty_mtime,
+    )
+    if freshness["fresh"]:
+        return bins, 0, None, freshness
+    if skip_build:
+        if freshness["missing"]:
+            return (
+                bins,
+                0,
+                f"missing_prerequisite: binaries absent under --skip-cargo-sweeps: {', '.join(freshness['missing'])}",
+                freshness,
+            )
+        if not allow_stale:
+            names = ", ".join(item["binary"] for item in freshness["stale"])
+            return (
+                bins,
+                0,
+                f"stale_binary: binaries older than HEAD/worktree sources under --skip-cargo-sweeps: {names}",
+                freshness,
+            )
+        return bins, 0, None, freshness
 
     build_cmd = [
         "cargo",
@@ -359,11 +501,21 @@ def ensure_binaries(out_dir: Path, target_dir: Path) -> tuple[dict[str, Path], i
     ]
     rc, elapsed = run_logged_cmd(build_cmd, out_dir / "logs" / "cargo_build_bins.log")
     if rc != 0:
-        return bins, elapsed, f"cargo build failed (exit {rc})"
-    missing = [name for name, path in bins.items() if not (path.is_file() and os.access(path, os.X_OK))]
-    if missing:
-        return bins, elapsed, f"missing_prerequisite: built binaries absent: {', '.join(missing)}"
-    return bins, elapsed, None
+        return bins, elapsed, f"cargo build failed (exit {rc})", freshness
+    freshness = evaluate_binary_freshness(
+        bins,
+        source_commit_ts=src_ts,
+        dirty_paths=dirty_paths,
+        now_dirty_mtime=dirty_mtime,
+    )
+    if freshness["missing"]:
+        return (
+            bins,
+            elapsed,
+            f"missing_prerequisite: built binaries absent: {', '.join(freshness['missing'])}",
+            freshness,
+        )
+    return bins, elapsed, None, freshness
 
 
 def run_showcase_sweep(out_dir: Path, showcase_bin: Path, canonicalize_bin: Path) -> dict[str, Any]:
@@ -924,6 +1076,28 @@ def run_self_test() -> int:
     assert sb_ok["ok"], f"expected scrollback ok, got {sb_ok}"
     sb_bad = check_numbered_scrollback("1\n3\n2\nL:3 B:6 E:0 Ctrl-C Interrupt\n", 3)
     assert not sb_bad["ok"] and not sb_bad["in_order"], f"expected out-of-order failure, got {sb_bad}"
+
+    # Binary freshness self-tests (using python executable as a read-only existing executable)
+    exe = Path(sys.executable).resolve()
+    exe_mtime = int(exe.stat().st_mtime)
+    stale_res = evaluate_binary_freshness(
+        {"showcase": exe},
+        source_commit_ts=exe_mtime + 3600,
+        dirty_paths=[],
+    )
+    assert not stale_res["fresh"] and stale_res["status"] == "stale_binary", (
+        f"expected stale_binary rejection, got {stale_res}"
+    )
+    fresh_res = evaluate_binary_freshness(
+        {"showcase": exe},
+        source_commit_ts=exe_mtime - 3600,
+        dirty_paths=[],
+    )
+    assert fresh_res["fresh"] and fresh_res["status"] == "fresh", (
+        f"expected fresh binary pass, got {fresh_res}"
+    )
+    assert len(fresh_res["binaries"]["showcase"]["sha256"]) == 64
+
     print(json.dumps({"check": "vision_scorecard_self_test", "status": "pass"}))
     return 0
 
@@ -934,7 +1108,12 @@ def main() -> int:
     ap.add_argument(
         "--skip-cargo-sweeps",
         action="store_true",
-        help="Skip workspace-wide cargo fmt/check/clippy/doc sweeps when already run by caller",
+        help="Skip workspace-wide cargo fmt/check/clippy/doc sweeps when already run by caller (still fails closed on stale binaries)",
+    )
+    ap.add_argument(
+        "--allow-stale-binaries",
+        action="store_true",
+        help="Diagnostic only: run against stale prebuilt binaries under --skip-cargo-sweeps (stamps status=stale_binary, exits 2)",
     )
     ap.add_argument("--self-test", action="store_true", help="Run scorecard schema/evaluator self-tests")
     args = ap.parse_args()
@@ -1021,8 +1200,26 @@ def main() -> int:
                 }
             )
 
-    # Ensure binaries for PTY checks
-    bins, build_ms, build_err = ensure_binaries(out_dir, target_dir)
+    # Ensure binaries for PTY checks (fail closed on stale binaries under --skip-cargo-sweeps)
+    bins, build_ms, build_err, freshness = ensure_binaries(
+        out_dir,
+        target_dir,
+        skip_build=args.skip_cargo_sweeps,
+        allow_stale=args.allow_stale_binaries,
+    )
+    stale_binary_failure = bool(build_err and build_err.startswith("stale_binary:")) or (
+        args.allow_stale_binaries and not freshness["fresh"]
+    )
+    checks.append(
+        {
+            "id": "binary_freshness",
+            "title": "Prebuilt PTY binaries are fresh relative to HEAD/worktree sources",
+            "status": "pass" if freshness["fresh"] else "fail",
+            "duration_ms": build_ms,
+            "evidence_path": str(out_dir / "vision_scorecard.json"),
+            "details": freshness,
+        }
+    )
     if build_err is not None:
         for check_id, title in (
             ("showcase_45_screens_pty", "PTY sweep of all 45 showcase screens + inline + q-quit"),
@@ -1056,15 +1253,22 @@ def main() -> int:
     ).stdout.strip()
     passed = sum(1 for c in checks if c["status"] == "pass")
     failed = sum(1 for c in checks if c["status"] != "pass")
+    overall_status = (
+        "stale_binary"
+        if stale_binary_failure
+        else ("pass" if failed == 0 else "fail")
+    )
     scorecard = {
         "schema_version": SCHEMA_VERSION,
         "git_commit": git_commit,
         "toolchain": pinned_toolchain(),
         "out_dir": str(out_dir),
+        "binary_freshness": freshness["status"],
+        "binary_hashes": {k: v["sha256"] for k, v in freshness["binaries"].items()},
         "total_checks": len(checks),
         "passed_checks": passed,
         "failed_checks": failed,
-        "status": "pass" if failed == 0 else "fail",
+        "status": overall_status,
         "checks": checks,
     }
     errs = validate_scorecard(scorecard)
@@ -1079,12 +1283,15 @@ def main() -> int:
             {
                 "scorecard_path": str(scorecard_path),
                 "status": scorecard["status"],
+                "binary_freshness": scorecard["binary_freshness"],
                 "passed_checks": passed,
                 "failed_checks": failed,
                 "checks": [{c["id"]: c["status"]} for c in checks],
             }
         )
     )
+    if stale_binary_failure:
+        return 2
     return 0 if failed == 0 else 1
 
 
