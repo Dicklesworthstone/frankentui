@@ -795,10 +795,11 @@ impl RenderThreadPresenter {
     }
 
     fn take_latched_error(&self) -> Option<io::Error> {
-        self.latched_error
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|(k, msg)| io::Error::new(*k, msg.clone())))
+        self.latched_error.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|(k, msg)| io::Error::new(*k, msg.clone()))
+        })
     }
 
     /// Poll for an asynchronous I/O error reported by the background render thread.
@@ -1039,11 +1040,10 @@ impl BackendPresenter for RenderThreadPresenter {
     }
 
     fn last_diff_elapsed(&self) -> Option<Duration> {
-        self.shared
-            .telemetry
-            .lock()
-            .ok()
-            .and_then(|g| g.last_present_timings.map(|t| Duration::from_micros(t.diff_us)))
+        self.shared.telemetry.lock().ok().and_then(|g| {
+            g.last_present_timings
+                .map(|t| Duration::from_micros(t.diff_us))
+        })
     }
 
     fn begin_shutdown(&mut self) -> Result<(), Self::Error> {
@@ -1991,10 +1991,14 @@ mod tests {
         presenter.begin_link_frame();
         let id_a = presenter.pool_and_links_mut().1.register("https://a.test");
         let mut f0 = Buffer::new(10, 4);
-        f0.set(0, 0, Cell::from_char('X').with_attrs(ftui_render::cell::CellAttrs::new(
-            ftui_render::cell::StyleFlags::empty(),
-            id_a,
-        )));
+        f0.set(
+            0,
+            0,
+            Cell::from_char('X').with_attrs(ftui_render::cell::CellAttrs::new(
+                ftui_render::cell::StyleFlags::empty(),
+                id_a,
+            )),
+        );
         presenter.present_ui_owned(f0, None, true).expect("f0");
 
         // Enqueue Frame 1 (no links) without waiting for Frame 0 ACK:
@@ -2011,10 +2015,14 @@ mod tests {
             "in-flight frame protection must prevent link ID aliasing"
         );
         let mut f2 = Buffer::new(10, 4);
-        f2.set(0, 0, Cell::from_char('X').with_attrs(ftui_render::cell::CellAttrs::new(
-            ftui_render::cell::StyleFlags::empty(),
-            id_b,
-        )));
+        f2.set(
+            0,
+            0,
+            Cell::from_char('X').with_attrs(ftui_render::cell::CellAttrs::new(
+                ftui_render::cell::StyleFlags::empty(),
+                id_b,
+            )),
+        );
         presenter.present_ui_owned(f2, None, true).expect("f2");
         presenter.begin_shutdown().expect("shutdown");
 
@@ -2123,7 +2131,9 @@ mod tests {
         let mut buf = Buffer::new(20, 5);
         buf.set(0, 0, Cell::from_char('O'));
         buf.set(1, 0, Cell::from_char('K'));
-        presenter.present_ui_owned(buf, None, true).expect("present");
+        presenter
+            .present_ui_owned(buf, None, true)
+            .expect("present");
         presenter.begin_shutdown().expect("shutdown");
         assert!(String::from_utf8_lossy(&tw.output()).contains("OK"));
     }
