@@ -57,14 +57,28 @@
 //! ```
 
 use std::io::{self, Write};
-use std::sync::Mutex;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
-/// Global sender for the capture channel.
+/// Default bounded capacity of the global stdio capture channel.
+pub const DEFAULT_CAPTURE_CAPACITY: usize = 4096;
+
+#[derive(Clone)]
+struct CaptureSlot {
+    id: u64,
+    tx: mpsc::SyncSender<Vec<u8>>,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Global sender + optional event-loop wakeup hook for the capture channel.
 ///
-/// When `Some`, captured output is routed through the channel.
+/// When `Some`, captured output is routed through the bounded channel.
 /// When `None`, macros fall back to regular stdout/stderr.
-static CAPTURE_TX: Mutex<Option<mpsc::Sender<Vec<u8>>>> = Mutex::new(None);
+static CAPTURE_TX: Mutex<Option<CaptureSlot>> = Mutex::new(None);
+static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
+static CAPTURE_PENDING: AtomicBool = AtomicBool::new(false);
+static DROPPED_MESSAGES: AtomicU64 = AtomicU64::new(0);
+static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Error type for stdio capture operations.
 #[derive(Debug)]
@@ -98,6 +112,7 @@ impl std::error::Error for StdioCaptureError {}
 /// When dropped, the global sender is removed and macros fall back to
 /// regular stdout/stderr.
 pub struct StdioCapture {
+    id: u64,
     rx: mpsc::Receiver<Vec<u8>>,
 }
 
@@ -105,33 +120,92 @@ impl std::fmt::Debug for StdioCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StdioCapture")
             .field("installed", &true)
+            .field("dropped_messages", &self.dropped_messages())
+            .field("dropped_bytes", &self.dropped_bytes())
             .finish()
     }
 }
 
 impl StdioCapture {
-    /// Install the global stdio capture.
+    /// Install the global stdio capture using [`DEFAULT_CAPTURE_CAPACITY`].
     ///
     /// Only one capture can be active at a time. Returns an error if a capture
-    /// is already installed.
+    /// is already installed. Recovers cleanly from a poisoned internal mutex.
     ///
     /// # Errors
     ///
     /// - [`StdioCaptureError::AlreadyInstalled`] if called twice without dropping.
-    /// - [`StdioCaptureError::PoisonedLock`] if the internal lock is poisoned.
     pub fn install() -> Result<Self, StdioCaptureError> {
-        let mut guard = CAPTURE_TX
-            .lock()
-            .map_err(|_| StdioCaptureError::PoisonedLock)?;
+        Self::install_with_capacity(DEFAULT_CAPTURE_CAPACITY)
+    }
+
+    /// Install the global stdio capture with an explicit bounded channel capacity.
+    ///
+    /// A zero capacity is clamped to `1`. When the channel saturates, further
+    /// captures are dropped and counted via [`Self::dropped_messages`] and
+    /// [`Self::dropped_bytes`] rather than growing unboundedly or falling back
+    /// to raw stdout over an active terminal UI.
+    pub fn install_with_capacity(capacity: usize) -> Result<Self, StdioCaptureError> {
+        let mut guard = match CAPTURE_TX.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                CAPTURE_TX.clear_poison();
+                poisoned.into_inner()
+            }
+        };
 
         if guard.is_some() {
             return Err(StdioCaptureError::AlreadyInstalled);
         }
 
-        let (tx, rx) = mpsc::channel();
-        *guard = Some(tx);
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        let id = NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed);
+        DROPPED_MESSAGES.store(0, Ordering::Release);
+        DROPPED_BYTES.store(0, Ordering::Release);
+        CAPTURE_PENDING.store(false, Ordering::Release);
+        *guard = Some(CaptureSlot {
+            id,
+            tx,
+            wakeup: None,
+        });
 
-        Ok(Self { rx })
+        Ok(Self { id, rx })
+    }
+
+    /// Attach or replace a wakeup callback invoked after captured output is
+    /// enqueued so an idle event loop can drain promptly.
+    pub fn set_wakeup_hook(&self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let mut guard = CAPTURE_TX
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(slot) = guard.as_mut()
+            && slot.id == self.id
+        {
+            slot.wakeup = wakeup;
+        }
+    }
+
+    /// Returns `true` if captured bytes are likely waiting to be drained.
+    #[inline]
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        CAPTURE_PENDING.load(Ordering::Acquire)
+    }
+
+    /// Number of captured messages dropped due to channel backpressure since
+    /// this capture guard was installed.
+    #[inline]
+    #[must_use]
+    pub fn dropped_messages(&self) -> u64 {
+        DROPPED_MESSAGES.load(Ordering::Acquire)
+    }
+
+    /// Total bytes dropped due to channel backpressure since this capture guard
+    /// was installed.
+    #[inline]
+    #[must_use]
+    pub fn dropped_bytes(&self) -> u64 {
+        DROPPED_BYTES.load(Ordering::Acquire)
     }
 
     /// Check whether a capture is currently installed.
@@ -151,6 +225,7 @@ impl StdioCapture {
     /// [`TerminalWriter`](crate::TerminalWriter), so captured output flows
     /// through sanitization and the one-writer rule.
     pub fn drain<W: Write>(&self, sink: &mut W) -> io::Result<usize> {
+        CAPTURE_PENDING.store(false, Ordering::Release);
         let mut total = 0;
         while let Ok(bytes) = self.rx.try_recv() {
             sink.write_all(&bytes)?;
@@ -174,15 +249,18 @@ impl Drop for StdioCapture {
         // Remove the global sender so macros fall back to stdout/stderr.
         //
         // Poison recovery rather than `if let Ok`: the guarded value is an
-        // `Option<Sender>`, so a panic cannot leave it half-updated, and
+        // `Option<CaptureSlot>`, so a panic cannot leave it half-updated, and
         // skipping this leaves the sender installed with its receiver already
         // destroyed - the exact state `try_capture` has to clean up after.
         {
             let mut guard = CAPTURE_TX
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            *guard = None;
+            if guard.as_ref().is_some_and(|slot| slot.id == self.id) {
+                *guard = None;
+            }
         }
+        CAPTURE_PENDING.store(false, Ordering::Release);
         // Drain any remaining messages to prevent channel leak.
         while self.rx.try_recv().is_ok() {}
     }
@@ -190,40 +268,61 @@ impl Drop for StdioCapture {
 
 /// Try to send bytes through the capture channel.
 ///
-/// Returns `true` only if the bytes actually reached a live receiver, and
-/// `false` when no capture is installed or the installed sender has no
-/// receiver left. Callers must fall back to direct stdout/stderr on `false`.
+/// Returns `true` if a live capture handled the write (including bounded
+/// backpressure drops, which preserve the one-writer rule instead of falling
+/// back to raw stdout over an active terminal UI), and `false` when no capture
+/// is installed or the installed sender has no receiver left. Callers fall back
+/// to direct stdout/stderr only on `false`.
 ///
 /// This function is designed to be called from the
 /// [`ftui_println!`](crate::ftui_println) and
 /// [`ftui_eprintln!`](crate::ftui_eprintln) macros.
 pub fn try_capture(bytes: &[u8]) -> bool {
-    // Poison recovery: the guarded value is an `Option<Sender>` with no
-    // invariant a panic could break, and this is the output path. Degrading
-    // to "no capture" is a correct answer for one call; staying that way
-    // forever because some unrelated thread panicked is not.
-    let mut guard = CAPTURE_TX
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    // Clone the sender + wakeup handle and release CAPTURE_TX BEFORE allocating
+    // or sending so concurrent writers do not serialize behind the mutex.
+    let slot = {
+        let guard = CAPTURE_TX
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.clone()
+    };
 
-    let Some(tx) = guard.as_ref() else {
+    let Some(slot) = slot else {
         return false;
     };
-    if tx.send(bytes.to_vec()).is_ok() {
-        return true;
-    }
 
-    // The send failed, which for an `mpsc::Sender` means one thing: the
-    // receiver is gone. That happens when a `StdioCapture` was dropped
-    // without this sender being cleared.
-    //
-    // Returning `true` here - as this used to - told the caller the bytes had
-    // been captured when they had in fact been thrown away, so `ftui_println!`
-    // skipped its stdout fallback and the line vanished with no trace.
-    // Report the truth, and drop the dead sender so `is_installed` stops
-    // claiming a capture is running and later writes take the fast path.
-    *guard = None;
-    false
+    match slot.tx.try_send(bytes.to_vec()) {
+        Ok(()) => {
+            CAPTURE_PENDING.store(true, Ordering::Release);
+            if let Some(wakeup) = slot.wakeup {
+                wakeup();
+            }
+            true
+        }
+        Err(mpsc::TrySendError::Full(dropped)) => {
+            DROPPED_MESSAGES.fetch_add(1, Ordering::Relaxed);
+            DROPPED_BYTES.fetch_add(dropped.len() as u64, Ordering::Relaxed);
+            CAPTURE_PENDING.store(true, Ordering::Release);
+            if let Some(wakeup) = slot.wakeup {
+                wakeup();
+            }
+            // Keep one-writer integrity: a saturated capture channel must NOT
+            // bypass into raw stdout over an active terminal UI.
+            true
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            // Receiver is gone: clear the stale slot if it is still ours and
+            // report `false` so callers fall back to stdout/stderr.
+            let mut guard = CAPTURE_TX
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if guard.as_ref().is_some_and(|cur| cur.id == slot.id) {
+                *guard = None;
+            }
+            CAPTURE_PENDING.store(false, Ordering::Release);
+            false
+        }
+    }
 }
 
 /// A [`Write`] adapter that sends bytes through the capture channel.
@@ -313,14 +412,35 @@ mod tests {
     }
 
     #[test]
+    fn install_recovers_from_poisoned_lock_without_clear_poison() {
+        let _g = serial();
+        let _ = std::thread::spawn(|| {
+            let _held = CAPTURE_TX.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("poison CAPTURE_TX before install");
+        })
+        .join();
+        assert!(CAPTURE_TX.is_poisoned());
+
+        // Production install() must recover cleanly instead of trapping forever.
+        let capture = StdioCapture::install().expect("install must recover from poisoned lock");
+        assert!(!CAPTURE_TX.is_poisoned());
+        assert!(try_capture(b"recovered-install\n"));
+        assert_eq!(capture.drain_to_string(), "recovered-install\n");
+    }
+
+    #[test]
     fn try_capture_reports_failure_when_the_receiver_is_gone() {
         let _g = serial();
 
         // A sender installed with no receiver behind it: the state a
         // `StdioCapture` leaves if its `Drop` could not clear the global slot.
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
         drop(rx);
-        *CAPTURE_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        *CAPTURE_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(CaptureSlot {
+            id: 999_999,
+            tx,
+            wakeup: None,
+        });
 
         assert!(
             !try_capture(b"vanished\n"),

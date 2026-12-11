@@ -802,6 +802,9 @@ pub struct TerminalWriter<W: Write> {
     diff_regime: DiffRegime,
     /// Number of consecutive frames spent in the current diff regime.
     diff_regime_frames: u64,
+    /// Suppresses `release_terminal_state` during `Drop` once an explicit
+    /// owner (such as Mode B shutdown or cancellation) has already handled it.
+    terminal_state_released_for_drop: bool,
 }
 
 impl<W: Write> TerminalWriter<W> {
@@ -960,6 +963,7 @@ impl<W: Write> TerminalWriter<W> {
             last_present_timings: None,
             diff_regime: DiffRegime::Sparse,
             diff_regime_frames: 0,
+            terminal_state_released_for_drop: false,
         }
     }
 
@@ -1245,6 +1249,56 @@ impl<W: Write> TerminalWriter<W> {
             buffer.reset_for_frame();
         }
         buffer
+    }
+
+    /// Dirty-span tracking configuration applied to render buffers.
+    #[cfg(feature = "render-thread")]
+    #[inline]
+    pub(crate) fn dirty_span_config(&self) -> DirtySpanConfig {
+        self.diff_config.dirty_span_config
+    }
+
+    /// Take the displaced spare buffer after a present so an async presenter
+    /// can recycle it back to the render loop without reallocating.
+    #[cfg(feature = "render-thread")]
+    #[inline]
+    pub(crate) fn take_spare_buffer(&mut self) -> Option<Buffer> {
+        self.spare_buffer.take()
+    }
+
+    /// Extract the compact dirty-witness baseline of the last presented buffer.
+    #[cfg(feature = "render-thread")]
+    #[inline]
+    pub(crate) fn prev_buffer_dirty_baseline(&self) -> Option<ftui_render::buffer::DirtyBaseline> {
+        self.prev_buffer.as_ref().map(Buffer::dirty_baseline)
+    }
+
+    /// Estimate bytes occupied by buffers currently resident in this writer.
+    #[cfg(feature = "render-thread")]
+    #[must_use]
+    pub(crate) fn estimate_buffer_memory_bytes(&self) -> usize {
+        let mut total = 0;
+        if let Some(b) = &self.prev_buffer {
+            total += b.width() as usize * b.height() as usize * 16;
+        }
+        if let Some(b) = &self.stale_frame {
+            total += b.width() as usize * b.height() as usize * 16;
+        }
+        if let Some(b) = &self.spare_buffer {
+            total += b.width() as usize * b.height() as usize * 16;
+        }
+        if let Some(b) = &self.clone_buf {
+            total += b.width() as usize * b.height() as usize * 16;
+        }
+        total
+    }
+
+    /// Suppress drop-time terminal teardown emission (used by Mode B after an
+    /// explicit panic-aware release or cancelled shutdown).
+    #[cfg(feature = "render-thread")]
+    #[inline]
+    pub(crate) fn suppress_drop_release(&mut self) {
+        self.terminal_state_released_for_drop = true;
     }
 
     /// Get the current terminal width.
@@ -4023,7 +4077,9 @@ impl<W: Write> TerminalWriter<W> {
 
     /// Internal cleanup on drop.
     fn cleanup(&mut self) {
-        self.release_terminal_state();
+        if !self.terminal_state_released_for_drop {
+            self.release_terminal_state();
+        }
         if let Some(ref mut trace) = self.render_trace {
             let _ = trace.finish(None);
         }
@@ -4059,13 +4115,19 @@ impl<W: Write> TerminalWriter<W> {
     /// already printed its message, and the stream would erase UI rows it
     /// may sit on.
     fn release_terminal_state(&mut self) {
+        self.release_terminal_state_with_panic(std::thread::panicking());
+    }
+
+    /// Release terminal state with an explicit panic flag (used by Mode B when
+    /// the main thread is unwinding while teardown executes on the worker).
+    pub(crate) fn release_terminal_state_with_panic(&mut self, panicking: bool) {
         // Teardown bytes must not interleave with another thread's emission
         // batch (bd-kdn7n item 2); reentrant so Drop-under-lock is safe.
         let _output_guard = terminal_output_lock();
         if self.presenter.is_none() {
             return; // Presenter already taken (via into_inner)
         }
-        if !std::thread::panicking() {
+        if !panicking {
             // Lines held across a resize go below what the screen shows:
             // no UI is drawn at the new geometry, so nothing is erased.
             let without_ui = self.holding_logs_across_resize();

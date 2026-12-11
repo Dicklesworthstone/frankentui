@@ -336,8 +336,8 @@ Every component crate includes inline `#[cfg(test)]` unit tests alongside the im
 - Error conditions
 
 Cross-component integration tests live in each crate's own `tests/`
-directory -- <!-- fact:integration_test_files -->304<!-- /fact --> files across the workspace, the largest being `ftui-runtime`
-(<!-- fact:integration_tests_runtime -->53<!-- /fact -->), `ftui-harness` (<!-- fact:integration_tests_harness -->49<!-- /fact -->) and `ftui-demo-showcase` (<!-- fact:integration_tests_showcase -->46<!-- /fact -->).
+directory -- <!-- fact:integration_test_files -->306<!-- /fact --> files across the workspace, the largest being `ftui-runtime`
+(<!-- fact:integration_tests_runtime -->55<!-- /fact -->), `ftui-harness` (<!-- fact:integration_tests_harness -->49<!-- /fact -->) and `ftui-demo-showcase` (<!-- fact:integration_tests_showcase -->46<!-- /fact -->).
 
 **Not** in the repository-root `tests/`. That directory holds fixtures,
 baselines and captured artifacts, contains no `.rs` files, and could not run

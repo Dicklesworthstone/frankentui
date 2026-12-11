@@ -73,8 +73,8 @@ mod unix_impl {
         MOUSE_ENABLE_PIXEL_MUX_SAFE,
     };
     use ftui_core::session_teardown::{
-        KittyPopLatch, TeardownPlan, install_chained_panic_hook, terminal_output_lock,
-        write_deferred_panic_reports,
+        KittyPopLatch, SessionLifecycleAutomaton, TeardownPlan, install_chained_panic_hook,
+        terminal_output_lock, write_deferred_panic_reports,
     };
     use ftui_core::terminal_capabilities::TerminalCapabilities;
     #[cfg(test)]
@@ -86,7 +86,7 @@ mod unix_impl {
     use signal_hook::iterator::Signals;
 
     #[cfg(unix)]
-    static TTY_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static TTY_SESSION_LIFECYCLE: SessionLifecycleAutomaton = SessionLifecycleAutomaton::new();
 
     // ── Debug Input Tracing ──────────────────────────────────────────────────
 
@@ -293,7 +293,7 @@ mod unix_impl {
 
     #[cfg(unix)]
     fn best_effort_termination_cleanup() {
-        if !TTY_SESSION_ACTIVE.swap(false, Ordering::SeqCst) {
+        if !TTY_SESSION_LIFECYCLE.try_claim_teardown() {
             return;
         }
         let caps = TerminalCapabilities::with_overrides();
@@ -330,7 +330,7 @@ mod unix_impl {
     #[cfg(unix)]
     fn install_abort_panic_hook() {
         install_chained_panic_hook("ftui-tty", best_effort_termination_cleanup, || {
-            TTY_SESSION_ACTIVE.load(Ordering::SeqCst)
+            TTY_SESSION_LIFECYCLE.is_active()
         });
     }
 
@@ -383,6 +383,10 @@ mod unix_impl {
     pub struct RawModeGuard {
         original_termios: nix::sys::termios::Termios,
         tty: std::fs::File,
+        /// Set while the session is suspended for job control so dropping the
+        /// guard while stopped performs zero `tcsetattr` calls against the
+        /// foreground shell's termios.
+        disarmed: AtomicBool,
     }
 
     #[cfg(unix)]
@@ -408,6 +412,7 @@ mod unix_impl {
             Ok(Self {
                 original_termios,
                 tty,
+                disarmed: AtomicBool::new(false),
             })
         }
 
@@ -421,7 +426,10 @@ mod unix_impl {
                 nix::sys::termios::SetArg::TCSANOW,
                 &self.original_termios,
             )
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+            self.disarmed.store(true, Ordering::Release);
+            clear_raw_mode_snapshot();
+            Ok(())
         }
 
         /// Re-enter raw mode after [`restore_original`](Self::restore_original).
@@ -431,26 +439,31 @@ mod unix_impl {
             // TCSANOW, not the TCSAFLUSH of `enter_on`: input typed since the
             // process was continued is the user's, not stale typeahead.
             nix::sys::termios::tcsetattr(&self.tty, nix::sys::termios::SetArg::TCSANOW, &raw)
-                .map_err(io::Error::other)
+                .map_err(io::Error::other)?;
+            store_raw_mode_snapshot(&self.original_termios);
+            self.disarmed.store(false, Ordering::Release);
+            Ok(())
         }
     }
 
     #[cfg(unix)]
     impl Drop for RawModeGuard {
         fn drop(&mut self) {
-            // Best-effort restore — ignore errors during cleanup.
-            //
-            // TCSANOW, not TCSAFLUSH: TCSAFLUSH blocks until the output queue has
-            // drained, so dropping the guard while anything is still unread on the
-            // other side of the tty deadlocks — the drain needs a reader, and the
-            // reader is usually downstream of this drop returning. Entering raw
-            // mode above keeps TCSAFLUSH, where discarding stale typeahead is the
-            // point; on the way out there is nothing to wait for.
-            let _ = nix::sys::termios::tcsetattr(
-                &self.tty,
-                nix::sys::termios::SetArg::TCSANOW,
-                &self.original_termios,
-            );
+            if !self.disarmed.load(Ordering::Acquire) {
+                // Best-effort restore — ignore errors during cleanup.
+                //
+                // TCSANOW, not TCSAFLUSH: TCSAFLUSH blocks until the output queue has
+                // drained, so dropping the guard while anything is still unread on the
+                // other side of the tty deadlocks — the drain needs a reader, and the
+                // reader is usually downstream of this drop returning. Entering raw
+                // mode above keeps TCSAFLUSH, where discarding stale typeahead is the
+                // point; on the way out there is nothing to wait for.
+                let _ = nix::sys::termios::tcsetattr(
+                    &self.tty,
+                    nix::sys::termios::SetArg::TCSANOW,
+                    &self.original_termios,
+                );
+            }
             clear_raw_mode_snapshot();
         }
     }
@@ -1629,7 +1642,7 @@ mod unix_impl {
                     // an unpaired `CSI < u` pop.
                     let _ = KittyPopLatch::try_claim();
                 }
-                TTY_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+                TTY_SESSION_LIFECYCLE.mark_active();
             }
 
             Ok(Self {
@@ -1681,7 +1694,7 @@ mod unix_impl {
             // terminal back to the shell so a termination signal delivered while
             // suspended does not scribble teardown escapes or restore termios
             // over the foreground shell.
-            let was_active = TTY_SESSION_ACTIVE.swap(false, Ordering::SeqCst);
+            let was_active = TTY_SESSION_LIFECYCLE.try_suspend();
             let mut stdout = io::stdout();
             let mouse_disable_seq =
                 mouse_disable_sequence_for_capabilities(self.events.capabilities);
@@ -1698,7 +1711,7 @@ mod unix_impl {
             .and_then(|()| stdout.flush())
             {
                 if was_active {
-                    TTY_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+                    let _ = TTY_SESSION_LIFECYCLE.try_resume();
                 }
                 return Err(err);
             }
@@ -1731,7 +1744,9 @@ mod unix_impl {
             if !session.features.kitty_keyboard {
                 let _ = KittyPopLatch::try_claim();
             }
-            TTY_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+            if !TTY_SESSION_LIFECYCLE.try_resume() {
+                TTY_SESSION_LIFECYCLE.mark_active();
+            }
             let mut stdout = io::stdout();
             let restore: io::Result<()> = (|| {
                 if session.alt_screen {
@@ -1791,7 +1806,12 @@ mod unix_impl {
             // Only run cleanup if we have an active session.
             #[cfg(unix)]
             if self.raw_mode.is_some() {
-                if !TTY_SESSION_ACTIVE.swap(false, Ordering::SeqCst) {
+                if self.suspended.is_some() || !TTY_SESSION_LIFECYCLE.try_claim_teardown() {
+                    // Suspended (foreground shell owns termios and output) or
+                    // already torn down by signal/panic handler: emit 0 bytes
+                    // and leave `RawModeGuard` disarmed so `tcsetattr` is NOT
+                    // called over the foreground shell.
+                    TTY_SESSION_LIFECYCLE.release_to_inactive();
                     return;
                 }
                 // One emission batch, serialized against a frame in flight on
@@ -1829,6 +1849,7 @@ mod unix_impl {
                 // panics recovered during the session print in cooked mode.
                 self.raw_mode = None;
                 let _ = write_deferred_panic_reports(&mut io::stderr());
+                TTY_SESSION_LIFECYCLE.release_to_inactive();
             }
         }
     }
@@ -3294,40 +3315,36 @@ mod unix_impl {
 
             let _latch_guard = kitty_latch_test_lock();
 
-            for (mouse, paste, focus, kitty) in [
-                (true, true, true, true),
-                (true, false, true, false),
-                (false, true, false, true),
-                (false, false, false, false),
-            ] {
-                let mut caps = TerminalCapabilities::modern();
-                caps.mouse_sgr = mouse;
-                caps.bracketed_paste = paste;
-                caps.focus_events = focus;
-                caps.kitty_keyboard = kitty;
+            for in_tmux in [false, true] {
+                for (mouse, paste, focus, kitty) in [
+                    (true, true, true, true),
+                    (true, false, true, false),
+                    (false, true, false, true),
+                    (false, false, false, false),
+                ] {
+                    let mut caps = TerminalCapabilities::modern();
+                    caps.in_tmux = in_tmux;
+                    caps.mouse_sgr = mouse;
+                    caps.bracketed_paste = paste;
+                    caps.focus_events = focus;
+                    caps.kitty_keyboard = kitty;
 
-                let features = BackendFeatures {
-                    mouse_capture: mouse,
-                    bracketed_paste: paste,
-                    focus_events: focus,
-                    kitty_keyboard: kitty,
-                };
+                    let mut core_buf = Vec::new();
+                    KittyPopLatch::release();
+                    best_effort_cleanup_to(&mut core_buf, &caps);
 
-                let mut core_buf = Vec::new();
-                KittyPopLatch::release();
-                best_effort_cleanup_to(&mut core_buf, &caps);
+                    // Each backend must be measured from the same starting state: the
+                    // latch is one-shot, so without this reset the core call above would
+                    // have claimed it and tty would correctly decline to pop again.
+                    let mut tty_buf = Vec::new();
+                    KittyPopLatch::release();
+                    termination_cleanup_to(&mut tty_buf, &caps);
 
-                // Each backend must be measured from the same starting state: the
-                // latch is one-shot, so without this reset the core call above would
-                // have claimed it and tty would correctly decline to pop again.
-                let mut tty_buf = Vec::new();
-                KittyPopLatch::release();
-                write_cleanup_sequence_with_sync_end(&features, true, &mut tty_buf).unwrap();
-
-                assert_eq!(
-                    core_buf, tty_buf,
-                    "core and tty cleanup must produce identical bytes for features={features:?}"
-                );
+                    assert_eq!(
+                        core_buf, tty_buf,
+                        "core and tty best-effort cleanup must produce identical bytes (in_tmux={in_tmux}, mouse={mouse}, paste={paste}, focus={focus}, kitty={kitty})"
+                    );
+                }
             }
         }
 
@@ -3509,12 +3526,13 @@ mod unix_impl {
             // already marked inactive.
             let _serial = signal_counter_lock();
             install_abort_panic_hook();
-            TTY_SESSION_ACTIVE.store(true, Ordering::SeqCst);
+            TTY_SESSION_LIFECYCLE.mark_active();
 
             let recovered = ftui_core::with_panic_cleanup_suppressed(|| {
                 std::panic::catch_unwind(|| panic!("recovered by the runtime"))
             });
-            let still_active = TTY_SESSION_ACTIVE.swap(false, Ordering::SeqCst);
+            let still_active = TTY_SESSION_LIFECYCLE.try_claim_teardown();
+            TTY_SESSION_LIFECYCLE.release_to_inactive();
 
             assert!(recovered.is_err());
             assert!(still_active, "a recovered panic ran the tty teardown");
@@ -3542,7 +3560,7 @@ mod unix_impl {
             // false, so a live backend dropping afterwards took the early return.
             // Same nesting, same lost slot; set the flag here to model that state
             // even though the outer condition is what bites first.
-            TTY_SESSION_ACTIVE.store(false, Ordering::SeqCst);
+            TTY_SESSION_LIFECYCLE.release_to_inactive();
 
             let before = LIVE_SIGNAL_INTERCEPT_SESSIONS.load(Ordering::SeqCst);
             {
@@ -4400,6 +4418,50 @@ mod unix_impl {
                 "best-effort teardown must not emit a duplicate kitty pop after explicit disable"
             );
             KittyPopLatch::release();
+        }
+
+        #[test]
+        fn raw_mode_guard_drop_while_suspended_preserves_foreground_shell_termios() {
+            use nix::pty::openpty;
+            use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+            use std::fs::File;
+
+            let pty = openpty(None, None).expect("openpty");
+            let slave_file = File::from(pty.slave);
+            let slave_probe = slave_file.try_clone().expect("clone slave fd");
+
+            // Enter raw mode on the PTY slave.
+            let guard = RawModeGuard::enter_on(slave_file).expect("enter raw mode");
+            let raw_t = tcgetattr(&slave_probe).expect("tcgetattr raw");
+            assert!(
+                !raw_t.local_flags.contains(LocalFlags::ICANON),
+                "raw mode must clear ICANON"
+            );
+
+            // Suspend: restores original termios and disarms the guard.
+            guard.restore_original().expect("restore_original");
+
+            // Simulate the foreground shell customizing termios while the TUI is stopped
+            // (e.g., turning ECHO off while keeping ICANON on).
+            let mut shell_termios = tcgetattr(&slave_probe).expect("tcgetattr restored");
+            shell_termios.local_flags.insert(LocalFlags::ICANON);
+            shell_termios.local_flags.remove(LocalFlags::ECHO);
+            tcsetattr(&slave_probe, SetArg::TCSANOW, &shell_termios).expect("apply shell termios");
+
+            // Dropping the disarmed guard (e.g., SIGTERM while stopped) must perform
+            // ZERO tcsetattr calls, preserving the foreground shell's termios untouched.
+            drop(guard);
+
+            let after_drop = tcgetattr(&slave_probe).expect("tcgetattr after drop");
+            assert!(
+                after_drop.local_flags.contains(LocalFlags::ICANON),
+                "foreground shell ICANON must remain intact"
+            );
+            assert!(
+                !after_drop.local_flags.contains(LocalFlags::ECHO),
+                "dropping disarmed RawModeGuard must not overwrite foreground shell ECHO flag"
+            );
+            drop(pty.master);
         }
     }
 }

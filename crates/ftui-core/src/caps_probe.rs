@@ -393,14 +393,20 @@ pub fn probe_scroll_region(
         .write(true)
         .open("/dev/tty")
         .ok()?;
-    tty_write
-        .write_all(&scroll_region_self_test_query(region_bottom))
-        .ok()?;
-    tty_write.flush().ok()?;
+    {
+        let _output_guard = crate::session_teardown::terminal_output_lock();
+        tty_write
+            .write_all(&scroll_region_self_test_query(region_bottom))
+            .ok()?;
+        tty_write.flush().ok()?;
+    }
     let reply = read_tty_reply(timeout, |bytes| parse_cpr_response(bytes).is_some());
-    // Always restore, even after a timeout.
-    let _ = tty_write.write_all(SCROLL_REGION_SELF_TEST_RESTORE);
-    let _ = tty_write.flush();
+    // Always restore, even after a timeout, serialized against concurrent teardown.
+    {
+        let _output_guard = crate::session_teardown::terminal_output_lock();
+        let _ = tty_write.write_all(SCROLL_REGION_SELF_TEST_RESTORE);
+        let _ = tty_write.flush();
+    }
     Some(scroll_region_verdict(rows, region_bottom, reply.as_deref()))
 }
 
@@ -735,14 +741,17 @@ fn send_probe_expecting(
         return None;
     }
 
-    // Write query directly to the tty.
-    let mut tty_write = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/tty")
-        .ok()?;
-    tty_write.write_all(query).ok()?;
-    tty_write.flush().ok()?;
-    drop(tty_write);
+    // Write query directly to the tty under the process-wide terminal output
+    // lock so probe bytes never interleave with concurrent signal teardown.
+    {
+        let _output_guard = crate::session_teardown::terminal_output_lock();
+        let mut tty_write = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .ok()?;
+        tty_write.write_all(query).ok()?;
+        tty_write.flush().ok()?;
+    }
 
     read_tty_reply(timeout, is_reply)
 }

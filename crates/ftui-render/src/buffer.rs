@@ -199,6 +199,43 @@ pub struct DirtySpanStats {
     pub max_spans_per_row: usize,
 }
 
+/// Compact dirty-witness baseline extracted from a presented [`Buffer`].
+///
+/// Carries only the geometry, `mutation_gen`, and per-row occupied spans needed
+/// by [`Buffer::reset_for_frame_against_baseline`] so an asynchronous presenter
+/// can seed certified sparse dirty witnesses without retaining or cloning the
+/// entire previous `Buffer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyBaseline {
+    width: u16,
+    height: u16,
+    mutation_gen: u64,
+    occupied_spans: Vec<(u16, u16)>,
+}
+
+impl DirtyBaseline {
+    /// Width of the baseline buffer in columns.
+    #[inline]
+    #[must_use]
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    /// Height of the baseline buffer in rows.
+    #[inline]
+    #[must_use]
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    /// Mutation generation token of the baseline buffer.
+    #[inline]
+    #[must_use]
+    pub fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
+    }
+}
+
 /// A 2D grid of terminal cells.
 ///
 /// # Example
@@ -1489,8 +1526,60 @@ impl Buffer {
     /// stay cleanly un-dirty, enabling certified narrow/skip diffs in live
     /// immediate-mode `Program` loops (`bd-n1e59`). Falls back to
     /// [`Self::reset_for_frame`] if dimensions differ.
+    /// Extract a compact dirty-witness baseline for sparse frame reuse.
+    ///
+    /// Carries only geometry, `mutation_gen`, and per-row occupied spans so an
+    /// asynchronous presenter (e.g. Mode B render thread) can seed
+    /// [`Self::reset_for_frame_against_baseline`] without retaining or cloning
+    /// the entire previous `Buffer`.
+    #[must_use]
+    pub fn dirty_baseline(&self) -> DirtyBaseline {
+        DirtyBaseline {
+            width: self.width,
+            height: self.height,
+            mutation_gen: self.mutation_gen,
+            occupied_spans: self.occupied_spans.clone(),
+        }
+    }
+
+    /// Reset a reused buffer for a new immediate-mode frame while keeping its
+    /// dirty state sound relative to `prev`.
+    ///
+    /// Unlike [`Self::reset_for_frame`], this only clears the spans previously
+    /// written into `self` and seeds dirty spans for cells occupied in `prev`
+    /// without marking those rows dirty-all. When `self` is subsequently
+    /// rendered and diffed against `prev`, every cell that was present in
+    /// `prev` or newly written in `self` is covered by dirty tracking, so
+    /// [`BufferDiff::compute_dirty`] and [`BufferDiff::compute_dirty_spans`]
+    /// remain exact without scanning untouched rows.
     pub fn reset_for_frame_against(&mut self, prev: &Buffer) {
-        if self.width != prev.width || self.height != prev.height {
+        self.reset_for_frame_against_parts(
+            prev.width,
+            prev.height,
+            prev.mutation_gen,
+            &prev.occupied_spans,
+        );
+    }
+
+    /// Reset a reused buffer against a compact [`DirtyBaseline`] captured from
+    /// the last committed frame.
+    pub fn reset_for_frame_against_baseline(&mut self, baseline: &DirtyBaseline) {
+        self.reset_for_frame_against_parts(
+            baseline.width,
+            baseline.height,
+            baseline.mutation_gen,
+            &baseline.occupied_spans,
+        );
+    }
+
+    fn reset_for_frame_against_parts(
+        &mut self,
+        prev_width: u16,
+        prev_height: u16,
+        prev_mutation_gen: u64,
+        prev_occupied_spans: &[(u16, u16)],
+    ) {
+        if self.width != prev_width || self.height != prev_height {
             self.reset_for_frame();
             return;
         }
@@ -1527,13 +1616,13 @@ impl Buffer {
         self.dirty_span_overflows = 0;
         self.dirty_cells = 0;
         self.dirty_all = false;
-        self.mutation_gen = prev.mutation_gen;
-        self.dirty_baseline_gen = Some(prev.mutation_gen);
+        self.mutation_gen = prev_mutation_gen;
+        self.dirty_baseline_gen = Some(prev_mutation_gen);
 
         // 3. Seed dirty state for every span occupied by `prev` so cells that
         //    disappear on the upcoming frame are guaranteed to be diffed and
         //    erased without marking `self` occupied on those rows.
-        for (y, &(px0, px1)) in prev.occupied_spans.iter().enumerate() {
+        for (y, &(px0, px1)) in prev_occupied_spans.iter().enumerate() {
             if px0 < px1 {
                 self.mark_dirty_span_internal(y as u16, px0, px1, false);
             }

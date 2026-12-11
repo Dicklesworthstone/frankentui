@@ -73,6 +73,8 @@ pub struct GraphemePool {
     lookup: AHashMap<String, GraphemeId>,
     /// Free slot indices for reuse.
     free_list: Vec<u32>,
+    /// Monotonic revision bumped whenever slot->string mappings change.
+    generation: u64,
 }
 
 impl GraphemePool {
@@ -83,6 +85,7 @@ impl GraphemePool {
             generations: Vec::new(),
             lookup: AHashMap::new(),
             free_list: Vec::new(),
+            generation: 0,
         }
     }
 
@@ -93,7 +96,15 @@ impl GraphemePool {
             generations: Vec::with_capacity(capacity),
             lookup: AHashMap::with_capacity(capacity),
             free_list: Vec::new(),
+            generation: 0,
         }
+    }
+
+    /// Monotonic mutation generation for change detection across async presenters.
+    #[inline]
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Number of active (non-free) slots.
@@ -182,6 +193,7 @@ impl GraphemePool {
         }
 
         self.lookup.insert(text.to_string(), id);
+        self.generation = self.generation.wrapping_add(1);
         id
     }
 
@@ -253,6 +265,7 @@ impl GraphemePool {
                 self.slots[slot_idx] = None;
                 // Add to free list
                 self.free_list.push(slot_idx as u32);
+                self.generation = self.generation.wrapping_add(1);
             }
         }
     }
@@ -294,6 +307,7 @@ impl GraphemePool {
         // Descending push so reuse allocates from slot 0 upward, matching a
         // fresh pool's allocation order.
         self.free_list.extend((0..self.slots.len() as u32).rev());
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Allocate a slot index, reusing from free list if possible.
@@ -320,6 +334,14 @@ impl GraphemePool {
     /// This should be called periodically (e.g. every N frames) passing the
     /// current front and back buffers to prevent memory leaks in long-running apps.
     pub fn gc(&mut self, buffers: &[&Buffer]) {
+        self.gc_with_ids(buffers, &[]);
+    }
+
+    /// Garbage collect graphemes not referenced by `buffers` or `extra_ids`.
+    ///
+    /// Allows callers (such as an asynchronous render thread presenter) to keep
+    /// in-flight grapheme IDs alive without cloning entire [`Buffer`]s.
+    pub fn gc_with_ids(&mut self, buffers: &[&Buffer], extra_ids: &[GraphemeId]) {
         // 1. Reset
         for slot in self.slots.iter_mut().flatten() {
             slot.refcount = 0;
@@ -341,6 +363,15 @@ impl GraphemePool {
                         }
                     }
                 }
+            }
+        }
+        for &id in extra_ids {
+            let slot_idx = id.slot();
+            if let Some(Some(slot)) = self.slots.get_mut(slot_idx)
+                && let Some(&slot_gen) = self.generations.get(slot_idx)
+                && slot_gen == id.generation()
+            {
+                slot.refcount = slot.refcount.saturating_add(1);
             }
         }
 
@@ -365,8 +396,11 @@ impl GraphemePool {
             }
         }
 
-        for text in keys_to_remove {
-            self.lookup.remove(&text);
+        if !keys_to_remove.is_empty() {
+            for text in keys_to_remove {
+                self.lookup.remove(&text);
+            }
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 }

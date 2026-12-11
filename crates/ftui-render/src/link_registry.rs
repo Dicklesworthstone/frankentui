@@ -41,6 +41,8 @@ pub struct LinkRegistry {
     free_list: Vec<u32>,
     /// Optional admission and retention policy for frame-scoped links.
     frame: Option<FrameLinks>,
+    /// Monotonic revision bumped whenever slot->URL mappings change.
+    generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +66,15 @@ impl LinkRegistry {
             lookup: AHashMap::new(),
             free_list: Vec::new(),
             frame: None,
+            generation: 0,
         }
+    }
+
+    /// Monotonic mutation generation for change detection across async presenters.
+    #[inline]
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Create a registry admitting at most `limit` distinct link IDs per frame.
@@ -104,6 +114,14 @@ impl LinkRegistry {
     /// buffer after a skipped render: ID reuse could hide a changed URL from
     /// a cell diff when its visible label stays the same.
     pub fn begin_frame(&mut self, buffers: &[&Buffer]) {
+        self.begin_frame_with_ids(buffers, &[]);
+    }
+
+    /// Retain IDs in `buffers` and `extra_ids` and begin a new admission interval.
+    ///
+    /// Allows callers (such as an asynchronous render thread presenter) to keep
+    /// in-flight link IDs protected without cloning entire [`Buffer`]s.
+    pub fn begin_frame_with_ids(&mut self, buffers: &[&Buffer], extra_ids: &[u32]) {
         let Some(frame) = &mut self.frame else {
             return;
         };
@@ -116,6 +134,12 @@ impl LinkRegistry {
                 }
             }
         }
+        for &id in extra_ids {
+            if self.links.get(id as usize).is_some_and(Option::is_some) {
+                frame.protected.insert(id);
+            }
+        }
+        let mut freed_any = false;
         for (index, slot) in self.links.iter_mut().enumerate().skip(1) {
             let id = index as u32;
             if !frame.protected.contains(&id)
@@ -123,7 +147,11 @@ impl LinkRegistry {
             {
                 self.lookup.remove(&url);
                 self.free_list.push(id);
+                freed_any = true;
             }
+        }
+        if freed_any {
+            self.generation = self.generation.wrapping_add(1);
         }
         frame.admitted.clear();
     }
@@ -181,6 +209,7 @@ impl LinkRegistry {
             };
             self.links[id as usize] = Some(url.to_string());
             self.lookup.insert(url.to_string(), id);
+            self.generation = self.generation.wrapping_add(1);
             id
         };
 
@@ -222,6 +251,7 @@ impl LinkRegistry {
         if let Some(url) = slot.take() {
             self.lookup.remove(&url);
             self.free_list.push(id);
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -240,6 +270,7 @@ impl LinkRegistry {
             frame.admitted.clear();
             frame.protected.clear();
         }
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Number of registered links.

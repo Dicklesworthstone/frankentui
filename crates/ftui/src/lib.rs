@@ -102,6 +102,8 @@ pub use ftui_runtime::{
     TerminalWriter, TickDecision, TickStrategy, TickStrategyKind, UiAnchor, current_locale,
     detect_system_locale, file_watcher, set_locale, tick_every,
 };
+#[cfg(all(feature = "runtime", feature = "render-thread"))]
+pub use ftui_runtime::{OutMsg, RenderThread, RenderThreadPresenter};
 
 // --- Widget traits ----------------------------------------------------------
 

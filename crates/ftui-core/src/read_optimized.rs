@@ -139,12 +139,18 @@ impl<T: Clone + Send + Sync> RwLockStore<T> {
 impl<T: Clone + Send + Sync> ReadOptimized<T> for RwLockStore<T> {
     #[inline]
     fn load(&self) -> T {
-        self.inner.read().expect("RwLock poisoned").clone()
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     #[inline]
     fn store(&self, val: T) {
-        *self.inner.write().expect("RwLock poisoned") = val;
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = val;
     }
 }
 
@@ -171,12 +177,18 @@ impl<T: Clone + Send + Sync> MutexStore<T> {
 impl<T: Clone + Send + Sync> ReadOptimized<T> for MutexStore<T> {
     #[inline]
     fn load(&self) -> T {
-        self.inner.lock().expect("Mutex poisoned").clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     #[inline]
     fn store(&self, val: T) {
-        *self.inner.lock().expect("Mutex poisoned") = val;
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = val;
     }
 }
 
@@ -489,5 +501,30 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn rwlock_and_mutex_stores_recover_from_poisoned_locks_without_panicking() {
+        let rw = Arc::new(RwLockStore::new(42u64));
+        let rw_clone = Arc::clone(&rw);
+        let _ = thread::spawn(move || {
+            let _guard = rw_clone.inner.write().unwrap();
+            panic!("poison RwLockStore intentionally");
+        })
+        .join();
+        assert_eq!(rw.load(), 42);
+        rw.store(99);
+        assert_eq!(rw.load(), 99);
+
+        let mx = Arc::new(MutexStore::new(7u64));
+        let mx_clone = Arc::clone(&mx);
+        let _ = thread::spawn(move || {
+            let _guard = mx_clone.inner.lock().unwrap();
+            panic!("poison MutexStore intentionally");
+        })
+        .join();
+        assert_eq!(mx.load(), 7);
+        mx.store(123);
+        assert_eq!(mx.load(), 123);
     }
 }

@@ -129,11 +129,6 @@ impl EvidenceSinkConfig {
     /// UI draws on: JSONL written there lands in the middle of frames,
     /// breaking the one-writer rule (bd-g00-root-epic-ewths.33.4). Piped or
     /// redirected stdout stays allowed.
-    #[cfg(any(
-        test,
-        feature = "crossterm-compat",
-        all(feature = "native-backend", unix)
-    ))]
     pub(crate) fn check_terminal_ui_stdout(&self, stdout_is_terminal: bool) -> io::Result<()> {
         if self.enabled
             && stdout_is_terminal
@@ -152,6 +147,8 @@ impl EvidenceSinkConfig {
 struct EvidenceSinkInner {
     writer: BufWriter<Box<dyn Write + Send>>,
     flush_on_write: bool,
+    /// Whether this sink targets process stdout (serialized with terminal output).
+    is_stdout: bool,
     /// Maximum bytes allowed. `0` means unlimited.
     max_bytes: u64,
     /// Whether the size cap is enforced for this sink.
@@ -209,6 +206,7 @@ impl EvidenceSink {
                 }
             };
 
+        let is_stdout = matches!(&config.destination, EvidenceSinkDestination::Stdout);
         let cap_enabled = matches!(&config.destination, EvidenceSinkDestination::File(_));
         let already_capped =
             cap_enabled && config.max_bytes > 0 && existing_bytes >= config.max_bytes;
@@ -216,6 +214,7 @@ impl EvidenceSink {
         let inner = EvidenceSinkInner {
             writer: BufWriter::new(writer),
             flush_on_write: config.flush_on_write,
+            is_stdout,
             max_bytes: config.max_bytes,
             cap_enabled,
             bytes_written: existing_bytes,
@@ -235,6 +234,7 @@ impl EvidenceSink {
             inner: Arc::new(Mutex::new(EvidenceSinkInner {
                 writer: BufWriter::new(Box::new(writer)),
                 flush_on_write: true,
+                is_stdout: false,
                 max_bytes: 0,
                 cap_enabled: false,
                 bytes_written: 0,
@@ -273,6 +273,9 @@ impl EvidenceSink {
             return Ok(());
         }
 
+        let _output_guard = inner
+            .is_stdout
+            .then(ftui_core::session_teardown::terminal_output_lock);
         inner.writer.write_all(line.as_bytes())?;
         inner.writer.write_all(b"\n")?;
         inner.bytes_written = new_total.unwrap_or(u64::MAX);
@@ -288,6 +291,9 @@ impl EvidenceSink {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        let _output_guard = inner
+            .is_stdout
+            .then(ftui_core::session_teardown::terminal_output_lock);
         inner.writer.flush()
     }
 }
@@ -523,6 +529,7 @@ mod tests {
             inner: Arc::new(Mutex::new(EvidenceSinkInner {
                 writer: BufWriter::new(Box::new(io::sink())),
                 flush_on_write: true,
+                is_stdout: false,
                 max_bytes: u64::MAX,
                 cap_enabled: true,
                 bytes_written: u64::MAX - 1,

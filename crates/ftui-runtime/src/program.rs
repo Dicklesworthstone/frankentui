@@ -4266,13 +4266,27 @@ impl<M: Send + 'static> AsupersyncTaskExecutor<M> {
         crate::effect_system::record_queue_enqueue(self.handles.len() as u64 + 1);
         let sender = self.result_sender.clone();
         let evidence_sink = self.evidence_sink.clone();
-        let handle = self
-            .runtime
-            .spawn_blocking(move || {
-                let _ = run_task_closure(task, "asupersync", evidence_sink.as_ref(), &sender);
-                crate::effect_system::record_queue_processed();
-            })
-            .expect("asupersync blocking pool must be configured");
+        let Some(handle) = self.runtime.spawn_blocking(move || {
+            let _ = run_task_closure(task, "asupersync", evidence_sink.as_ref(), &sender);
+            crate::effect_system::record_queue_processed();
+        }) else {
+            self.dropped = self.dropped.saturating_add(1);
+            crate::effect_system::record_queue_drop("blocking_pool_unavailable");
+            emit_task_executor_backpressure_evidence(
+                self.evidence_sink.as_ref(),
+                "asupersync",
+                "drop",
+                self.handles.len(),
+                self.max_queue_depth,
+                self.dropped,
+            );
+            tracing::warn!(
+                target: crate::telemetry_schema::TARGET_RUNTIME,
+                dropped = self.dropped,
+                "asupersync blocking pool unavailable; dropping Cmd::Task without panicking"
+            );
+            return;
+        };
         self.handles.push(handle);
     }
 
@@ -5681,6 +5695,9 @@ pub struct Program<
     /// Set by `process_a11y_frame` when the tree differed from the previous
     /// frame; `render_frame` then delivers [`Model::on_accessibility`].
     a11y_changed: bool,
+    /// Pending OSC 52 control write that deferred flushing until the next frame
+    /// and must be flushed if that frame is skipped or deferred.
+    pending_osc52_flush: bool,
     /// Announcements dropped by the policy cap in the last frame.
     a11y_dropped: usize,
     /// Input events recovered from bytes the startup capability probes read
@@ -5879,6 +5896,14 @@ impl<M: Model> Program<M, CrosstermEventSource, TerminalPresenter<Stdout>> {
     where
         M::Message: Send + 'static,
     {
+        #[cfg(feature = "render-thread")]
+        if config.render_thread {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ProgramConfig::render_thread is true, which requires RenderThreadPresenter; \
+                 use Program::with_config_render_thread() or AppBuilder::with_render_thread()",
+            ));
+        }
         let (events, initial_features, writer, evidence_sink) =
             open_crossterm_session_and_writer(&config)?;
         Self::with_event_source_and_evidence(
@@ -5935,6 +5960,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
     where
         M::Message: Send + 'static,
     {
+        config
+            .evidence_sink
+            .check_terminal_ui_stdout(io::IsTerminal::is_terminal(&io::stdout()))?;
         let evidence_sink = EvidenceSink::from_config(&config.evidence_sink)?;
         Self::with_event_source_and_evidence(
             model,
@@ -6080,6 +6108,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             a11y_announcements: Vec::new(),
             a11y_pending: None,
             a11y_changed: false,
+            pending_osc52_flush: false,
             a11y_dropped: 0,
             startup_events: Vec::new(),
             startup_parser,
@@ -6271,6 +6300,14 @@ impl<M: Model> Program<M, ftui_tty::TtyBackend, TerminalPresenter<Stdout>> {
     where
         M::Message: Send + 'static,
     {
+        #[cfg(feature = "render-thread")]
+        if config.render_thread {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ProgramConfig::render_thread is true, which requires RenderThreadPresenter; \
+                 use Program::with_native_backend_render_thread() or AppBuilder::with_render_thread()",
+            ));
+        }
         let (backend, features, writer, evidence_sink) = open_native_session_and_writer(&config)?;
         Self::with_event_source_and_evidence(
             model,
@@ -6813,6 +6850,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             // input can present its visual feedback first.
             if self.dirty && (!self.resize_coalescer.has_pending() || resize_yielded_to_input) {
                 self.render_frame()?;
+            } else if self.pending_osc52_flush {
+                self.presenter.flush()?;
+                self.pending_osc52_flush = false;
             }
 
             // Periodic grapheme pool GC
@@ -6959,12 +6999,18 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         if let Err(error) = self.drain_stdio_capture() {
             shutdown_error.get_or_insert(error);
         }
-        #[cfg(feature = "stdio-capture")]
-        {
-            self.stdio_capture = None;
-        }
         if let Err(error) = self.presenter.begin_shutdown() {
             shutdown_error.get_or_insert(error);
+        }
+        // Keep StdioCapture installed across presenter.begin_shutdown() so
+        // concurrent background ftui_println!/ftui_eprintln! calls cannot fall
+        // back to raw stdout while final frame/teardown bytes are flushing.
+        #[cfg(feature = "stdio-capture")]
+        {
+            if let Some(ref capture) = self.stdio_capture {
+                let _ = capture.drain(&mut io::sink());
+            }
+            self.stdio_capture = None;
         }
 
         self.resize_coalescer.flush_summary_to_evidence_sink();
@@ -7759,6 +7805,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 )?;
                 if !self.dirty {
                     self.presenter.flush()?;
+                    self.pending_osc52_flush = false;
+                } else {
+                    self.pending_osc52_flush = true;
                 }
             }
             Cmd::GetClipboard => {
@@ -7766,6 +7815,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                     .write_osc52_query(ftui_core::osc52::ClipboardSelection::Clipboard)?;
                 if !self.dirty {
                     self.presenter.flush()?;
+                    self.pending_osc52_flush = false;
+                } else {
+                    self.pending_osc52_flush = true;
                 }
             }
             Cmd::SetTickStrategy(strategy) => {
@@ -8071,6 +8123,10 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         // skip: a late frame is rendered and presented, and the budget lowers
         // the quality of later frames instead (frankentui#104).
         if self.budget.should_skip_frame() {
+            if self.pending_osc52_flush {
+                self.presenter.flush()?;
+                self.pending_osc52_flush = false;
+            }
             self.budget.record_frame_time(Duration::ZERO);
             let load_snapshot =
                 self.update_load_governor_snapshot(frame_idx, 0.0, conformal_prediction.as_ref());
@@ -8230,7 +8286,12 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             self.presenter
                 .present_ui_owned(buffer, cursor, cursor_visible)?;
         }
-        let present_elapsed = present_start.elapsed();
+        self.pending_osc52_flush = false;
+        let enqueue_elapsed = present_start.elapsed();
+        let present_elapsed = self
+            .presenter
+            .last_async_present_duration()
+            .map_or(enqueue_elapsed, |worker| worker.max(enqueue_elapsed));
 
         if let (Some(checksum), Some(sink)) = (shadow_checksum, self.evidence_sink.as_ref()) {
             let frame = self.shadow_frame_idx;
@@ -8790,7 +8851,21 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         if self.subscriptions.may_have_pending_messages() {
             return Duration::ZERO;
         }
-        let timeout = self.tick_or_poll_timeout();
+        #[cfg(feature = "stdio-capture")]
+        if self
+            .stdio_capture
+            .as_ref()
+            .is_some_and(crate::stdio_capture::StdioCapture::has_pending)
+        {
+            return Duration::ZERO;
+        }
+        let mut timeout = self.tick_or_poll_timeout();
+        #[cfg(feature = "stdio-capture")]
+        if self.stdio_capture.is_some() {
+            // Bound idle poll sleep so background ftui_println!/ftui_eprintln!
+            // drains promptly even when no tick rate is configured.
+            timeout = timeout.min(Duration::from_millis(16));
+        }
         match self
             .gesture_recognizer
             .as_ref()
@@ -14071,6 +14146,7 @@ mod tests {
             a11y_announcements: Vec::new(),
             a11y_pending: None,
             a11y_changed: false,
+            pending_osc52_flush: false,
             a11y_dropped: 0,
             startup_events: Vec::new(),
             startup_parser,

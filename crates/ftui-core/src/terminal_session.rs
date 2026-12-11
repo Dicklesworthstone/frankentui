@@ -77,14 +77,16 @@
 
 use std::env;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::event::Event;
 use crate::session_teardown::seq;
 use crate::session_teardown::{
-    KittyPopLatch, TeardownPlan, install_chained_panic_hook, panic_cleanup_suppressed,
-    terminal_output_lock, write_deferred_panic_reports,
+    KittyPopLatch, SessionLifecycleAutomaton, TeardownPlan, install_chained_panic_hook,
+    panic_cleanup_suppressed, terminal_output_lock, write_deferred_panic_reports,
 };
 use crate::terminal_capabilities::TerminalCapabilities;
 
@@ -222,17 +224,14 @@ const MOUSE_DISABLE_SEQ: &[u8] = seq::MOUSE_DISABLE;
 // clearing any leaked SGR-pixel mode.
 const MOUSE_DISABLE_MUX_SAFE_SEQ: &[u8] = seq::MOUSE_DISABLE_MUX_SAFE;
 
-static TERMINAL_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SESSION_LIFECYCLE: SessionLifecycleAutomaton = SessionLifecycleAutomaton::new();
 
 #[derive(Debug)]
 struct SessionLock;
 
 impl SessionLock {
     fn acquire() -> io::Result<Self> {
-        if TERMINAL_SESSION_ACTIVE
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        if !SESSION_LIFECYCLE.try_activate() {
             return Err(io::Error::other("TerminalSession already active"));
         }
         // This session has not begun tearing down. `EXPLICIT_TEARDOWN_STARTED`
@@ -249,7 +248,7 @@ impl SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        TERMINAL_SESSION_ACTIVE.store(false, Ordering::SeqCst);
+        SESSION_LIFECYCLE.release_to_inactive();
     }
 }
 
@@ -572,6 +571,11 @@ impl TerminalSession {
             Self::enable_kitty_keyboard(&mut stdout)?;
             #[cfg(feature = "tracing")]
             tracing::info!("kitty keyboard enabled");
+        } else {
+            // No kitty keyboard push occurred in this session: pre-claim the
+            // process-global pop latch so best-effort panic/signal cleanup
+            // cannot emit an unpaired `CSI < u` onto an enclosing terminal.
+            let _ = KittyPopLatch::try_claim();
         }
 
         Ok(session)
@@ -1059,6 +1063,10 @@ impl TerminalSession {
             return Ok(true);
         }
         let _output_guard = terminal_output_lock();
+        // Transition Active -> Suspended BEFORE emitting teardown so a
+        // termination signal or panic while suspended sees Suspended and emits
+        // zero escape bytes or raw-mode changes against the foreground shell.
+        let was_active = SESSION_LIFECYCLE.try_suspend();
         let features = SuspendedFeatures {
             alternate_screen: self.alternate_screen_enabled,
             mouse: self.mouse_enabled,
@@ -1083,8 +1091,18 @@ impl TerminalSession {
             leave_alt_screen: features.alternate_screen,
         };
         let mut stdout = io::stdout();
-        plan.write_for_backend(&mut stdout, "crossterm")?;
-        stdout.flush()?;
+        if let Err(err) = plan
+            .write_for_backend(&mut stdout, "crossterm")
+            .and_then(|()| stdout.flush())
+        {
+            if was_active {
+                let _ = SESSION_LIFECYCLE.try_resume();
+            }
+            return Err(err);
+        }
+        if features.kitty_keyboard {
+            let _ = KittyPopLatch::try_claim();
+        }
         // Recorded before the mode change, so a failure below still leaves
         // resume (or drop) with an accurate picture of what is off.
         self.suspended = Some(features);
@@ -1111,6 +1129,10 @@ impl TerminalSession {
         let _output_guard = terminal_output_lock();
         crossterm::terminal::enable_raw_mode()?;
         self.suspended = None;
+        if !features.kitty_keyboard {
+            let _ = KittyPopLatch::try_claim();
+        }
+        let _ = SESSION_LIFECYCLE.try_resume();
         let caps = TerminalCapabilities::with_overrides();
         let mut stdout = io::stdout();
         if features.alternate_screen {
@@ -1172,7 +1194,11 @@ impl TerminalSession {
             return;
         }
 
-        if !TERMINAL_SESSION_ACTIVE.swap(false, Ordering::SeqCst) {
+        if self.suspended.is_some() || !SESSION_LIFECYCLE.try_claim_teardown() {
+            // Already suspended (foreground shell owns the terminal) or already
+            // torn down by a signal/panic handler: emit 0 bytes and perform 0
+            // raw-mode changes, then release exclusivity cleanly.
+            self.suspended = None;
             let _ = self.session_lock.take();
             return;
         }
@@ -1182,9 +1208,9 @@ impl TerminalSession {
 
         // Two conditions, and the latch is the weaker one.
         // `kitty_keyboard_enabled` is the exact question - did *this* session
-        // push? - and the `TERMINAL_SESSION_ACTIVE` swap above already rules
-        // out a best-effort path having popped for this session, because if it
-        // had, that swap would have returned false and we would have returned.
+        // push? - and `SESSION_LIFECYCLE.try_claim_teardown()` above already
+        // rules out a best-effort path having popped for this session, because
+        // if it had, that CAS would have returned false and we would have returned.
         //
         // The latch therefore only ever reads `claimed` here from an *earlier*
         // session, which is why `enable_kitty_keyboard` releases it: without
@@ -1198,7 +1224,10 @@ impl TerminalSession {
         };
 
         let plan = TeardownPlan {
-            emit_sync_end: true,
+            // This session never opens a DEC ?2026h synchronized-output block
+            // (TerminalWriter owns each frame's block and closes it on drop),
+            // and emitting standalone ?2026l violates multiplexer sync policy.
+            emit_sync_end: false,
             reset_scroll_region: true,
             reset_style: true,
             pop_kitty_keyboard: pop_kitty,
@@ -1217,14 +1246,17 @@ impl TerminalSession {
         self.alternate_screen_enabled = false;
 
         let _ = plan.write_for_backend(&mut stdout, "crossterm");
+        if pop_kitty {
+            let _ = KittyPopLatch::try_claim();
+        }
+        // Flush teardown escape bytes BEFORE disabling raw mode (session_teardown.rs invariant).
+        let _ = stdout.flush();
 
         // Exit raw mode last
         let _ = crossterm::terminal::disable_raw_mode();
         #[cfg(feature = "tracing")]
         tracing::info!("terminal raw mode disabled");
 
-        // Flush to ensure cleanup bytes are sent
-        let _ = stdout.flush();
         let _ = write_deferred_panic_reports(&mut io::stderr());
 
         // Release process-wide exclusivity only after terminal state is restored.
@@ -1267,7 +1299,7 @@ fn size_from_env() -> Option<(u16, u16)> {
 
 fn install_panic_hook() {
     install_chained_panic_hook("ftui-core", best_effort_cleanup, || {
-        TERMINAL_SESSION_ACTIVE.load(Ordering::SeqCst)
+        SESSION_LIFECYCLE.is_active()
     });
 }
 
@@ -1280,7 +1312,7 @@ pub fn best_effort_cleanup_for_exit() {
 }
 
 fn best_effort_cleanup() {
-    if panic_cleanup_suppressed() || !TERMINAL_SESSION_ACTIVE.swap(false, Ordering::SeqCst) {
+    if panic_cleanup_suppressed() || !SESSION_LIFECYCLE.try_claim_teardown() {
         return;
     }
     let mut stdout = io::stdout();
@@ -1298,14 +1330,16 @@ pub fn best_effort_cleanup_to(stdout: &mut impl Write, caps: &TerminalCapabiliti
     // hook may fire while the panicking render thread already holds the lock.
     let _output_guard = terminal_output_lock();
 
-    let mut plan = TeardownPlan::from_capabilities(caps, true, true);
+    // Never emit standalone DEC ?2026l during panic/signal cleanup (matches
+    // ftui-tty): neither session owns an open sync block and muxes forbid it.
+    let mut plan = TeardownPlan::from_capabilities(caps, true, false);
     if !KittyPopLatch::try_claim() {
         plan.pop_kitty_keyboard = false;
     }
 
     let _ = plan.write_for_backend(stdout, "crossterm");
-    let _ = crossterm::terminal::disable_raw_mode();
     let _ = stdout.flush();
+    let _ = crossterm::terminal::disable_raw_mode();
 }
 
 #[cfg(unix)]
@@ -1520,6 +1554,43 @@ mod tests {
                 .any(|w| w == KITTY_KEYBOARD_DISABLE),
             "repeat best-effort teardown must NOT emit a second stack pop"
         );
+    }
+
+    #[test]
+    fn best_effort_cleanup_omits_sync_end_and_flushes_bytes() {
+        let _serial = crate::session_teardown::kitty_latch_test_lock();
+        KittyPopLatch::release();
+        let mut caps = TerminalCapabilities::modern();
+        caps.in_tmux = true;
+
+        struct FlushSpy {
+            bytes: Vec<u8>,
+            flushed: bool,
+        }
+        impl Write for FlushSpy {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed = true;
+                Ok(())
+            }
+        }
+
+        let mut spy = FlushSpy {
+            bytes: Vec::new(),
+            flushed: false,
+        };
+        best_effort_cleanup_to(&mut spy, &caps);
+        assert!(spy.flushed, "best_effort_cleanup_to must flush output");
+        assert!(
+            !spy.bytes
+                .windows(seq::SYNC_END.len())
+                .any(|w| w == seq::SYNC_END),
+            "best_effort_cleanup_to must not emit unpaired DEC ?2026l sync end"
+        );
+        KittyPopLatch::release();
     }
 
     /// A session that enables kitty keyboard pushes onto the stack, so it owes

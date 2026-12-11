@@ -206,6 +206,15 @@ pub trait BackendPresenter {
         None
     }
 
+    /// Wall-clock presentation duration of the most recently completed frame
+    /// on an asynchronous render thread, if any.
+    ///
+    /// Synchronous presenters return `None`, causing the runtime loop to use
+    /// the direct elapsed time of [`present_ui_owned`](Self::present_ui_owned).
+    fn last_async_present_duration(&self) -> Option<Duration> {
+        None
+    }
+
     /// Begin shutting down the presenter.
     fn begin_shutdown(&mut self) -> Result<(), Self::Error> {
         Ok(())

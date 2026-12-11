@@ -21,7 +21,7 @@
 
 use std::io;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::terminal_capabilities::TerminalCapabilities;
 
@@ -213,6 +213,165 @@ impl KittyPopLatch {
     #[inline]
     pub fn release() {
         KITTY_POP_LATCH.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Canonical terminal session lifecycle state shared across backends.
+///
+/// Both `ftui-tty::TtyBackend` and `ftui-core::TerminalSession` drive their
+/// exclusivity, job-control suspend/resume, and one-shot teardown through
+/// [`SessionLifecycleAutomaton`] so signal/panic handlers and `Drop` share one
+/// atomic transition contract:
+///
+/// - `Inactive -> Active` on session open
+/// - `Active -> Suspended` on job-control suspend (`SIGTSTP`)
+/// - `Suspended -> Active` on job-control resume (`SIGCONT`)
+/// - `Active -> TornDown` on explicit cleanup, panic hook, or termination signal
+/// - `Suspended | TornDown -> Inactive` once the session finishes releasing ownership
+///
+/// Crucially, `try_claim_teardown` ONLY succeeds from `Active`, so a signal,
+/// panic, or `Drop` while `Suspended` emits zero escape bytes and performs
+/// zero `tcsetattr`/`disable_raw_mode` calls against the foreground shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SessionLifecycleState {
+    /// No live terminal session owns raw mode.
+    Inactive = 0,
+    /// A live terminal session owns raw mode and output.
+    Active = 1,
+    /// The session handed the terminal back to the foreground shell for stop.
+    Suspended = 2,
+    /// Teardown bytes/termios restore have been claimed for the active session.
+    TornDown = 3,
+}
+
+impl SessionLifecycleState {
+    #[inline]
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Active,
+            2 => Self::Suspended,
+            3 => Self::TornDown,
+            _ => Self::Inactive,
+        }
+    }
+}
+
+/// Atomic state machine enforcing one-shot teardown and suspend safety.
+#[derive(Debug)]
+pub struct SessionLifecycleAutomaton {
+    state: AtomicU8,
+}
+
+impl Default for SessionLifecycleAutomaton {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionLifecycleAutomaton {
+    /// Create a new automaton in [`SessionLifecycleState::Inactive`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SessionLifecycleState::Inactive as u8),
+        }
+    }
+
+    /// Observe the current lifecycle state.
+    #[inline]
+    #[must_use]
+    pub fn state(&self) -> SessionLifecycleState {
+        SessionLifecycleState::from_u8(self.state.load(Ordering::SeqCst))
+    }
+
+    /// Returns `true` iff a live (non-suspended, non-torn-down) session is active.
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.state() == SessionLifecycleState::Active
+    }
+
+    /// Returns `true` iff the session is currently suspended for job control.
+    #[inline]
+    #[must_use]
+    pub fn is_suspended(&self) -> bool {
+        self.state() == SessionLifecycleState::Suspended
+    }
+
+    /// Claim exclusive ownership of a new session (`Inactive -> Active`).
+    #[inline]
+    #[must_use]
+    pub fn try_activate(&self) -> bool {
+        self.state
+            .compare_exchange(
+                SessionLifecycleState::Inactive as u8,
+                SessionLifecycleState::Active as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Mark the session active unconditionally (used by backends that track
+    /// exclusivity separately, such as `TtyBackend`).
+    #[inline]
+    pub fn mark_active(&self) {
+        self.state
+            .store(SessionLifecycleState::Active as u8, Ordering::SeqCst);
+    }
+
+    /// Transition `Active -> Suspended` before handing the terminal to the shell.
+    #[inline]
+    #[must_use]
+    pub fn try_suspend(&self) -> bool {
+        self.state
+            .compare_exchange(
+                SessionLifecycleState::Active as u8,
+                SessionLifecycleState::Suspended as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Transition `Suspended -> Active` when resuming from a job-control stop.
+    #[inline]
+    #[must_use]
+    pub fn try_resume(&self) -> bool {
+        self.state
+            .compare_exchange(
+                SessionLifecycleState::Suspended as u8,
+                SessionLifecycleState::Active as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Claim the single teardown right (`Active -> TornDown`).
+    ///
+    /// Returns `false` if the session is `Inactive`, `Suspended`, or already
+    /// `TornDown`.
+    #[inline]
+    #[must_use]
+    pub fn try_claim_teardown(&self) -> bool {
+        self.state
+            .compare_exchange(
+                SessionLifecycleState::Active as u8,
+                SessionLifecycleState::TornDown as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    /// Release the automaton back to [`SessionLifecycleState::Inactive`] after
+    /// teardown or dropping a suspended session.
+    #[inline]
+    pub fn release_to_inactive(&self) {
+        self.state
+            .store(SessionLifecycleState::Inactive as u8, Ordering::SeqCst);
     }
 }
 
@@ -831,5 +990,47 @@ mod tests {
             UNWIND_HOOK_RAN.load(Ordering::SeqCst),
             "hook must run under panic=unwind when session is active"
         );
+    }
+
+    #[test]
+    fn session_lifecycle_automaton_enforces_suspend_and_one_shot_teardown() {
+        let sm = SessionLifecycleAutomaton::new();
+        assert_eq!(sm.state(), SessionLifecycleState::Inactive);
+        assert!(!sm.is_active());
+        assert!(!sm.is_suspended());
+        assert!(!sm.try_claim_teardown());
+        assert!(!sm.try_suspend());
+        assert!(!sm.try_resume());
+
+        assert!(sm.try_activate());
+        assert_eq!(sm.state(), SessionLifecycleState::Active);
+        assert!(sm.is_active());
+        assert!(!sm.try_activate());
+
+        // Suspend transitions Active -> Suspended; signal/panic teardown MUST be refused.
+        assert!(sm.try_suspend());
+        assert_eq!(sm.state(), SessionLifecycleState::Suspended);
+        assert!(sm.is_suspended());
+        assert!(!sm.is_active());
+        assert!(!sm.try_claim_teardown());
+        assert!(!sm.try_suspend());
+
+        // Resume transitions Suspended -> Active.
+        assert!(sm.try_resume());
+        assert_eq!(sm.state(), SessionLifecycleState::Active);
+        assert!(sm.is_active());
+        assert!(!sm.try_resume());
+
+        // First teardown wins; second teardown fails.
+        assert!(sm.try_claim_teardown());
+        assert_eq!(sm.state(), SessionLifecycleState::TornDown);
+        assert!(!sm.try_claim_teardown());
+        assert!(!sm.try_suspend());
+        assert!(!sm.try_resume());
+
+        // Release resets cleanly to Inactive for the next session.
+        sm.release_to_inactive();
+        assert_eq!(sm.state(), SessionLifecycleState::Inactive);
+        assert!(sm.try_activate());
     }
 }
