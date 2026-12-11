@@ -3825,6 +3825,7 @@ impl AppModel {
             let action = crate::tour::TourAction::released(0, input);
             if let Some(event) = tour_action_event(action, self.last_content_area.get(), None) {
                 let _ = self.screens.update(screen, &event);
+                self.sync_screen_history();
             }
         }
         if suppress_quake_release {
@@ -4172,7 +4173,11 @@ impl AppModel {
                 panic!("demo showcase deliberate panic from FTUI_DEMO_PANIC_AFTER_MS");
             }
             AppMsg::ScreenMessage { origin, message } => match message {
-                ScreenMessage::Event(event) => self.screens.update(origin, &event),
+                ScreenMessage::Event(event) => {
+                    let cmd = self.screens.update(origin, &event);
+                    self.sync_screen_history();
+                    cmd
+                }
                 ScreenMessage::Unit => Cmd::None,
                 ScreenMessage::ThemeStudio(screens::theme_studio::ThemeStudioMsg::Noop) => {
                     Cmd::None
@@ -4213,6 +4218,7 @@ impl AppModel {
                         .quake_easter_egg_mut(|s| s.set_explicit_key_release(true));
                 }
                 let cmd = self.screens.update(screen, &event);
+                self.sync_screen_history();
                 if screen == ScreenId::QuakeEasterEgg {
                     let explicit =
                         self.tour.is_active() && !self.tour.is_paused() && self.tour.is_holding();
@@ -5142,7 +5148,9 @@ impl AppModel {
                     return self.handle_msg(msg, source);
                 }
 
-                self.screens.update(self.display_screen(), &event)
+                let cmd = self.screens.update(self.display_screen(), &event);
+                self.sync_screen_history();
+                cmd
             }
         }
     }
@@ -5286,16 +5294,29 @@ impl Model for AppModel {
             ])
             .split(area);
 
-        // Navigation row (single-level tab bar)
-        crate::chrome::render_tab_bar(self.display_screen(), frame, chunks[0]);
+        // Navigation row (single-level tab bar styled via active StyleSheet)
+        crate::chrome::render_tab_bar_with_stylesheet(
+            self.display_screen(),
+            Some(&self.stylesheet),
+            frame,
+            chunks[0],
+        );
 
-        // Content area with border
-        let content_block = Block::new()
+        // Content area with border (styled via active StyleSheet)
+        let default_border = theme::content_border();
+        let content_border_style = self
+            .stylesheet
+            .get("chrome.content_border")
+            .unwrap_or(default_border);
+        let mut content_block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .title(self.display_screen().title())
             .title_alignment(Alignment::Center)
-            .style(theme::content_border());
+            .style(content_border_style);
+        if content_border_style != default_border {
+            content_block = content_block.border_style(content_border_style);
+        }
 
         let inner = content_block.inner(chunks[1]);
         self.last_content_area.set(inner);
@@ -5393,7 +5414,12 @@ impl Model for AppModel {
             can_redo,
             undo_description,
         };
-        crate::chrome::render_status_bar(&status_state, frame, chunks[2]);
+        crate::chrome::render_status_bar_with_stylesheet(
+            &status_state,
+            Some(&self.stylesheet),
+            frame,
+            chunks[2],
+        );
 
         if !self.command_palette.is_visible()
             && !self.help_visible
@@ -5724,6 +5750,7 @@ impl AppModel {
             ScreenId::LayoutLab => self.screens.layout_lab.is_splitter_hit(x, y),
             ScreenId::LayoutInspector => self.screens.layout_inspector.is_splitter_hit(x, y),
             ScreenId::KanbanBoard => self.screens.kanban_board.is_drag_handle_hit(x, y),
+            ScreenId::DragDrop => self.screens.drag_drop.is_drag_handle_hit(x, y),
             ScreenId::SnapshotPlayer => self
                 .screens
                 .snapshot_player
@@ -6297,6 +6324,12 @@ impl AppModel {
             self.last_hit_grid.replace(Some(grid.clone()));
         } else {
             self.last_hit_grid.replace(None);
+        }
+    }
+
+    fn sync_screen_history(&mut self) {
+        for cmd in self.screens.drag_drop.take_undo_commands() {
+            self.history.push(cmd);
         }
     }
 
@@ -12645,11 +12678,10 @@ mod tour_pointer_probe {
     use super::*;
     use ftui_render::grapheme_pool::GraphemePool;
 
-    /// Not an assertion: prints where the Dashboard's splitter handle lands as
-    /// a fraction of the content area, so the tour's drag coordinates can be
-    /// derived from a real layout instead of guessed.
+    /// Verifies that the Dashboard's primary splitter handle lands strictly
+    /// inside the laid-out content area across standard terminal viewports so
+    /// guided-tour drag coordinates stay bounded and valid.
     #[test]
-    #[ignore]
     fn probe_splitter_fraction() {
         for (w, h) in [(80u16, 24u16), (120, 40), (160, 50)] {
             let mut app = AppModel::new();
@@ -12658,16 +12690,21 @@ mod tour_pointer_probe {
             let mut frame = Frame::new(w, h, &mut pool);
             app.view(&mut frame);
             let content = app.last_content_area.get();
-            match app.screens.dashboard.primary_splitter_center() {
-                Some((x, y)) => {
-                    let xp = f32::from(x - content.x) / f32::from(content.width);
-                    let yp = f32::from(y - content.y) / f32::from(content.height);
-                    println!(
-                        "{w}x{h}: content={content:?} splitter=({x},{y}) x_pct={xp:.4} y_pct={yp:.4}"
-                    );
-                }
-                None => println!("{w}x{h}: content={content:?} splitter=NOT LAID OUT"),
-            }
+            assert!(
+                !content.is_empty(),
+                "{w}x{h}: dashboard content area should be non-empty"
+            );
+            let (x, y) = app
+                .screens
+                .dashboard
+                .primary_splitter_center()
+                .unwrap_or_else(|| panic!("{w}x{h}: primary splitter was not laid out"));
+            let xp = f32::from(x.saturating_sub(content.x)) / f32::from(content.width);
+            let yp = f32::from(y.saturating_sub(content.y)) / f32::from(content.height);
+            assert!(
+                (0.0..=1.0).contains(&xp) && (0.0..=1.0).contains(&yp),
+                "{w}x{h}: splitter ({x},{y}) out of content bounds {content:?} (xp={xp:.4}, yp={yp:.4})"
+            );
         }
     }
 }

@@ -5408,7 +5408,7 @@ impl Screen for VisualEffectsScreen {
             }
 
             // Render canvas to frame without cloning painter buffers.
-            let canvas = CanvasRef::from_painter(&painter);
+            let canvas = CanvasRef::from_painter(&painter).aria_label("Visual effects canvas");
             if let Some(overlay) = markdown_overlay_area {
                 canvas.render_excluding(canvas_area, frame, overlay);
             } else {

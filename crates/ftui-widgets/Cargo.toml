@@ -34,7 +34,7 @@ ftui-layout = { path = "../ftui-layout", version = "0.11.1" }
 ftui-render = { path = "../ftui-render", version = "0.11.1" }
 ftui-style = { path = "../ftui-style", version = "0.11.1" }
 ftui-runtime = { path = "../ftui-runtime", version = "0.11.1" }
-ftui-text = { path = "../ftui-text", version = "0.11.1", features = ["markup"] }
+ftui-text = { path = "../ftui-text", version = "0.11.1", features = ["markup", "normalization"] }
 web-time = "1.1.0"
 regex = { version = "1.13.2", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }

@@ -21,7 +21,6 @@ use ftui_render::cell::{
 use ftui_render::frame::Frame;
 use ftui_runtime::Cmd;
 use ftui_style::{Style, StyleFlags};
-use ftui_text::search::search_ascii_case_insensitive;
 use ftui_text::{Line, Span, Text, grapheme_count, grapheme_width, graphemes};
 use ftui_widgets::StatefulWidget;
 use ftui_widgets::Widget;
@@ -33,7 +32,7 @@ use ftui_widgets::paragraph::Paragraph;
 use ftui_widgets::progress::{MiniBar, MiniBarColors};
 use ftui_widgets::scrollbar::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
-use super::{HelpEntry, Screen, line_contains_ignore_case};
+use super::{HelpEntry, Screen, line_contains_ignore_case, search_unicode_case_insensitive};
 use crate::app::ScreenId;
 use crate::assets;
 use crate::chrome;
@@ -1315,7 +1314,7 @@ impl CodeExplorer {
 
             // Determine if this is a search match
             let matches = if has_query {
-                search_ascii_case_insensitive(line, query)
+                search_unicode_case_insensitive(line, query)
             } else {
                 Vec::new()
             };

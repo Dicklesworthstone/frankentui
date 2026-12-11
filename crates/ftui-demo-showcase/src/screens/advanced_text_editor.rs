@@ -37,7 +37,7 @@ use ftui_render::frame::Frame;
 use ftui_runtime::Cmd;
 use ftui_style::Style;
 use ftui_text::grapheme_count;
-use ftui_text::search::{SearchResult, search_ascii_case_insensitive};
+use ftui_text::search::SearchResult;
 use ftui_widgets::Widget;
 use ftui_widgets::block::{Alignment, Block};
 use ftui_widgets::borders::{BorderType, Borders};
@@ -45,7 +45,7 @@ use ftui_widgets::input::TextInput;
 use ftui_widgets::paragraph::Paragraph;
 use ftui_widgets::textarea::TextArea;
 
-use super::{HelpEntry, Screen};
+use super::{HelpEntry, Screen, search_unicode_case_insensitive};
 use crate::determinism;
 use crate::theme;
 
@@ -725,6 +725,8 @@ pub struct AdvancedTextEditor {
     layout_search_input: Cell<Rect>,
     /// Replace input hit rect for mouse focus.
     layout_replace_input: Cell<Rect>,
+    /// Whether UAX #9 visual-order BiDi cursor navigation is enabled.
+    visual_bidi: bool,
 }
 
 impl Default for AdvancedTextEditor {
@@ -764,6 +766,7 @@ and proper Unicode handling throughout.
             .with_text(sample_text)
             .with_line_numbers(true)
             .with_focus(true)
+            .with_visual_bidi(true)
             .with_placeholder("Start typing...");
 
         let search_input = TextInput::new()
@@ -802,7 +805,30 @@ and proper Unicode handling throughout.
             layout_search_panel: Cell::new(Rect::default()),
             layout_search_input: Cell::new(Rect::default()),
             layout_replace_input: Cell::new(Rect::default()),
+            visual_bidi: true,
         }
+    }
+
+    /// Whether UAX #9 visual-order BiDi cursor navigation is active on the editor.
+    #[must_use]
+    pub fn visual_bidi(&self) -> bool {
+        self.visual_bidi
+    }
+
+    /// Enable or disable UAX #9 visual-order BiDi editing on the editor.
+    pub fn set_visual_bidi(&mut self, enabled: bool) {
+        self.visual_bidi = enabled;
+        self.editor.set_visual_bidi(enabled);
+    }
+
+    /// Toggle UAX #9 visual-order BiDi editing.
+    pub fn toggle_visual_bidi(&mut self) {
+        self.set_visual_bidi(!self.visual_bidi);
+        self.status = if self.visual_bidi {
+            "Visual BiDi order: ON".into()
+        } else {
+            "Visual BiDi order: OFF (logical)".into()
+        };
     }
 
     /// Configure undo/redo keybindings (customization support).
@@ -939,7 +965,7 @@ and proper Unicode handling throughout.
         }
 
         let text = self.editor.text();
-        self.search_results = search_ascii_case_insensitive(&text, &query);
+        self.search_results = search_unicode_case_insensitive(&text, &query);
 
         // Log query update
         let entry = DiagnosticEntry::new(DiagnosticEventKind::QueryUpdated)
@@ -1003,7 +1029,7 @@ and proper Unicode handling throughout.
         }
 
         let text = self.editor.text();
-        self.search_results = search_ascii_case_insensitive(&text, &query);
+        self.search_results = search_unicode_case_insensitive(&text, &query);
         if self.search_results.is_empty() {
             self.current_match = None;
         } else {
@@ -1151,7 +1177,7 @@ and proper Unicode handling throughout.
         // Recompute against the live document so stale offsets from prior edits,
         // undo/redo, or clipboard paste can never panic or corrupt slices.
         let text = self.editor.text();
-        self.search_results = search_ascii_case_insensitive(&text, &query);
+        self.search_results = search_unicode_case_insensitive(&text, &query);
         if self.search_results.is_empty() {
             self.current_match = None;
             self.update_status();
@@ -1608,6 +1634,18 @@ impl Screen for AdvancedTextEditor {
 
             let ctrl = modifiers.contains(Modifiers::CTRL);
             let shift = modifiers.contains(Modifiers::SHIFT);
+            let alt = modifiers.contains(Modifiers::ALT);
+
+            if alt && !ctrl && matches!(*code, KeyCode::Char('b' | 'B')) {
+                self.toggle_visual_bidi();
+                self.clipboard_message = Some(if self.visual_bidi() {
+                    "Visual BiDi: ON".into()
+                } else {
+                    "Visual BiDi: OFF".into()
+                });
+                self.update_status();
+                return Cmd::None;
+            }
 
             match (*code, ctrl, shift) {
                 // Ctrl+U: Toggle undo history panel

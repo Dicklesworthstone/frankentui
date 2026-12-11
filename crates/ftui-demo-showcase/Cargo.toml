@@ -17,7 +17,7 @@ ftui-core = { path = "../ftui-core", version = "0.11.1", features = ["caps-probe
 ftui-i18n = { path = "../ftui-i18n", version = "0.11.1" }
 ftui-render = { path = "../ftui-render", version = "0.11.1" }
 ftui-style = { path = "../ftui-style", version = "0.11.1", features = ["serde"] }
-ftui-text = { path = "../ftui-text", version = "0.11.1", features = ["markup", "bidi"] }
+ftui-text = { path = "../ftui-text", version = "0.11.1", features = ["markup", "bidi", "normalization"] }
 ftui-layout = { path = "../ftui-layout", version = "0.11.1" }
 ftui-runtime = { path = "../ftui-runtime", version = "0.11.1", features = ["tracing"] }
 # `bidi` is declared here, not inherited. Without it the demo's Arabic

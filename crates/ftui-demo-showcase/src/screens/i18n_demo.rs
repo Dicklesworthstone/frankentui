@@ -22,6 +22,7 @@ use ftui_text::{
 use ftui_widgets::Widget;
 use ftui_widgets::block::{Alignment, Block};
 use ftui_widgets::borders::{BorderType, Borders};
+use ftui_widgets::input::TextInput;
 use ftui_widgets::paragraph::Paragraph;
 use serde_json::json;
 use std::fs::OpenOptions;
@@ -234,8 +235,11 @@ pub struct I18nDemo {
     sample_idx: usize,
     cursor_idx: usize,
     tick_count: u64,
+    bidi_input: TextInput,
+    bidi_input_focused: bool,
     layout_locale_bar: Cell<Rect>,
     layout_panel: Cell<Rect>,
+    layout_bidi_input: Cell<Rect>,
 }
 
 impl Default for I18nDemo {
@@ -246,6 +250,11 @@ impl Default for I18nDemo {
 
 impl I18nDemo {
     pub fn new() -> Self {
+        let bidi_input = TextInput::new()
+            .with_value("\u{645}\u{631}\u{62D}\u{628}\u{627} world 123")
+            .with_placeholder("Arabic + Latin BiDi input...")
+            .with_visual_bidi(true)
+            .with_focused(false);
         Self {
             locale_idx: 0,
             locale_ctx: LocaleContext::new("en"),
@@ -257,9 +266,39 @@ impl I18nDemo {
             sample_idx: 0,
             cursor_idx: 0,
             tick_count: 0,
+            bidi_input,
+            bidi_input_focused: false,
             layout_locale_bar: Cell::new(Rect::new(0, 0, 0, 0)),
             layout_panel: Cell::new(Rect::new(0, 0, 0, 0)),
+            layout_bidi_input: Cell::new(Rect::new(0, 0, 0, 0)),
         }
+    }
+
+    /// Current value of the interactive visual-BiDi `TextInput` in the RTL Layout panel.
+    #[must_use]
+    pub fn bidi_input_value(&self) -> &str {
+        self.bidi_input.value()
+    }
+
+    /// Whether visual BiDi reordering is enabled on the interactive RTL input.
+    #[must_use]
+    pub fn bidi_input_visual_bidi(&self) -> bool {
+        self.bidi_input.visual_bidi()
+    }
+
+    /// Whether the interactive visual-BiDi input is currently focused.
+    #[must_use]
+    pub fn bidi_input_focused(&self) -> bool {
+        self.bidi_input_focused
+    }
+
+    /// Focus or unfocus the interactive visual-BiDi input (also switches to RTL panel when focusing).
+    pub fn set_bidi_input_focused(&mut self, focused: bool) {
+        if focused {
+            self.panel = 2;
+        }
+        self.bidi_input_focused = focused;
+        self.bidi_input.set_focused(focused);
     }
 
     fn current_locale(&self) -> &'static str {
@@ -424,7 +463,11 @@ impl I18nDemo {
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let locale_bar = self.layout_locale_bar.get();
-                if locale_bar.contains(x, y) {
+                let bidi_rect = self.layout_bidi_input.get();
+                if self.panel == 2 && !bidi_rect.is_empty() && bidi_rect.contains(x, y) {
+                    self.set_bidi_input_focused(true);
+                } else if locale_bar.contains(x, y) {
+                    self.set_bidi_input_focused(false);
                     let rel_x = x.saturating_sub(locale_bar.x) as usize;
                     let half = locale_bar.width as usize / 2;
                     if rel_x < half {
@@ -432,6 +475,8 @@ impl I18nDemo {
                     } else {
                         self.next_locale();
                     }
+                } else if self.bidi_input_focused {
+                    self.set_bidi_input_focused(false);
                 }
             }
             MouseEventKind::ScrollUp => {
@@ -740,24 +785,73 @@ impl I18nDemo {
 
     fn render_rtl_panel(&self, frame: &mut Frame, area: Rect) {
         if area.is_empty() {
+            self.layout_bidi_input.set(Rect::default());
             return;
         }
-        let rows = Flex::vertical()
-            .constraints([Constraint::Fixed(3), Constraint::Fill, Constraint::Fill])
-            .gap(0)
-            .split(area);
-        Paragraph::new("RTL Layout Mirroring \u{2014} Flex children reverse in RTL")
-            .style(Style::new().fg(theme::fg::PRIMARY))
-            .alignment(Alignment::Center)
-            .block(
-                Block::new()
-                    .borders(Borders::BOTTOM)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::new().fg(theme::fg::MUTED)),
-            )
-            .render(rows[0], frame);
-        self.render_direction_sample(frame, rows[1], FlowDirection::Ltr);
-        self.render_direction_sample(frame, rows[2], FlowDirection::Rtl);
+        if area.height >= 12 {
+            let rows = Flex::vertical()
+                .constraints([
+                    Constraint::Fixed(3),
+                    Constraint::Fixed(3),
+                    Constraint::Fill,
+                    Constraint::Fill,
+                ])
+                .gap(0)
+                .split(area);
+            Paragraph::new("RTL Layout Mirroring \u{2014} Flex children reverse in RTL")
+                .style(Style::new().fg(theme::fg::PRIMARY))
+                .alignment(Alignment::Center)
+                .block(
+                    Block::new()
+                        .borders(Borders::BOTTOM)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::new().fg(theme::fg::MUTED)),
+                )
+                .render(rows[0], frame);
+
+            let input_border = if self.bidi_input_focused {
+                theme::accent::ACCENT_1
+            } else {
+                theme::fg::MUTED
+            };
+            let input_title = if self.bidi_input_focused {
+                "Interactive BiDi Input (UAX #9 visual — Esc to exit)"
+            } else {
+                "Interactive BiDi Input (UAX #9 visual — press 'i' or click to edit)"
+            };
+            let input_block = Block::new()
+                .title(input_title)
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(input_border));
+            let input_inner = input_block.inner(rows[1]);
+            input_block.render(rows[1], frame);
+            self.layout_bidi_input.set(rows[1]);
+            if !input_inner.is_empty() {
+                Widget::render(&self.bidi_input, input_inner, frame);
+            }
+
+            self.render_direction_sample(frame, rows[2], FlowDirection::Ltr);
+            self.render_direction_sample(frame, rows[3], FlowDirection::Rtl);
+        } else {
+            self.layout_bidi_input.set(Rect::default());
+            let rows = Flex::vertical()
+                .constraints([Constraint::Fixed(3), Constraint::Fill, Constraint::Fill])
+                .gap(0)
+                .split(area);
+            Paragraph::new("RTL Layout Mirroring \u{2014} Flex children reverse in RTL")
+                .style(Style::new().fg(theme::fg::PRIMARY))
+                .alignment(Alignment::Center)
+                .block(
+                    Block::new()
+                        .borders(Borders::BOTTOM)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::new().fg(theme::fg::MUTED)),
+                )
+                .render(rows[0], frame);
+            self.render_direction_sample(frame, rows[1], FlowDirection::Ltr);
+            self.render_direction_sample(frame, rows[2], FlowDirection::Rtl);
+        }
     }
 
     fn render_direction_sample(&self, frame: &mut Frame, area: Rect, flow: FlowDirection) {
@@ -1075,6 +1169,21 @@ impl Screen for I18nDemo {
         if let Event::Mouse(mouse) = event {
             return self.handle_mouse(mouse.kind, mouse.x, mouse.y);
         }
+        if self.panel == 2 && self.bidi_input_focused {
+            if let Event::Key(KeyEvent {
+                code: KeyCode::Escape,
+                kind: KeyEventKind::Press,
+                ..
+            }) = event
+            {
+                self.set_bidi_input_focused(false);
+                return Cmd::None;
+            }
+            if matches!(event, Event::Key(_) | Event::Paste(_)) {
+                self.bidi_input.handle_event(event);
+                return Cmd::None;
+            }
+        }
         if let Event::Key(KeyEvent {
             code,
             kind: KeyEventKind::Press,
@@ -1084,6 +1193,9 @@ impl Screen for I18nDemo {
         {
             let shift = modifiers.contains(Modifiers::SHIFT);
             match code {
+                KeyCode::Char('i') | KeyCode::Char('I') if self.panel == 2 => {
+                    self.set_bidi_input_focused(true);
+                }
                 KeyCode::Right if !shift => self.next_locale(),
                 KeyCode::Left if !shift => self.prev_locale(),
                 KeyCode::Right if shift && self.panel == 3 => self.move_cursor(1),
@@ -1196,7 +1308,10 @@ impl Screen for I18nDemo {
         ]
     }
     fn consumes_key(&self, key: char) -> bool {
-        matches!(key, '1'..='4' | 'l' | 'L')
+        if self.panel == 2 && self.bidi_input_focused {
+            return true;
+        }
+        matches!(key, '1'..='4' | 'l' | 'L' | 'i' | 'I')
     }
 
     fn tick(&mut self, tick_count: u64) {

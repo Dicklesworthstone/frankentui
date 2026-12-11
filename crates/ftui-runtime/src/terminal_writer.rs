@@ -881,6 +881,9 @@ impl<W: Write> TerminalWriter<W> {
         if is_inline {
             INLINE_ACTIVE_WIDGETS.fetch_add(1, Ordering::SeqCst);
         }
+        crate::metrics_registry::METRICS
+            .gauge(crate::metrics_registry::BuiltinGauge::TerminalActive)
+            .inc();
 
         // Log inline mode activation.
         match screen_mode {
@@ -4211,6 +4214,9 @@ impl<W: Write> Drop for TerminalWriter<W> {
         ) {
             INLINE_ACTIVE_WIDGETS.fetch_sub(1, Ordering::SeqCst);
         }
+        crate::metrics_registry::METRICS
+            .gauge(crate::metrics_registry::BuiltinGauge::TerminalActive)
+            .dec();
         self.cleanup();
     }
 }

@@ -144,7 +144,7 @@ struct UndoEntry {
 
 pub struct FormsInput {
     focus: FocusPanel,
-    focus_manager: FocusManager,
+    focus_manager: RefCell<FocusManager>,
     form: Form,
     /// `RefCell` because `StatefulWidget::render` needs `&mut FormState`
     /// but `Screen::view` only has `&self`.
@@ -288,7 +288,7 @@ impl FormsInput {
 
         let mut state = Self {
             focus: FocusPanel::Form,
-            focus_manager,
+            focus_manager: RefCell::new(focus_manager),
             form,
             form_state: RefCell::new(FormState::default()),
             search_input,
@@ -384,7 +384,7 @@ impl FormsInput {
     }
 
     fn update_focus_states(&mut self) {
-        self.focus_manager.focus(self.focus.focus_id());
+        self.focus_manager.borrow_mut().focus(self.focus.focus_id());
         self.form_state
             .borrow_mut()
             .set_panel_focused(self.focus == FocusPanel::Form);
@@ -979,6 +979,31 @@ impl FormsInput {
             Widget::render(&self.textarea, inner, frame);
         });
     }
+    /// Return the current bounds registered for a focus node (for testing).
+    #[must_use]
+    pub fn focus_node_bounds(&self, id: FocusId) -> Option<Rect> {
+        self.focus_manager
+            .borrow()
+            .graph()
+            .get(id)
+            .map(|node| node.bounds)
+    }
+
+    fn sync_focus_bounds(&self) {
+        let mut fm = self.focus_manager.borrow_mut();
+        let graph = fm.graph_mut();
+        let pairs = [
+            (FOCUS_ID_FORM, self.layout_form.get(), 0),
+            (FOCUS_ID_SEARCH, self.layout_search.get(), 1),
+            (FOCUS_ID_PASSWORD, self.layout_password.get(), 2),
+            (FOCUS_ID_EDITOR, self.layout_editor.get(), 3),
+        ];
+        for (id, rect, tab_index) in pairs {
+            if !rect.is_empty() {
+                graph.insert(FocusNode::new(id, rect).with_tab_index(tab_index));
+            }
+        }
+    }
 }
 
 impl Screen for FormsInput {
@@ -986,7 +1011,7 @@ impl Screen for FormsInput {
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
         if let Event::Focus(focused) = event {
-            self.focus_manager.apply_host_focus(*focused);
+            self.focus_manager.borrow_mut().apply_host_focus(*focused);
             return Cmd::None;
         }
         if let Event::Mouse(mouse) = event {
@@ -1247,7 +1272,8 @@ impl Screen for FormsInput {
             .style(Style::new().fg(theme::fg::MUTED).bg(theme::alpha::SURFACE))
             .render(main_chunks[1], frame);
 
-        self.focus_manager.sync_to_frame(frame);
+        self.sync_focus_bounds();
+        self.focus_manager.borrow().sync_to_frame(frame);
     }
 
     fn keybindings(&self) -> Vec<HelpEntry> {

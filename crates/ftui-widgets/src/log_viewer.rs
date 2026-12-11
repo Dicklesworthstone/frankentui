@@ -39,7 +39,11 @@ use ftui_core::event::{MouseButton, MouseEvent, MouseEventKind};
 use ftui_core::geometry::Rect;
 use ftui_render::frame::{Frame, HitId, HitRegion};
 use ftui_style::Style;
-use ftui_text::search::{search_ascii_case_insensitive, search_exact};
+use ftui_text::normalization::NormForm;
+use ftui_text::search::{
+    SearchPolicy, search_ascii_case_insensitive, search_exact, search_normalized,
+    search_with_policy,
+};
 use ftui_text::{
     Line, Span, Text as FtuiText, WrapMode, WrapOptions, display_width, wrap_with_options,
 };
@@ -1762,7 +1766,19 @@ fn find_match_ranges(
 ) -> Vec<(usize, usize)> {
     match config.mode {
         SearchMode::Literal => {
-            if config.case_sensitive {
+            if !plain.is_ascii() || !query.is_ascii() {
+                if config.case_sensitive {
+                    search_normalized(plain, query, NormForm::Nfc)
+                        .into_iter()
+                        .map(|r| (r.range.start, r.range.end))
+                        .collect()
+                } else {
+                    search_with_policy(plain, query, &SearchPolicy::STANDARD)
+                        .into_iter()
+                        .map(|r| (r.range.start, r.range.end))
+                        .collect()
+                }
+            } else if config.case_sensitive {
                 search_exact(plain, query)
                     .into_iter()
                     .map(|r| (r.range.start, r.range.end))

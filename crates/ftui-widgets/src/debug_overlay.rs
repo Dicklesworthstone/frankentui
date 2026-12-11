@@ -317,6 +317,32 @@ impl Widget for DebugOverlay {
                 }
             }
         }
+
+        if frame.a11y_enabled() {
+            let bounds = area.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                let group_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
+                let group = A11yNodeInfo::new(group_id, A11yRole::Group, bounds)
+                    .with_name("Debug overlay")
+                    .with_description(format!("{} tracked widgets", entries.len()));
+                frame.with_a11y_scope(group, |frame| {
+                    for (idx, info) in entries.iter().enumerate() {
+                        let item_bounds = info.area.intersection(&bounds);
+                        if !item_bounds.is_empty() {
+                            frame.push_a11y(
+                                A11yNodeInfo::new(
+                                    group_id.wrapping_add(1).wrapping_add(idx as u64),
+                                    A11yRole::Label,
+                                    item_bounds,
+                                )
+                                .with_name(&info.name),
+                            );
+                        }
+                    }
+                });
+            }
+        }
     }
 
     fn is_essential(&self) -> bool {
@@ -414,7 +440,22 @@ impl<W: StatefulWidget> StatefulWidget for DebugOverlayStateful<W> {
             None
         };
 
-        self.inner.render(area, frame, &mut state.inner);
+        if frame.a11y_enabled() {
+            let bounds = area.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                let group_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
+                let node =
+                    A11yNodeInfo::new(group_id, A11yRole::Group, bounds).with_name(&self.name);
+                frame.with_a11y_scope(node, |frame| {
+                    self.inner.render(area, frame, &mut state.inner);
+                });
+            } else {
+                self.inner.render(area, frame, &mut state.inner);
+            }
+        } else {
+            self.inner.render(area, frame, &mut state.inner);
+        }
 
         let render_time = start.map(|t| t.elapsed());
         #[cfg(feature = "tracing")]
@@ -444,7 +485,22 @@ impl<W: Widget> Widget for DebugOverlayStateful<W> {
             None
         };
 
-        self.inner.render(area, frame);
+        if frame.a11y_enabled() {
+            let bounds = area.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                let group_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
+                let node =
+                    A11yNodeInfo::new(group_id, A11yRole::Group, bounds).with_name(&self.name);
+                frame.with_a11y_scope(node, |frame| {
+                    self.inner.render(area, frame);
+                });
+            } else {
+                self.inner.render(area, frame);
+            }
+        } else {
+            self.inner.render(area, frame);
+        }
 
         let render_time = start.map(|t| t.elapsed());
         #[cfg(feature = "tracing")]

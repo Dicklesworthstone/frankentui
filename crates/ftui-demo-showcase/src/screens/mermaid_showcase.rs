@@ -3480,6 +3480,9 @@ impl MermaidShowcaseScreen {
         self.ensure_render_cache(inner);
         let cache = self.cache.borrow();
         self.blit_buffer(frame, inner, &cache.buffer, self.state.viewport_pan);
+        if let Some(ref ir) = cache.ir {
+            mermaid_render::push_mermaid_a11y_nodes(ir, inner, frame);
+        }
 
         // Minimap overlay.
         if self.state.show_minimap

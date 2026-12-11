@@ -75,8 +75,14 @@ pub struct NumberSymbols {
 /// Locale-specific date and time symbols and patterns.
 #[derive(Debug, Clone, Copy)]
 pub struct DateSymbols {
-    /// Full month names (January = index 0 .. December = index 11).
+    /// Full month names in date-format context (January = index 0 .. December = index 11).
+    ///
+    /// For inflected languages such as Russian this holds the genitive form used
+    /// inside formatted dates (e.g. `19 сентября 2026 г.`).
     pub months_full: [&'static str; 12],
+    /// Standalone (nominative) month names for calendar headers and labels
+    /// (January = index 0 .. December = index 11).
+    pub months_standalone: [&'static str; 12],
     /// Abbreviated month names (Jan = index 0 .. Dec = index 11).
     pub months_abbr: [&'static str; 12],
     /// Full day-of-week names (Monday = index 0 .. Sunday = index 6).
@@ -133,6 +139,20 @@ const DATA_EN: LocaleData = LocaleData {
             "November",
             "December",
         ],
+        months_standalone: [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ],
         months_abbr: [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ],
@@ -169,6 +189,20 @@ const DATA_DE: LocaleData = LocaleData {
     },
     date: DateSymbols {
         months_full: [
+            "Januar",
+            "Februar",
+            "März",
+            "April",
+            "Mai",
+            "Juni",
+            "Juli",
+            "August",
+            "September",
+            "Oktober",
+            "November",
+            "Dezember",
+        ],
+        months_standalone: [
             "Januar",
             "Februar",
             "März",
@@ -232,6 +266,20 @@ const DATA_FR: LocaleData = LocaleData {
             "novembre",
             "décembre",
         ],
+        months_standalone: [
+            "janvier",
+            "février",
+            "mars",
+            "avril",
+            "mai",
+            "juin",
+            "juillet",
+            "août",
+            "septembre",
+            "octobre",
+            "novembre",
+            "décembre",
+        ],
         months_abbr: [
             "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
             "nov.", "déc.",
@@ -263,6 +311,20 @@ const DATA_ES: LocaleData = LocaleData {
     },
     date: DateSymbols {
         months_full: [
+            "enero",
+            "febrero",
+            "marzo",
+            "abril",
+            "mayo",
+            "junio",
+            "julio",
+            "agosto",
+            "septiembre",
+            "octubre",
+            "noviembre",
+            "diciembre",
+        ],
+        months_standalone: [
             "enero",
             "febrero",
             "marzo",
@@ -326,6 +388,20 @@ const DATA_RU: LocaleData = LocaleData {
             "ноября",
             "декабря",
         ],
+        months_standalone: [
+            "январь",
+            "февраль",
+            "март",
+            "апрель",
+            "май",
+            "июнь",
+            "июль",
+            "август",
+            "сентябрь",
+            "октябрь",
+            "ноябрь",
+            "декабрь",
+        ],
         months_abbr: [
             "янв.",
             "февр.",
@@ -373,6 +449,20 @@ const DATA_AR: LocaleData = LocaleData {
     },
     date: DateSymbols {
         months_full: [
+            "يناير",
+            "فبراير",
+            "مارس",
+            "أبريل",
+            "مايو",
+            "يونيو",
+            "يوليو",
+            "أغسطس",
+            "سبتمبر",
+            "أكتوبر",
+            "نوفمبر",
+            "ديسمبر",
+        ],
+        months_standalone: [
             "يناير",
             "فبراير",
             "مارس",
@@ -435,6 +525,9 @@ const DATA_JA: LocaleData = LocaleData {
         months_full: [
             "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月",
         ],
+        months_standalone: [
+            "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月",
+        ],
         months_abbr: [
             "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月",
         ],
@@ -455,9 +548,49 @@ const DATA_JA: LocaleData = LocaleData {
     },
 };
 
+const DATA_EN_GB: LocaleData = LocaleData {
+    tag: "en-GB",
+    number: NumberSymbols {
+        default_currency_code: "GBP",
+        default_currency_symbol: "£",
+        ..DATA_EN.number
+    },
+    date: DateSymbols {
+        is_24h: true,
+        ..DATA_EN.date
+    },
+};
+
+const DATA_ES_MX: LocaleData = LocaleData {
+    tag: "es-MX",
+    number: NumberSymbols {
+        decimal_sep: ".",
+        group_sep: ",",
+        percent_placement: PercentPlacement::Suffix,
+        default_currency_code: "MXN",
+        default_currency_symbol: "$",
+        currency_placement: CurrencyPlacement::Prefix,
+        ..DATA_ES.number
+    },
+    date: DATA_ES.date,
+};
+
+const DATA_FR_CA: LocaleData = LocaleData {
+    tag: "fr-CA",
+    number: NumberSymbols {
+        group_sep: "\u{00a0}",
+        default_currency_code: "CAD",
+        default_currency_symbol: "$",
+        currency_placement: CurrencyPlacement::SuffixWithSpace,
+        ..DATA_FR.number
+    },
+    date: DATA_FR.date,
+};
+
 /// Lookup formatting data for a given locale tag.
 ///
-/// Matches exact tags (e.g. `en-US`), with fallback to base language (e.g. `en`).
+/// Matches exact BCP-47 language-region tags (e.g. `en-GB`, `es-MX`, `fr-CA`)
+/// before falling back to base language (e.g. `en`, `es`, `fr`).
 /// Returns `None` if the locale is not supported in the pinned data matrix.
 #[must_use]
 pub fn lookup_locale_data(locale_tag: &str) -> Option<&'static LocaleData> {
@@ -466,16 +599,23 @@ pub fn lookup_locale_data(locale_tag: &str) -> Option<&'static LocaleData> {
         return None;
     }
 
-    let base = trimmed.split(['-', '_']).next()?.to_ascii_lowercase();
+    let mut parts = trimmed.split(['-', '_']);
+    let base = parts.next()?.to_ascii_lowercase();
+    let region = parts
+        .find(|seg| seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(str::to_ascii_uppercase);
 
-    match base.as_str() {
-        "en" => Some(&DATA_EN),
-        "de" => Some(&DATA_DE),
-        "fr" => Some(&DATA_FR),
-        "es" => Some(&DATA_ES),
-        "ru" => Some(&DATA_RU),
-        "ar" => Some(&DATA_AR),
-        "ja" => Some(&DATA_JA),
+    match (base.as_str(), region.as_deref()) {
+        ("en", Some("GB")) => Some(&DATA_EN_GB),
+        ("es", Some("MX")) => Some(&DATA_ES_MX),
+        ("fr", Some("CA")) => Some(&DATA_FR_CA),
+        ("en", _) => Some(&DATA_EN),
+        ("de", _) => Some(&DATA_DE),
+        ("fr", _) => Some(&DATA_FR),
+        ("es", _) => Some(&DATA_ES),
+        ("ru", _) => Some(&DATA_RU),
+        ("ar", _) => Some(&DATA_AR),
+        ("ja", _) => Some(&DATA_JA),
         _ => None,
     }
 }
@@ -515,7 +655,7 @@ mod tests {
     fn every_advertised_locale_has_the_plural_rule_cldr_gives_it() {
         let expected: &[(&str, PluralRule)] = &[
             ("en", PluralRule::English),
-            ("es", PluralRule::English),
+            ("es", PluralRule::Spanish),
             ("de", PluralRule::English),
             ("fr", PluralRule::French),
             ("ru", PluralRule::Russian),
@@ -596,14 +736,17 @@ mod tests {
         }
     }
 
-    /// `lookup_locale_data` documents a base-language fallback. Region
-    /// subtags and case must not change the answer, and an unsupported
-    /// language must stay `None` rather than resolving to English.
+    /// `lookup_locale_data` resolves exact BCP-47 regional overrides (`en-GB`,
+    /// `es-MX`, `fr-CA`) before falling back to the base language, and keeps
+    /// unsupported languages as `None` rather than resolving to English.
     #[test]
     fn lookup_takes_the_base_language_and_rejects_everything_else() {
         for (input, want) in [
             ("en-US", Some("en")),
-            ("en_GB", Some("en")),
+            ("en-AU", Some("en")),
+            ("en_GB", Some("en-GB")),
+            ("es-MX", Some("es-MX")),
+            ("fr_CA", Some("fr-CA")),
             ("DE", Some("de")),
             ("ja-JP-u-ca-japanese", Some("ja")),
             ("pt-BR", None),

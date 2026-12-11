@@ -429,6 +429,7 @@ impl DataViz {
 
         Canvas::from_painter(&painter)
             .style(Style::new().fg(theme::fg::PRIMARY))
+            .aria_label("Lissajous curve canvas")
             .render(canvas_area, frame);
 
         if let Some(area) = heatmap_area {

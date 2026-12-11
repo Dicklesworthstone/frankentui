@@ -77,8 +77,12 @@ pub enum PluralRule {
     /// Arabic: `zero` for 0, `one` for 1, `two` for 2, `few` for 3-10,
     /// `many` for 11-99, `other` for 100+.
     Arabic,
-    /// French-like: `one` for 0-1, `other` for everything else.
+    /// French-like (CLDR 45): `one` for 0-1, `many` for exact multiples of 1,000,000
+    /// (`n != 0 && n % 1_000_000 == 0`), `other` for everything else.
     French,
+    /// Spanish (CLDR 45): `one` for 1, `many` for exact multiples of 1,000,000
+    /// (`n != 0 && n % 1_000_000 == 0`), `other` for everything else.
+    Spanish,
     /// Chinese/Japanese/Korean: always `other` (no plural distinction).
     CJK,
     /// Polish: similar to Russian but with different thresholds.
@@ -97,6 +101,7 @@ impl PluralRule {
             Self::Russian => russian_rule(n),
             Self::Arabic => arabic_rule(n),
             Self::French => french_rule(n),
+            Self::Spanish => spanish_rule(n),
             Self::CJK => PluralCategory::Other,
             Self::Polish => polish_rule(n),
             Self::Custom(f) => f(count),
@@ -129,8 +134,9 @@ impl PluralRule {
         let primary = lang.split(['-', '_']).next().unwrap_or(lang);
 
         match primary.to_ascii_lowercase().as_str() {
-            "en" | "de" | "nl" | "sv" | "da" | "no" | "nb" | "nn" | "it" | "es" | "el" | "hu"
-            | "fi" | "et" | "he" | "tr" | "bg" => Self::English,
+            "en" | "de" | "nl" | "sv" | "da" | "no" | "nb" | "nn" | "it" | "el" | "hu" | "fi"
+            | "et" | "he" | "tr" | "bg" => Self::English,
+            "es" => Self::Spanish,
             // `pt` belongs here, not with `en`: CLDR gives Portuguese
             // `one: i = 0..1`, the same integer behaviour as `fr`, `hi` and
             // `bn`. Under the English rule a Portuguese zero selected `other`,
@@ -152,6 +158,7 @@ impl fmt::Debug for PluralRule {
             Self::Russian => write!(f, "PluralRule::Russian"),
             Self::Arabic => write!(f, "PluralRule::Arabic"),
             Self::French => write!(f, "PluralRule::French"),
+            Self::Spanish => write!(f, "PluralRule::Spanish"),
             Self::CJK => write!(f, "PluralRule::CJK"),
             Self::Polish => write!(f, "PluralRule::Polish"),
             Self::Custom(_) => write!(f, "PluralRule::Custom(...)"),
@@ -172,6 +179,18 @@ fn english_rule(n: u64) -> PluralCategory {
 fn french_rule(n: u64) -> PluralCategory {
     if n <= 1 {
         PluralCategory::One
+    } else if n.is_multiple_of(1_000_000) {
+        PluralCategory::Many
+    } else {
+        PluralCategory::Other
+    }
+}
+
+fn spanish_rule(n: u64) -> PluralCategory {
+    if n == 1 {
+        PluralCategory::One
+    } else if n != 0 && n.is_multiple_of(1_000_000) {
+        PluralCategory::Many
     } else {
         PluralCategory::Other
     }

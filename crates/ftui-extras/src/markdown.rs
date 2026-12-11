@@ -1252,6 +1252,109 @@ impl MarkdownRenderer {
             Text::raw(fragment.to_owned())
         }
     }
+
+    /// Build semantic accessibility nodes (document group + heading landmarks)
+    /// for a Markdown document rendered into `area`.
+    #[must_use]
+    pub fn accessibility_nodes(
+        &self,
+        markdown: &str,
+        area: ftui_core::geometry::Rect,
+    ) -> Vec<ftui_a11y::node::A11yNodeInfo> {
+        use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+        if area.is_empty() {
+            return Vec::new();
+        }
+        let mut headings: Vec<String> = Vec::new();
+        let mut in_heading = false;
+        let mut current = String::new();
+        let options = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_HEADING_ATTRIBUTES
+            | Options::ENABLE_MATH
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_GFM;
+        for event in Parser::new_ext(markdown, options) {
+            match event {
+                Event::Start(Tag::Heading { .. }) => {
+                    in_heading = true;
+                    current.clear();
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    if !current.trim().is_empty() {
+                        headings.push(current.trim().to_owned());
+                    }
+                    in_heading = false;
+                    current.clear();
+                }
+                Event::Text(t) | Event::Code(t) if in_heading => {
+                    current.push_str(&t);
+                }
+                _ => {}
+            }
+        }
+
+        let base_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
+        let child_ids: Vec<u64> = (0..headings.len())
+            .map(|i| base_id.wrapping_add(1).wrapping_add(i as u64))
+            .collect();
+        let doc_name = headings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Markdown document".to_string());
+        let mut nodes = Vec::with_capacity(1 + headings.len());
+        nodes.push(
+            A11yNodeInfo::new(base_id, A11yRole::Group, area)
+                .with_name(doc_name)
+                .with_description(format!("{} headings", headings.len()))
+                .with_children(child_ids),
+        );
+        for (idx, title) in headings.into_iter().enumerate() {
+            let y = area
+                .y
+                .saturating_add((idx as u16).min(area.height.saturating_sub(1)));
+            let h_bounds = ftui_core::geometry::Rect::new(area.x, y, area.width, 1);
+            nodes.push(
+                A11yNodeInfo::new(
+                    base_id.wrapping_add(1).wrapping_add(idx as u64),
+                    A11yRole::Label,
+                    h_bounds,
+                )
+                .with_name(title)
+                .with_parent(base_id),
+            );
+        }
+        nodes
+    }
+
+    /// Push scissor-clipped accessibility nodes for `markdown` into `frame`.
+    pub fn push_a11y_nodes(
+        &self,
+        markdown: &str,
+        area: ftui_core::geometry::Rect,
+        frame: &mut ftui_render::frame::Frame,
+    ) {
+        if !frame.a11y_enabled() {
+            return;
+        }
+        let bounds = area.intersection(&frame.buffer.current_scissor());
+        if bounds.is_empty() {
+            return;
+        }
+        let nodes = self.accessibility_nodes(markdown, bounds);
+        if let Some((root, children)) = nodes.split_first() {
+            let mut root_node = root.clone();
+            root_node.children.clear();
+            frame.with_a11y_scope(root_node, |frame| {
+                for child in children {
+                    let mut child_node = child.clone();
+                    child_node.parent = None;
+                    frame.push_a11y(child_node);
+                }
+            });
+        }
+    }
 }
 
 impl Default for MarkdownRenderer {

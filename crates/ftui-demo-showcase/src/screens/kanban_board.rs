@@ -6,8 +6,9 @@
 //! Done). Cards can be moved between columns using keyboard shortcuts or
 //! mouse drag-and-drop. Keeps a deterministic data set for stable snapshots.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
+use ftui_a11y::node::{A11yNodeInfo, A11yRole, A11yState};
 use ftui_core::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -20,7 +21,15 @@ use ftui_text::display_width;
 use ftui_widgets::Widget;
 use ftui_widgets::block::{Alignment, Block};
 use ftui_widgets::borders::{BorderType, Borders};
+use ftui_widgets::focus::{FocusId, FocusManager, FocusNode};
 use ftui_widgets::paragraph::Paragraph;
+
+const FOCUS_ID_KANBAN_COLS: [FocusId; 3] = [
+    0x4B41_4E42_0000_0001,
+    0x4B41_4E42_0000_0002,
+    0x4B41_4E42_0000_0003,
+];
+const A11Y_ID_KANBAN_CARD_BASE: u64 = 0x4B41_4E42_0001_0000;
 
 use super::{HelpEntry, Screen};
 use crate::theme;
@@ -107,6 +116,8 @@ pub struct KanbanBoard {
     /// Cached column rectangles from the last render (for hit-testing).
     /// Uses `Cell` because `view()` takes `&self`.
     last_col_rects: [Cell<Rect>; 3],
+    /// Focus manager keeping column focus & real rendered bounds synced for a11y.
+    focus_manager: RefCell<FocusManager>,
 }
 
 impl Default for KanbanBoard {
@@ -158,6 +169,14 @@ impl KanbanBoard {
             tag: "Ops",
         }];
 
+        let mut focus_manager = FocusManager::new();
+        for (i, &id) in FOCUS_ID_KANBAN_COLS.iter().enumerate() {
+            focus_manager
+                .graph_mut()
+                .insert(FocusNode::new(id, Rect::default()).with_tab_index(i as i32));
+        }
+        focus_manager.focus(FOCUS_ID_KANBAN_COLS[0]);
+
         Self {
             columns: [todo, in_progress, done],
             focus_col: 0,
@@ -171,6 +190,38 @@ impl KanbanBoard {
                 Cell::new(Rect::new(0, 0, 0, 0)),
                 Cell::new(Rect::new(0, 0, 0, 0)),
             ],
+            focus_manager: RefCell::new(focus_manager),
+        }
+    }
+
+    /// Return the current bounds registered for a Kanban column's focus node.
+    #[must_use]
+    pub fn focus_node_bounds(&self, col_idx: usize) -> Option<Rect> {
+        let id = *FOCUS_ID_KANBAN_COLS.get(col_idx)?;
+        self.focus_manager
+            .borrow()
+            .graph()
+            .get(id)
+            .map(|node| node.bounds)
+    }
+
+    /// Return the currently focused Kanban column's a11y/focus ID.
+    #[must_use]
+    pub fn focused_a11y_id(&self) -> Option<u64> {
+        self.focus_manager.borrow().current()
+    }
+
+    fn sync_focus_manager(&self) {
+        let mut fm = self.focus_manager.borrow_mut();
+        for (i, &id) in FOCUS_ID_KANBAN_COLS.iter().enumerate() {
+            let rect = self.last_col_rects[i].get();
+            if !rect.is_empty() {
+                fm.graph_mut()
+                    .insert(FocusNode::new(id, rect).with_tab_index(i as i32));
+            }
+        }
+        if let Some(&active_id) = FOCUS_ID_KANBAN_COLS.get(self.focus_col) {
+            fm.focus(active_id);
         }
     }
 
@@ -449,12 +500,23 @@ impl KanbanBoard {
         let inner = block.inner(area);
         block.render(area, frame);
 
+        let col_a11y_id = FOCUS_ID_KANBAN_COLS[col_idx];
+        let col_state = A11yState {
+            focused: is_focused_col,
+            ..Default::default()
+        };
+        let mut col_node = A11yNodeInfo::new(col_a11y_id, A11yRole::List, area)
+            .with_name(format!("{} ({})", col.title(), self.columns[col_idx].len()))
+            .with_state(col_state);
+
         if inner.is_empty() {
+            frame.push_a11y(col_node);
             return;
         }
 
         let cards = &self.columns[col_idx];
         if cards.is_empty() {
+            frame.push_a11y(col_node);
             let empty_style = Style::new().fg(theme::fg::MUTED);
             Paragraph::new("(empty)")
                 .style(empty_style)
@@ -464,6 +526,7 @@ impl KanbanBoard {
 
         // Each card takes 3 rows (1 title + 1 tag + 1 separator)
         let card_height: u16 = 3;
+        let mut child_nodes = Vec::with_capacity(cards.len());
         for (i, card) in cards.iter().enumerate() {
             let y_offset = i as u16 * card_height;
             if y_offset + 2 > inner.height {
@@ -484,11 +547,29 @@ impl KanbanBoard {
                 card_height.min(inner.height - y_offset),
             );
 
+            let card_a11y_id = A11Y_ID_KANBAN_CARD_BASE + u64::from(card.id);
+            col_node.children.push(card_a11y_id);
+            let card_state = A11yState {
+                selected: is_selected,
+                focused: is_selected,
+                ..Default::default()
+            };
+            child_nodes.push(
+                A11yNodeInfo::new(card_a11y_id, A11yRole::ListItem, card_area)
+                    .with_name(format!("{} [{}]", card.title, card.tag))
+                    .with_parent(col_a11y_id)
+                    .with_state(card_state),
+            );
+
             if is_drag_source {
                 self.render_card_dimmed(frame, card_area, card);
             } else {
                 self.render_card(frame, card_area, card, is_selected);
             }
+        }
+        frame.push_a11y(col_node);
+        for child in child_nodes {
+            frame.push_a11y(child);
         }
 
         // Show drop preview hint when hovering with a card
@@ -591,9 +672,15 @@ impl Screen for KanbanBoard {
     type Message = Event;
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
+        if let Event::Focus(focused) = event {
+            self.focus_manager.borrow_mut().apply_host_focus(*focused);
+            return Cmd::None;
+        }
+
         // Handle mouse events first
         if let Event::Mouse(mouse) = event {
             self.handle_mouse(mouse);
+            self.sync_focus_manager();
             return Cmd::None;
         }
 
@@ -657,6 +744,8 @@ impl Screen for KanbanBoard {
         }
 
         self.render_footer(frame, footer_area);
+        self.sync_focus_manager();
+        self.focus_manager.borrow().sync_to_frame(frame);
     }
 
     // H/L move the card; the app would take them to switch screens.

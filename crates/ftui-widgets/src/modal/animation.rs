@@ -279,7 +279,7 @@ impl ModalEasing {
             Self::EaseOut => ftui_core::animation::ease_out_cubic,
             Self::EaseIn => ftui_core::animation::ease_in_cubic,
             Self::EaseInOut => ftui_core::animation::ease_in_out,
-            Self::Back => ftui_core::animation::ease_out_cubic,
+            Self::Back => ftui_core::animation::ease_out_back,
         }
     }
 }

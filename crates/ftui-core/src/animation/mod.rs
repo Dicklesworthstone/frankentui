@@ -74,6 +74,20 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// Back ease-out with slight overshoot before settling at `1.0`.
+///
+/// Matches the standard Penner cubic back-out curve (`c1 = 1.70158`).
+/// Output intentionally exceeds `1.0` around `t ≈ 0.4..0.95` before settling
+/// cleanly at `0.0` (`t = 0.0`) and `1.0` (`t = 1.0`).
+#[inline]
+pub fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    let t_minus_1 = t - 1.0;
+    1.0 + C3 * t_minus_1 * t_minus_1 * t_minus_1 + C1 * t_minus_1 * t_minus_1
+}
+
 // ---------------------------------------------------------------------------
 // Animation trait
 // ---------------------------------------------------------------------------

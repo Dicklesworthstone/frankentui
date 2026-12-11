@@ -906,12 +906,42 @@ pub(crate) fn form_arrow_keys(form: &Form, focused: usize, event: &Event) -> Opt
     Some(Event::Key(KeyEvent { code, ..*key }))
 }
 
-/// Check if a line contains a query string (case-insensitive) without allocation.
+/// Unicode NFC-normalized, case-folded search with an ASCII fast path.
 ///
-/// Callers should pass a pre-lowercased query string to avoid repeated work.
-pub(crate) fn line_contains_ignore_case(line: &str, query_lower: &str) -> bool {
+/// Treats composed/decomposed Unicode forms (`"cafe\u{0301}"` vs `"caf\u{00e9}"`)
+/// and non-ASCII case variants (`"Übung"` vs `"übung"`) as equal while keeping
+/// pure ASCII queries on the fast SIMD-friendly byte path.
+pub fn search_unicode_case_insensitive(
+    haystack: &str,
+    needle: &str,
+) -> Vec<ftui_text::search::SearchResult> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        return ftui_text::search::search_ascii_case_insensitive(haystack, needle);
+    }
+    ftui_text::search::search_with_policy(
+        haystack,
+        needle,
+        &ftui_text::search::SearchPolicy::STANDARD,
+    )
+    .into_iter()
+    .map(|r| ftui_text::search::SearchResult { range: r.range })
+    .collect()
+}
+
+/// Check if a line contains a query string (case-insensitive, Unicode NFC-aware).
+///
+/// Callers may pass a pre-lowercased ASCII query string to keep pure ASCII lines
+/// allocation-free; non-ASCII lines or queries automatically fall back to
+/// Unicode-normalized case-folded matching.
+pub fn line_contains_ignore_case(line: &str, query_lower: &str) -> bool {
     if query_lower.is_empty() {
         return true;
+    }
+    if !line.is_ascii() || !query_lower.is_ascii() {
+        return !search_unicode_case_insensitive(line, query_lower).is_empty();
     }
     let line_bytes = line.as_bytes();
     let query_bytes = query_lower.as_bytes();

@@ -278,6 +278,33 @@ impl Widget for VoiDebugOverlay {
         Paragraph::new(text)
             .style(self.style.text)
             .render(inner, frame);
+
+        if frame.a11y_enabled() {
+            let bounds = area.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                let title = if self.data.title.trim().is_empty() {
+                    "VOI Debug Overlay"
+                } else {
+                    self.data.title.as_str()
+                };
+                let summary = format!(
+                    "mean={:.3}, voi_gain={:.4}, ledger={}",
+                    self.data.posterior.mean,
+                    self.data.posterior.voi_gain,
+                    self.data.ledger.len()
+                );
+                frame.push_a11y(
+                    A11yNodeInfo::new(
+                        A11yNodeInfo::stable_id_for(A11yRole::Group, area),
+                        A11yRole::Group,
+                        bounds,
+                    )
+                    .with_name(title)
+                    .with_description(summary),
+                );
+            }
+        }
     }
 }
 

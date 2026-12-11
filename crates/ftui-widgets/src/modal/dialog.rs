@@ -299,6 +299,32 @@ impl Dialog {
         }
     }
 
+    /// Override the displayed label of a button matching `id` (e.g. `"ok"`, `"cancel"`).
+    ///
+    /// Useful for localizing standard [`Dialog::alert`], [`Dialog::confirm`],
+    /// and [`Dialog::prompt`] buttons without rebuilding a custom dialog.
+    #[must_use]
+    pub fn with_button_label(mut self, id: &str, label: impl Into<String>) -> Self {
+        let label = label.into();
+        for button in &mut self.buttons {
+            if button.id == id {
+                button.label = label.clone();
+            }
+        }
+        self
+    }
+
+    /// Override the `"ok"` and `"cancel"` button labels for localized dialogs.
+    #[must_use]
+    pub fn with_confirm_labels(
+        self,
+        ok_label: impl Into<String>,
+        cancel_label: impl Into<String>,
+    ) -> Self {
+        self.with_button_label("ok", ok_label)
+            .with_button_label("cancel", cancel_label)
+    }
+
     /// Set the hit ID for mouse interaction.
     ///
     /// Also provides stable accessibility identity when the dialog moves or

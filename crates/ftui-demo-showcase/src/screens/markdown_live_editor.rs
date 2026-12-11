@@ -22,7 +22,7 @@ use ftui_render::frame::Frame;
 use ftui_runtime::Cmd;
 use ftui_style::Style;
 use ftui_text::CursorPosition;
-use ftui_text::search::{SearchResult, search_ascii_case_insensitive};
+use ftui_text::search::SearchResult;
 use ftui_text::text::{Line, Span, Text};
 use ftui_text::wrap::{WrapMode, display_width};
 use ftui_widgets::Widget;
@@ -33,7 +33,7 @@ use ftui_widgets::paragraph::Paragraph;
 use ftui_widgets::textarea::{LineHighlighter, TextArea};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{HelpEntry, Screen};
+use super::{HelpEntry, Screen, search_unicode_case_insensitive};
 use crate::theme;
 
 const SAMPLE_MARKDOWN: &str = "\
@@ -333,7 +333,7 @@ impl MarkdownLiveEditor {
         }
 
         let text = self.editor.text();
-        self.search_results = search_ascii_case_insensitive(&text, query);
+        self.search_results = search_unicode_case_insensitive(&text, query);
         if self.search_results.is_empty() {
             self.current_match = None;
             self.editor.clear_selection();
@@ -498,12 +498,16 @@ impl MarkdownLiveEditor {
                 .wrap(WrapMode::None)
                 .scroll((self.preview_scroll, 0))
                 .render(rows[0], frame);
+            self.md_renderer
+                .push_a11y_nodes(&self.editor.text(), rows[0], frame);
             self.render_width_diff(frame, rows[1], &wrapped_md);
         } else {
             Paragraph::new(wrapped_md)
                 .wrap(WrapMode::None)
                 .scroll((self.preview_scroll, 0))
                 .render(inner, frame);
+            self.md_renderer
+                .push_a11y_nodes(&self.editor.text(), inner, frame);
         }
     }
 

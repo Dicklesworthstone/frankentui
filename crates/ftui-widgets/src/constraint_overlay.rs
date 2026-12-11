@@ -266,8 +266,39 @@ impl Widget for ConstraintOverlay<'_> {
             return;
         }
 
-        for record in self.debugger.records() {
+        let records = self.debugger.records();
+        for record in records {
             self.render_record(record, area, &mut frame.buffer);
+        }
+
+        if frame.a11y_enabled() {
+            let bounds = area.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                let group_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
+                let group = A11yNodeInfo::new(group_id, A11yRole::Group, bounds)
+                    .with_name("Layout constraints overlay")
+                    .with_description(format!("{} layout records", records.len()));
+                frame.with_a11y_scope(group, |frame| {
+                    for (idx, record) in records.iter().enumerate() {
+                        let rec_bounds = record.area_received.intersection(&bounds);
+                        if !rec_bounds.is_empty() {
+                            frame.push_a11y(
+                                A11yNodeInfo::new(
+                                    group_id.wrapping_add(1).wrapping_add(idx as u64),
+                                    A11yRole::Label,
+                                    rec_bounds,
+                                )
+                                .with_name(&record.widget_name)
+                                .with_description(format!(
+                                    "{}x{}",
+                                    record.area_received.width, record.area_received.height
+                                )),
+                            );
+                        }
+                    }
+                });
+            }
         }
     }
 

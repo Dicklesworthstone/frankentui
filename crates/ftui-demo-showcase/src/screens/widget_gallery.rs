@@ -41,7 +41,7 @@ use ftui_widgets::layout::Layout;
 use ftui_widgets::layout_debugger::{LayoutConstraints, LayoutDebugger, LayoutRecord};
 use ftui_widgets::list::{List, ListItem};
 use ftui_widgets::log_viewer::{LogViewer, LogViewerState, LogWrapMode};
-use ftui_widgets::modal::{Dialog, DialogState};
+use ftui_widgets::modal::{Dialog, DialogResult, DialogState};
 use ftui_widgets::notification_queue::{
     NotificationPriority, NotificationQueue, NotificationStack, QueueConfig,
 };
@@ -166,6 +166,9 @@ pub struct WidgetGallery {
     cached_misses: Cell<u32>,
     error_boundary_state: RefCell<ErrorBoundaryState>,
     drift_samples: [f32; 32],
+    modal_dialog_state: RefCell<DialogState>,
+    modal_last_result: Option<DialogResult>,
+    layout_modal: Cell<Rect>,
 }
 
 impl Default for WidgetGallery {
@@ -272,7 +275,37 @@ impl WidgetGallery {
                 }
                 samples
             },
+            modal_dialog_state: RefCell::new(DialogState::new()),
+            modal_last_result: None,
+            layout_modal: Cell::new(Rect::default()),
         }
+    }
+
+    fn demo_dialog() -> Dialog {
+        Dialog::confirm("Delete file?", "This action cannot be undone.").hit_id(HitId::new(9701))
+    }
+
+    /// Switch directly to a gallery section (for testing).
+    pub fn set_section(&mut self, section: usize) {
+        self.current_section = section % SECTION_COUNT;
+    }
+
+    /// Whether the interactive Modal Dialog in Section H is currently open.
+    #[must_use]
+    pub fn modal_is_open(&self) -> bool {
+        self.modal_dialog_state.borrow().is_open()
+    }
+
+    /// Last recorded result from confirming/cancelling/dismissing the Modal Dialog.
+    #[must_use]
+    pub fn modal_last_result(&self) -> Option<&DialogResult> {
+        self.modal_last_result.as_ref()
+    }
+
+    /// Currently focused button index inside the Modal Dialog, if any.
+    #[must_use]
+    pub fn modal_focused_button(&self) -> Option<usize> {
+        self.modal_dialog_state.borrow().focused_button
     }
 }
 
@@ -362,8 +395,26 @@ impl Screen for WidgetGallery {
             let before_section = self.current_section;
             // Section-specific widget navigation
             if self.current_section == 7 {
-                // Advanced section: VirtualizedList navigation
+                // Advanced section: interactive Modal Dialog & VirtualizedList controls.
                 match code {
+                    KeyCode::Char('m') | KeyCode::Char('M') => {
+                        self.modal_dialog_state.borrow_mut().reset();
+                        return Cmd::None;
+                    }
+                    KeyCode::Tab
+                    | KeyCode::BackTab
+                    | KeyCode::Enter
+                    | KeyCode::Char(' ')
+                    | KeyCode::Escape => {
+                        let dialog = Self::demo_dialog();
+                        let mut state = self.modal_dialog_state.borrow_mut();
+                        if state.is_open() {
+                            if let Some(result) = dialog.handle_event(event, &mut state, None) {
+                                self.modal_last_result = Some(result);
+                            }
+                            return Cmd::None;
+                        }
+                    }
                     KeyCode::Up => {
                         let mut state = self.virtualized_state.borrow_mut();
                         let curr = state.selected.unwrap_or(0);
@@ -2147,14 +2198,41 @@ impl WidgetGallery {
             .style(theme::content_border());
         let inner = block.inner(area);
         block.render(area, frame);
+        self.layout_modal.set(inner);
 
         if inner.is_empty() {
             return;
         }
 
-        let dialog = Dialog::confirm("Delete file?", "This action cannot be undone.");
-        let mut state = DialogState::new();
-        StatefulWidget::render(&dialog, inner, frame, &mut state);
+        let mut state = self.modal_dialog_state.borrow_mut();
+        if state.is_open() {
+            let dialog = Self::demo_dialog();
+            StatefulWidget::render(&dialog, inner, frame, &mut state);
+        } else {
+            let summary = match self.modal_last_result.as_ref() {
+                Some(DialogResult::Ok) => "Result: Confirmed (OK)",
+                Some(DialogResult::Cancel) => "Result: Cancelled",
+                Some(DialogResult::Dismissed) => "Result: Dismissed",
+                Some(DialogResult::Custom(id)) => {
+                    let msg = format!("Result: {id}\nPress 'm' to reopen");
+                    Paragraph::new(msg)
+                        .style(Style::new().fg(theme::accent::INFO))
+                        .render(inner, frame);
+                    return;
+                }
+                Some(DialogResult::Input(val)) => {
+                    let msg = format!("Result: {val}\nPress 'm' to reopen");
+                    Paragraph::new(msg)
+                        .style(Style::new().fg(theme::accent::INFO))
+                        .render(inner, frame);
+                    return;
+                }
+                None => "Dialog closed",
+            };
+            Paragraph::new(format!("{summary}\nPress 'm' to reopen"))
+                .style(Style::new().fg(theme::accent::INFO))
+                .render(inner, frame);
+        }
     }
 
     fn render_notification_stack_demo(&self, frame: &mut Frame, area: Rect) {

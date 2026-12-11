@@ -2810,7 +2810,9 @@ impl Screen for QuakeEasterEggScreen {
             self.time,
             self.pixel_aspect_y(),
         );
-        Canvas::from_painter_ref(&painter).render(rows[1], frame);
+        Canvas::from_painter_ref(&painter)
+            .aria_label("Quake E1M1 3D viewport")
+            .render(rows[1], frame);
 
         let state = self.quake.borrow();
         let map_tag = if state.show_minimap { "ON" } else { "OFF" };

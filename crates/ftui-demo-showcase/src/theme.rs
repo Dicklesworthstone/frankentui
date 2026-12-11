@@ -76,6 +76,23 @@ pub fn stylesheet(theme: &Theme) -> StyleSheet {
     );
     sheet.define("table.divider", Style::new().fg(pal.bg_overlay));
 
+    // Global chrome roles
+    let surface_alpha = PackedRgba::rgba(
+        pal.bg_surface.r(),
+        pal.bg_surface.g(),
+        pal.bg_surface.b(),
+        220,
+    );
+    sheet.define(
+        "chrome.tab_bar",
+        Style::new().bg(surface_alpha).fg(pal.fg_secondary),
+    );
+    sheet.define(
+        "chrome.status_bar",
+        Style::new().bg(surface_alpha).fg(pal.fg_muted),
+    );
+    sheet.define("chrome.content_border", Style::new().fg(pal.fg_muted));
+
     sheet
 }
 

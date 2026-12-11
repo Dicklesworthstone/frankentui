@@ -8,28 +8,42 @@
 //! - Cross-container drag between lists
 //! - Various payload types
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Mutex};
 
+use ftui_a11y::node::{A11yNodeInfo, A11yRole, A11yState};
 use ftui_core::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEventKind,
 };
 use ftui_core::geometry::Rect;
+use ftui_core::semantic_event::Position;
 use ftui_layout::{Constraint, Flex};
 use ftui_render::frame::Frame;
 use ftui_runtime::Cmd;
+use ftui_runtime::undo::{CommandMetadata, CommandResult, UndoableCmd};
 use ftui_style::{Style, StyleFlags};
 use ftui_widgets::Widget;
 use ftui_widgets::block::{Alignment, Block};
 use ftui_widgets::borders::{BorderType, Borders};
+use ftui_widgets::drag::{
+    DragPayload, DragPreview, DragPreviewConfig, DragState, DropPosition, DropResult, DropTarget,
+};
+use ftui_widgets::focus::{FocusId, FocusManager, FocusNode};
 use ftui_widgets::keyboard_drag::{
     Direction, DropTargetInfo, KeyboardDragConfig, KeyboardDragKey, KeyboardDragManager,
     KeyboardDragMode,
 };
+use ftui_widgets::measure_cache::WidgetId;
 use ftui_widgets::paragraph::Paragraph;
 use ftui_widgets::rule::Rule;
 
 use super::{HelpEntry, Screen};
 use crate::theme;
+
+const FOCUS_ID_DND_LEFT: FocusId = 0x444E_4400_0000_0001;
+const FOCUS_ID_DND_RIGHT: FocusId = 0x444E_4400_0000_0002;
+const A11Y_ID_DND_ITEM_BASE: u64 = 0x444E_4401_0000_0000;
+const DRAG_ITEM_MIME: &str = "widget/drag-item";
 
 /// Number of items in each demo list.
 const LIST_SIZE: usize = 8;
@@ -90,10 +104,9 @@ impl DragItem {
     }
 }
 
-/// Drag-and-Drop Demo screen state.
-pub struct DragDropDemo {
-    /// Current demo mode.
-    mode: DemoMode,
+/// Mutable list state shared with [`AppModel::history`] undo commands.
+#[derive(Debug, Clone)]
+struct DragListsState {
     /// Items in the first (left) list.
     left_list: Vec<DragItem>,
     /// Items in the second (right) list.
@@ -102,8 +115,123 @@ pub struct DragDropDemo {
     selected_index: usize,
     /// Which list is focused (0 = left, 1 = right).
     focused_list: usize,
+}
+
+/// Origin of an active mouse drag operation.
+#[derive(Debug, Clone, Copy)]
+struct MouseDragOrigin {
+    list: usize,
+    index: usize,
+    item_id: usize,
+}
+
+/// Drop target adapter wrapping a mutable demo list.
+struct DragListDropTarget<'a> {
+    items: &'a mut Vec<DragItem>,
+    dragged: Option<DragItem>,
+    inserted_at: Option<usize>,
+}
+
+impl DropTarget for DragListDropTarget<'_> {
+    fn can_accept(&self, drag_type: &str) -> bool {
+        drag_type == DRAG_ITEM_MIME || drag_type == "text/plain"
+    }
+
+    fn drop_position(&self, pos: Position, _payload: &DragPayload) -> DropPosition {
+        let row = usize::from(pos.y);
+        if row >= self.items.len() {
+            DropPosition::Append
+        } else {
+            DropPosition::Before(row)
+        }
+    }
+
+    fn on_drop(&mut self, payload: DragPayload, position: DropPosition) -> DropResult {
+        if !self.can_accept(&payload.drag_type) {
+            return DropResult::rejected("unsupported drag payload type");
+        }
+        let Some(item) = self.dragged.take() else {
+            return DropResult::rejected("missing dragged item");
+        };
+        let idx = match position {
+            DropPosition::Before(i) | DropPosition::Inside(i) | DropPosition::Replace(i) => {
+                i.min(self.items.len())
+            }
+            DropPosition::After(i) => (i + 1).min(self.items.len()),
+            DropPosition::Append => self.items.len(),
+        };
+        self.items.insert(idx, item);
+        self.inserted_at = Some(idx);
+        DropResult::Accepted
+    }
+
+    fn accepted_types(&self) -> &[&str] {
+        &[DRAG_ITEM_MIME, "text/plain"]
+    }
+}
+
+/// Reversible command pushed into [`AppModel::history`] when DragDropDemo mutates lists.
+struct DragDropUndoCmd {
+    state: Arc<Mutex<DragListsState>>,
+    before: DragListsState,
+    after: DragListsState,
+    metadata: CommandMetadata,
+}
+
+impl UndoableCmd for DragDropUndoCmd {
+    fn execute(&mut self) -> CommandResult {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = self.after.clone();
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self) -> CommandResult {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = self.before.clone();
+        }
+        Ok(())
+    }
+
+    fn description(&self) -> &str {
+        &self.metadata.description
+    }
+
+    fn size_bytes(&self) -> usize {
+        let item_count = self.before.left_list.len()
+            + self.before.right_list.len()
+            + self.after.left_list.len()
+            + self.after.right_list.len();
+        std::mem::size_of::<Self>() + item_count * 64
+    }
+
+    fn metadata(&self) -> &CommandMetadata {
+        &self.metadata
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Drag-and-Drop Demo screen state.
+pub struct DragDropDemo {
+    /// Current demo mode.
+    mode: DemoMode,
+    /// Shared list state mutated by direct edits and undo/redo commands.
+    lists: Arc<Mutex<DragListsState>>,
+    /// Pending undo commands to drain into `AppModel::history`.
+    pending_undo_cmds: Vec<Box<dyn UndoableCmd>>,
     /// Keyboard drag manager for accessibility.
     keyboard_drag: KeyboardDragManager,
+    /// Armed mouse press waiting for drag motion.
+    mouse_press: Option<(MouseDragOrigin, Position)>,
+    /// Active mouse drag state (renders [`DragPreview`] while dragging).
+    mouse_drag: Option<(DragState, MouseDragOrigin)>,
     /// Current tick for animations.
     tick_count: u64,
     /// Announcements for screen readers.
@@ -114,6 +242,8 @@ pub struct DragDropDemo {
     layout_left: Cell<Rect>,
     /// Cached area for the right list.
     layout_right: Cell<Rect>,
+    /// Focus manager keeping left/right list focus & real bounds synced for a11y.
+    focus_manager: RefCell<FocusManager>,
 }
 
 impl Default for DragDropDemo {
@@ -156,19 +286,56 @@ impl DragDropDemo {
             })
             .collect();
 
+        let mut focus_manager = FocusManager::new();
+        focus_manager
+            .graph_mut()
+            .insert(FocusNode::new(FOCUS_ID_DND_LEFT, Rect::default()).with_tab_index(0));
+        focus_manager
+            .graph_mut()
+            .insert(FocusNode::new(FOCUS_ID_DND_RIGHT, Rect::default()).with_tab_index(1));
+        focus_manager.focus(FOCUS_ID_DND_LEFT);
+
         Self {
             mode: DemoMode::default(),
-            left_list: left_items,
-            right_list: right_items,
-            selected_index: 0,
-            focused_list: 0,
+            lists: Arc::new(Mutex::new(DragListsState {
+                left_list: left_items,
+                right_list: right_items,
+                selected_index: 0,
+                focused_list: 0,
+            })),
+            pending_undo_cmds: Vec::new(),
             keyboard_drag: KeyboardDragManager::new(KeyboardDragConfig::default()),
+            mouse_press: None,
+            mouse_drag: None,
             tick_count: 0,
             announcements: Vec::new(),
             layout_tabs: Cell::new(Rect::default()),
             layout_left: Cell::new(Rect::default()),
             layout_right: Cell::new(Rect::default()),
+            focus_manager: RefCell::new(focus_manager),
         }
+    }
+
+    fn lock_lists(&self) -> std::sync::MutexGuard<'_, DragListsState> {
+        self.lists
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record_undo(&mut self, description: impl Into<String>, before: DragListsState) {
+        let after = self.lock_lists().clone();
+        self.pending_undo_cmds.push(Box::new(DragDropUndoCmd {
+            state: Arc::clone(&self.lists),
+            before,
+            after,
+            metadata: CommandMetadata::new(description),
+        }));
+    }
+
+    /// Drain reversible commands produced by recent list mutations so `AppModel::history`
+    /// can execute `Ctrl+Z` / `Ctrl+Y` against this screen's live lists.
+    pub fn take_undo_commands(&mut self) -> Vec<Box<dyn UndoableCmd>> {
+        std::mem::take(&mut self.pending_undo_cmds)
     }
 
     /// Refresh item colors from the active theme palette.
@@ -183,193 +350,425 @@ impl DragDropDemo {
             theme::accent::LINK,
             theme::fg::PRIMARY,
         ];
-        for item in self.left_list.iter_mut().chain(self.right_list.iter_mut()) {
+        let mut lists = self.lock_lists();
+        for item in &mut lists.left_list {
             item.color = colors[item.id % colors.len()].into();
         }
+        for item in &mut lists.right_list {
+            item.color = colors[item.id % colors.len()].into();
+        }
+    }
+
+    /// True when `(x, y)` sits over a draggable list row.
+    #[must_use]
+    pub fn is_drag_handle_hit(&self, x: u16, y: u16) -> bool {
+        let lists = self.lock_lists();
+        let left = self.layout_left.get();
+        if !left.is_empty() && left.contains(x, y) {
+            return usize::from(y.saturating_sub(left.y)) < lists.left_list.len();
+        }
+        let right = self.layout_right.get();
+        if !right.is_empty() && right.contains(x, y) {
+            return usize::from(y.saturating_sub(right.y)) < lists.right_list.len();
+        }
+        false
     }
 
     // -----------------------------------------------------------------------
     // Public getters for testing
     // -----------------------------------------------------------------------
 
+    /// Current demo mode (for testing).
+    #[must_use]
+    pub fn mode(&self) -> DemoMode {
+        self.mode
+    }
+
+    /// Set the current demo mode (for testing).
+    pub fn set_mode(&mut self, mode: DemoMode) {
+        self.mode = mode;
+    }
+
+    /// Whether a mouse drag operation is currently active.
+    #[must_use]
+    pub fn is_mouse_dragging(&self) -> bool {
+        self.mouse_drag.is_some()
+    }
+
+    /// Return the current bounds registered for a list's focus node (0 = left, 1 = right).
+    #[must_use]
+    pub fn focus_node_bounds(&self, list_idx: usize) -> Option<Rect> {
+        let id = if list_idx == 0 {
+            FOCUS_ID_DND_LEFT
+        } else {
+            FOCUS_ID_DND_RIGHT
+        };
+        self.focus_manager
+            .borrow()
+            .graph()
+            .get(id)
+            .map(|node| node.bounds)
+    }
+
+    /// Return the currently focused list's a11y/focus ID.
+    #[must_use]
+    pub fn focused_a11y_id(&self) -> Option<u64> {
+        self.focus_manager.borrow().current()
+    }
+
     /// Get the current selected index (for testing).
     #[must_use]
     pub fn selected_index(&self) -> usize {
-        self.selected_index
+        self.lock_lists().selected_index
     }
 
     /// Get the focused list index (0 = left, 1 = right) (for testing).
     #[must_use]
     pub fn focused_list(&self) -> usize {
-        self.focused_list
+        self.lock_lists().focused_list
     }
 
     /// Get the left list length (for testing).
     #[must_use]
     pub fn left_list_len(&self) -> usize {
-        self.left_list.len()
+        self.lock_lists().left_list.len()
     }
 
     /// Get the right list length (for testing).
     #[must_use]
     pub fn right_list_len(&self) -> usize {
-        self.right_list.len()
+        self.lock_lists().right_list.len()
     }
 
     /// Get an item ID from the left list (for testing).
     #[must_use]
     pub fn left_item_id(&self, index: usize) -> Option<usize> {
-        self.left_list.get(index).map(|item| item.id)
+        self.lock_lists().left_list.get(index).map(|item| item.id)
     }
 
     /// Get an item ID from the right list (for testing).
     #[must_use]
     pub fn right_item_id(&self, index: usize) -> Option<usize> {
-        self.right_list.get(index).map(|item| item.id)
+        self.lock_lists().right_list.get(index).map(|item| item.id)
     }
 
     /// Get the last item ID from the right list (for testing).
     #[must_use]
     pub fn right_last_item_id(&self) -> Option<usize> {
-        self.right_list.last().map(|item| item.id)
+        self.lock_lists().right_list.last().map(|item| item.id)
     }
 
     // -----------------------------------------------------------------------
     // Private helpers
     // -----------------------------------------------------------------------
 
-    /// Get the currently focused list.
-    fn focused_items(&self) -> &[DragItem] {
-        if self.focused_list == 0 {
-            &self.left_list
-        } else {
-            &self.right_list
+    fn sync_focus_manager(&self) {
+        let focused_list = self.lock_lists().focused_list;
+        let mut fm = self.focus_manager.borrow_mut();
+        let left = self.layout_left.get();
+        if !left.is_empty() {
+            fm.graph_mut()
+                .insert(FocusNode::new(FOCUS_ID_DND_LEFT, left).with_tab_index(0));
         }
-    }
-
-    /// Get the currently focused list mutably.
-    fn focused_items_mut(&mut self) -> &mut Vec<DragItem> {
-        if self.focused_list == 0 {
-            &mut self.left_list
-        } else {
-            &mut self.right_list
+        let right = self.layout_right.get();
+        if !right.is_empty() {
+            fm.graph_mut()
+                .insert(FocusNode::new(FOCUS_ID_DND_RIGHT, right).with_tab_index(1));
         }
+        let active_id = if self.mode == DemoMode::SortableList || focused_list == 0 {
+            FOCUS_ID_DND_LEFT
+        } else {
+            FOCUS_ID_DND_RIGHT
+        };
+        fm.focus(active_id);
     }
 
     /// Move selection up.
     fn select_up(&mut self) {
-        let len = self.focused_items().len();
+        let mut lists = self.lock_lists();
+        let len = if lists.focused_list == 0 {
+            lists.left_list.len()
+        } else {
+            lists.right_list.len()
+        };
         if len > 0 {
-            self.selected_index = (self.selected_index + len - 1) % len;
+            lists.selected_index = (lists.selected_index + len - 1) % len;
         }
     }
 
     /// Move selection down.
     fn select_down(&mut self) {
-        let len = self.focused_items().len();
+        let mut lists = self.lock_lists();
+        let len = if lists.focused_list == 0 {
+            lists.left_list.len()
+        } else {
+            lists.right_list.len()
+        };
         if len > 0 {
-            self.selected_index = (self.selected_index + 1) % len;
+            lists.selected_index = (lists.selected_index + 1) % len;
         }
     }
 
     /// Switch focus between lists.
     fn switch_list(&mut self) {
-        self.focused_list = 1 - self.focused_list;
+        {
+            let mut lists = self.lock_lists();
+            lists.focused_list = 1 - lists.focused_list;
+        }
         self.normalize_selection();
+        self.sync_focus_manager();
     }
 
     /// Keep selected index within the focused list bounds.
     fn normalize_selection(&mut self) {
-        let len = self.focused_items().len();
+        let mut lists = self.lock_lists();
+        let len = if lists.focused_list == 0 {
+            lists.left_list.len()
+        } else {
+            lists.right_list.len()
+        };
         if len == 0 {
-            self.selected_index = 0;
-        } else if self.selected_index >= len {
-            self.selected_index = len - 1;
+            lists.selected_index = 0;
+        } else if lists.selected_index >= len {
+            lists.selected_index = len - 1;
         }
     }
 
     /// Move the selected item up in the list (reorder).
     fn move_item_up(&mut self) {
-        let idx = self.selected_index;
-        let len = self.focused_items().len();
-        if len == 0 {
-            self.selected_index = 0;
-            return;
-        }
-        if idx == 0 {
-            return;
-        }
-        if idx >= len {
-            self.selected_index = len - 1;
-            return;
-        }
-        let items = self.focused_items_mut();
-        items.swap(idx, idx - 1);
-        self.selected_index = idx - 1;
-        self.announcements.push(format!(
-            "Moved item to position {}",
-            self.selected_index + 1
-        ));
+        let before = self.lock_lists().clone();
+        let new_pos = {
+            let mut lists = self.lock_lists();
+            let idx = lists.selected_index;
+            let focused_list = lists.focused_list;
+            let items = if focused_list == 0 {
+                &mut lists.left_list
+            } else {
+                &mut lists.right_list
+            };
+            let len = items.len();
+            if len == 0 {
+                lists.selected_index = 0;
+                return;
+            }
+            if idx == 0 {
+                return;
+            }
+            if idx >= len {
+                lists.selected_index = len - 1;
+                return;
+            }
+            items.swap(idx, idx - 1);
+            lists.selected_index = idx - 1;
+            lists.selected_index + 1
+        };
+        self.record_undo("Reorder item up", before);
+        self.announcements
+            .push(format!("Moved item to position {new_pos}"));
     }
 
     /// Move the selected item down in the list (reorder).
     fn move_item_down(&mut self) {
-        let idx = self.selected_index;
-        let len = self.focused_items().len();
-        if idx >= len.saturating_sub(1) {
-            return;
-        }
-        let items = self.focused_items_mut();
-        items.swap(idx, idx + 1);
-        self.selected_index = idx + 1;
-        self.announcements.push(format!(
-            "Moved item to position {}",
-            self.selected_index + 1
-        ));
+        let before = self.lock_lists().clone();
+        let new_pos = {
+            let mut lists = self.lock_lists();
+            let idx = lists.selected_index;
+            let focused_list = lists.focused_list;
+            let items = if focused_list == 0 {
+                &mut lists.left_list
+            } else {
+                &mut lists.right_list
+            };
+            let len = items.len();
+            if idx >= len.saturating_sub(1) {
+                return;
+            }
+            items.swap(idx, idx + 1);
+            lists.selected_index = idx + 1;
+            lists.selected_index + 1
+        };
+        self.record_undo("Reorder item down", before);
+        self.announcements
+            .push(format!("Moved item to position {new_pos}"));
     }
 
     /// Transfer selected item to the other list.
     fn transfer_item(&mut self) {
-        let idx = self.selected_index;
+        let before = self.lock_lists().clone();
+        let transferred = {
+            let mut lists = self.lock_lists();
+            let idx = lists.selected_index;
+            let from_len = if lists.focused_list == 0 {
+                lists.left_list.len()
+            } else {
+                lists.right_list.len()
+            };
 
-        // Check source list validity
-        let from_len = if self.focused_list == 0 {
-            self.left_list.len()
-        } else {
-            self.right_list.len()
+            if from_len == 0 || idx >= from_len {
+                false
+            } else {
+                let item = if lists.focused_list == 0 {
+                    lists.left_list.remove(idx)
+                } else {
+                    lists.right_list.remove(idx)
+                };
+
+                if lists.focused_list == 0 {
+                    lists.right_list.push(item);
+                } else {
+                    lists.left_list.push(item);
+                }
+
+                let new_from_len = if lists.focused_list == 0 {
+                    lists.left_list.len()
+                } else {
+                    lists.right_list.len()
+                };
+
+                if new_from_len == 0 {
+                    lists.selected_index = 0;
+                } else if lists.selected_index >= new_from_len {
+                    lists.selected_index = new_from_len - 1;
+                }
+                true
+            }
         };
-
-        if from_len == 0 || idx >= from_len {
-            return;
+        if transferred {
+            self.record_undo("Transfer item", before);
+            self.announcements
+                .push("Item transferred to other list".to_string());
         }
+    }
 
-        // Remove from source, add to target
-        let item = if self.focused_list == 0 {
-            self.left_list.remove(idx)
-        } else {
-            self.right_list.remove(idx)
-        };
+    /// Apply a completed keyboard drag drop by mutating the underlying lists.
+    fn apply_keyboard_drop(&mut self, source_item_id: usize, target_index: usize, label: &str) {
+        let before = self.lock_lists().clone();
+        let mut mutated = false;
+        {
+            let mut lists = self.lock_lists();
+            let left_len = lists.left_list.len();
+            let (dst_list, dst_raw_idx) = if target_index < left_len {
+                (0usize, target_index)
+            } else {
+                (1usize, target_index - left_len)
+            };
 
-        if self.focused_list == 0 {
-            self.right_list.push(item);
-        } else {
-            self.left_list.push(item);
+            let src = lists
+                .left_list
+                .iter()
+                .position(|it| it.id == source_item_id)
+                .map(|idx| (0usize, idx))
+                .or_else(|| {
+                    lists
+                        .right_list
+                        .iter()
+                        .position(|it| it.id == source_item_id)
+                        .map(|idx| (1usize, idx))
+                });
+
+            if let Some((src_list, src_idx)) = src {
+                let item = if src_list == 0 {
+                    lists.left_list.remove(src_idx)
+                } else {
+                    lists.right_list.remove(src_idx)
+                };
+                let target_vec = if dst_list == 0 {
+                    &mut lists.left_list
+                } else {
+                    &mut lists.right_list
+                };
+                let insert_idx = dst_raw_idx.min(target_vec.len());
+                target_vec.insert(insert_idx, item);
+                lists.focused_list = dst_list;
+                lists.selected_index = insert_idx;
+                mutated = src_list != dst_list || src_idx != insert_idx;
+            }
         }
-
-        // Adjust selection
-        let new_from_len = if self.focused_list == 0 {
-            self.left_list.len()
-        } else {
-            self.right_list.len()
-        };
-
-        if new_from_len == 0 {
-            self.selected_index = 0;
-        } else if self.selected_index >= new_from_len {
-            self.selected_index = new_from_len - 1;
+        if mutated {
+            self.record_undo(format!("Drop {label}"), before);
+            self.sync_focus_manager();
         }
         self.announcements
-            .push("Item transferred to other list".to_string());
+            .push(format!("Dropped {label} at target {target_index}"));
+    }
+
+    /// Apply a completed mouse drop using the [`DropTarget`] protocol.
+    fn apply_mouse_drop(
+        &mut self,
+        drag_state: DragState,
+        origin: MouseDragOrigin,
+        target_list: usize,
+        rel_y: u16,
+    ) {
+        let before = self.lock_lists().clone();
+        let mut accepted = false;
+        let label = drag_state
+            .payload
+            .display_text
+            .clone()
+            .unwrap_or_else(|| "item".to_string());
+        {
+            let mut lists = self.lock_lists();
+            let src_idx = if origin.list == 0 {
+                lists
+                    .left_list
+                    .iter()
+                    .position(|it| it.id == origin.item_id)
+            } else {
+                lists
+                    .right_list
+                    .iter()
+                    .position(|it| it.id == origin.item_id)
+            };
+            if let Some(src_idx) = src_idx {
+                let item = if origin.list == 0 {
+                    lists.left_list.remove(src_idx)
+                } else {
+                    lists.right_list.remove(src_idx)
+                };
+                let target_vec = if target_list == 0 {
+                    &mut lists.left_list
+                } else {
+                    &mut lists.right_list
+                };
+                let mut target = DragListDropTarget {
+                    items: target_vec,
+                    dragged: Some(item),
+                    inserted_at: None,
+                };
+                if target.can_accept(&drag_state.payload.drag_type) {
+                    let drop_pos =
+                        target.drop_position(Position::new(0, rel_y), &drag_state.payload);
+                    if target.on_drop(drag_state.payload, drop_pos).is_accepted()
+                        && let Some(idx) = target.inserted_at
+                    {
+                        lists.focused_list = target_list;
+                        lists.selected_index = idx;
+                        accepted = origin.list != target_list || src_idx != idx;
+                    }
+                } else if let Some(item) = target.dragged.take() {
+                    if origin.list == 0 {
+                        let insert_at = src_idx.min(lists.left_list.len());
+                        lists.left_list.insert(insert_at, item);
+                    } else {
+                        let insert_at = src_idx.min(lists.right_list.len());
+                        lists.right_list.insert(insert_at, item);
+                    }
+                }
+            }
+        }
+        if accepted {
+            self.record_undo(format!("Drag {label}"), before);
+            self.sync_focus_manager();
+            self.announcements.push(format!(
+                "Dragged {label} to {}",
+                if target_list == 0 {
+                    "left list"
+                } else {
+                    "right list"
+                }
+            ));
+        }
     }
 
     /// Handle keyboard drag events.
@@ -400,21 +799,27 @@ impl DragDropDemo {
                 let targets = self.build_drop_targets();
 
                 if !self.keyboard_drag.is_active() && key == KeyboardDragKey::Activate {
-                    let len = self.focused_items().len();
-                    if len == 0 {
-                        self.selected_index = 0;
+                    self.normalize_selection();
+                    let picked = {
+                        let lists = self.lock_lists();
+                        let items = if lists.focused_list == 0 {
+                            &lists.left_list
+                        } else {
+                            &lists.right_list
+                        };
+                        items
+                            .get(lists.selected_index)
+                            .map(|item| (item.label.clone(), item.id))
+                    };
+                    let Some((item_label, item_id)) = picked else {
+                        self.lock_lists().selected_index = 0;
                         self.announcements
                             .push("No items available to drag".to_string());
                         return true;
-                    }
-                    self.normalize_selection();
-                    // Start drag from selected item - copy data before borrowing keyboard_drag
-                    let (item_label, item_id) = {
-                        let item = &self.focused_items()[self.selected_index];
-                        (item.label.clone(), item.id)
                     };
-                    let payload = ftui_widgets::drag::DragPayload::text(&item_label);
-                    let source_id = ftui_widgets::measure_cache::WidgetId(item_id as u64);
+                    let payload = DragPayload::new(DRAG_ITEM_MIME, item_label.as_bytes().to_vec())
+                        .with_display_text(&item_label);
+                    let source_id = WidgetId(item_id as u64);
                     if self.keyboard_drag.start_drag(source_id, payload) {
                         self.announcements.push(format!(
                             "Started dragging {}. Use arrows to navigate, Enter to drop.",
@@ -432,13 +837,19 @@ impl DragDropDemo {
                             }
                         }
                         KeyboardDragKey::Activate => {
-                            // Try to complete the drag
+                            // Complete the drag by mutating left_list / right_list.
                             if let Some(result) = self.keyboard_drag.drop_on_target(&targets) {
-                                self.announcements.push(format!(
-                                    "Dropped {} at target {}",
-                                    result.payload.display_text.as_deref().unwrap_or("item"),
-                                    result.target_index
-                                ));
+                                let label = result
+                                    .payload
+                                    .display_text
+                                    .as_deref()
+                                    .unwrap_or("item")
+                                    .to_string();
+                                self.apply_keyboard_drop(
+                                    result.source_id.0 as usize,
+                                    result.target_index,
+                                    &label,
+                                );
                             }
                         }
                         KeyboardDragKey::Cancel => {
@@ -465,11 +876,12 @@ impl DragDropDemo {
             Rect::new(x, y, width, rows.max(1).min(u16::MAX as usize) as u16)
         }
 
+        let lists = self.lock_lists();
         let mut targets = Vec::new();
         let left_area = {
             let rect = self.layout_left.get();
             if rect.is_empty() {
-                fallback_area(0, 0, 30, self.left_list.len())
+                fallback_area(0, 0, 30, lists.left_list.len())
             } else {
                 rect
             }
@@ -477,16 +889,16 @@ impl DragDropDemo {
         let right_area = {
             let rect = self.layout_right.get();
             if rect.is_empty() {
-                fallback_area(40, 0, 30, self.right_list.len())
+                fallback_area(40, 0, 30, lists.right_list.len())
             } else {
                 rect
             }
         };
 
         // Left list items as targets
-        for (i, item) in self.left_list.iter().enumerate() {
+        for (i, item) in lists.left_list.iter().enumerate() {
             targets.push(DropTargetInfo::new(
-                ftui_widgets::measure_cache::WidgetId(item.id as u64),
+                WidgetId(item.id as u64),
                 format!("Left: {}", item.label),
                 Rect::new(
                     left_area.x,
@@ -498,9 +910,9 @@ impl DragDropDemo {
         }
 
         // Right list items as targets
-        for (i, item) in self.right_list.iter().enumerate() {
+        for (i, item) in lists.right_list.iter().enumerate() {
             targets.push(DropTargetInfo::new(
-                ftui_widgets::measure_cache::WidgetId(item.id as u64),
+                WidgetId(item.id as u64),
                 format!("Right: {}", item.label),
                 Rect::new(
                     right_area.x,
@@ -519,6 +931,10 @@ impl Screen for DragDropDemo {
     type Message = Event;
 
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
+        if let Event::Focus(focused) = event {
+            self.focus_manager.borrow_mut().apply_host_focus(*focused);
+            return Cmd::None;
+        }
         if let Event::Mouse(me) = event {
             self.handle_mouse(me.kind, me.x, me.y);
             return Cmd::None;
@@ -630,6 +1046,17 @@ impl Screen for DragDropDemo {
         if show_instructions {
             self.render_instructions(frame, rows[2]);
         }
+
+        if let Some((ref drag_state, _)) = self.mouse_drag {
+            let preview = DragPreview::with_config(
+                drag_state,
+                DragPreviewConfig::default().with_border().with_size(22, 3),
+            );
+            preview.render(area, frame);
+        }
+
+        self.sync_focus_manager();
+        self.focus_manager.borrow().sync_to_frame(frame);
     }
 
     fn keybindings(&self) -> Vec<HelpEntry> {
@@ -738,7 +1165,16 @@ impl DragDropDemo {
         }
 
         // Only show the left list in sortable mode
-        self.render_list(&self.left_list, inner, frame, true);
+        let lists = self.lock_lists();
+        self.render_list(
+            &lists.left_list,
+            lists.selected_index,
+            inner,
+            frame,
+            true,
+            FOCUS_ID_DND_LEFT,
+            "Sortable List",
+        );
     }
 
     fn render_cross_container(&self, frame: &mut Frame, area: Rect) {
@@ -761,12 +1197,14 @@ impl DragDropDemo {
             (cols[0], cols[1])
         };
 
+        let lists = self.lock_lists();
+
         // Left panel
         let left_block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .title("Source List")
-            .style(if self.focused_list == 0 {
+            .style(if lists.focused_list == 0 {
                 Style::new().fg(theme::accent::PRIMARY)
             } else {
                 theme::content_border()
@@ -779,7 +1217,7 @@ impl DragDropDemo {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .title("Target List")
-            .style(if self.focused_list == 1 {
+            .style(if lists.focused_list == 1 {
                 Style::new().fg(theme::accent::PRIMARY)
             } else {
                 theme::content_border()
@@ -789,8 +1227,24 @@ impl DragDropDemo {
 
         self.layout_left.set(left_inner);
         self.layout_right.set(right_inner);
-        self.render_list(&self.left_list, left_inner, frame, self.focused_list == 0);
-        self.render_list(&self.right_list, right_inner, frame, self.focused_list == 1);
+        self.render_list(
+            &lists.left_list,
+            lists.selected_index,
+            left_inner,
+            frame,
+            lists.focused_list == 0,
+            FOCUS_ID_DND_LEFT,
+            "Source List",
+        );
+        self.render_list(
+            &lists.right_list,
+            lists.selected_index,
+            right_inner,
+            frame,
+            lists.focused_list == 1,
+            FOCUS_ID_DND_RIGHT,
+            "Target List",
+        );
     }
 
     fn render_keyboard_drag(&self, frame: &mut Frame, area: Rect) {
@@ -822,15 +1276,17 @@ impl DragDropDemo {
             (cols[0], cols[1])
         };
 
+        let lists = self.lock_lists();
+
         // Left panel
-        let left_highlight = self.keyboard_drag.is_active() && self.focused_list == 0;
+        let left_highlight = self.keyboard_drag.is_active() && lists.focused_list == 0;
         let left_block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .title("List A")
             .style(if left_highlight {
                 Style::new().fg(theme::accent::SUCCESS)
-            } else if self.focused_list == 0 {
+            } else if lists.focused_list == 0 {
                 Style::new().fg(theme::accent::PRIMARY)
             } else {
                 theme::content_border()
@@ -839,14 +1295,14 @@ impl DragDropDemo {
         left_block.render(left_area, frame);
 
         // Right panel
-        let right_highlight = self.keyboard_drag.is_active() && self.focused_list == 1;
+        let right_highlight = self.keyboard_drag.is_active() && lists.focused_list == 1;
         let right_block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .title("List B")
             .style(if right_highlight {
                 Style::new().fg(theme::accent::SUCCESS)
-            } else if self.focused_list == 1 {
+            } else if lists.focused_list == 1 {
                 Style::new().fg(theme::accent::PRIMARY)
             } else {
                 theme::content_border()
@@ -856,8 +1312,25 @@ impl DragDropDemo {
 
         self.layout_left.set(left_inner);
         self.layout_right.set(right_inner);
-        self.render_list(&self.left_list, left_inner, frame, self.focused_list == 0);
-        self.render_list(&self.right_list, right_inner, frame, self.focused_list == 1);
+        self.render_list(
+            &lists.left_list,
+            lists.selected_index,
+            left_inner,
+            frame,
+            lists.focused_list == 0,
+            FOCUS_ID_DND_LEFT,
+            "List A",
+        );
+        self.render_list(
+            &lists.right_list,
+            lists.selected_index,
+            right_inner,
+            frame,
+            lists.focused_list == 1,
+            FOCUS_ID_DND_RIGHT,
+            "List B",
+        );
+        drop(lists);
 
         // Drag status and announcements
         if let Some(status_area) = status_area {
@@ -865,25 +1338,63 @@ impl DragDropDemo {
         }
     }
 
-    fn render_list(&self, items: &[DragItem], area: Rect, frame: &mut Frame, is_focused: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn render_list(
+        &self,
+        items: &[DragItem],
+        selected_index: usize,
+        area: Rect,
+        frame: &mut Frame,
+        is_focused: bool,
+        list_a11y_id: u64,
+        list_name: &str,
+    ) {
         if area.is_empty() {
             return;
         }
+
+        let list_state = A11yState {
+            focused: is_focused,
+            ..Default::default()
+        };
+        let mut list_node = A11yNodeInfo::new(list_a11y_id, A11yRole::List, area)
+            .with_name(list_name)
+            .with_state(list_state);
+        let mut child_nodes = Vec::with_capacity(items.len());
 
         for (i, item) in items.iter().enumerate() {
             if i as u16 >= area.height {
                 break;
             }
 
-            let is_selected = is_focused && i == self.selected_index;
-            let is_dragging = self.keyboard_drag.is_active()
+            let is_selected = is_focused && i == selected_index;
+            let is_kb_dragging = self.keyboard_drag.is_active()
                 && self
                     .keyboard_drag
                     .state()
-                    .map(|s| s.source_id == ftui_widgets::measure_cache::WidgetId(item.id as u64))
+                    .map(|s| s.source_id == WidgetId(item.id as u64))
                     .unwrap_or(false);
+            let is_mouse_dragging = self
+                .mouse_drag
+                .as_ref()
+                .is_some_and(|(_, origin)| origin.item_id == item.id);
+            let is_dragging = is_kb_dragging || is_mouse_dragging;
 
             let row_area = Rect::new(area.x, area.y + i as u16, area.width, 1);
+
+            let item_a11y_id = A11Y_ID_DND_ITEM_BASE + item.id as u64;
+            list_node.children.push(item_a11y_id);
+            let item_state = A11yState {
+                selected: is_selected,
+                focused: is_selected,
+                ..Default::default()
+            };
+            child_nodes.push(
+                A11yNodeInfo::new(item_a11y_id, A11yRole::ListItem, row_area)
+                    .with_name(item.label.clone())
+                    .with_parent(list_a11y_id)
+                    .with_state(item_state),
+            );
 
             let prefix = if is_dragging {
                 "  "
@@ -908,6 +1419,11 @@ impl DragDropDemo {
             };
 
             Paragraph::new(text).style(style).render(row_area, frame);
+        }
+
+        frame.push_a11y(list_node);
+        for child in child_nodes {
+            frame.push_a11y(child);
         }
     }
 
@@ -992,6 +1508,8 @@ impl DragDropDemo {
 
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.mouse_press = None;
+                self.mouse_drag = None;
                 if tabs.contains(x, y) {
                     // Click on mode tabs — determine which mode was clicked
                     let rel_x = x.saturating_sub(tabs.x);
@@ -1005,26 +1523,94 @@ impl DragDropDemo {
                         self.mode = DemoMode::KeyboardDrag;
                     }
                 } else if left.contains(x, y) {
-                    // Click in left list — select item
-                    if self.mode == DemoMode::CrossContainer || self.mode == DemoMode::KeyboardDrag
-                    {
-                        self.focused_list = 0;
-                    }
+                    // Click in left list — select item and arm mouse drag
                     let row = y.saturating_sub(left.y) as usize;
-                    let len = self.left_list.len();
-                    if row < len {
-                        self.selected_index = row;
+                    let clicked_id = {
+                        let mut lists = self.lock_lists();
+                        if self.mode == DemoMode::CrossContainer
+                            || self.mode == DemoMode::KeyboardDrag
+                        {
+                            lists.focused_list = 0;
+                        }
+                        if let Some(item_id) = lists.left_list.get(row).map(|item| item.id) {
+                            lists.selected_index = row;
+                            Some(item_id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(item_id) = clicked_id {
+                        self.mouse_press = Some((
+                            MouseDragOrigin {
+                                list: 0,
+                                index: row,
+                                item_id,
+                            },
+                            Position::new(x, y),
+                        ));
                     }
                 } else if right.contains(x, y) {
-                    // Click in right list — select item (cross-container and keyboard modes)
-                    if self.mode == DemoMode::CrossContainer || self.mode == DemoMode::KeyboardDrag
-                    {
-                        self.focused_list = 1;
-                    }
+                    // Click in right list — select item and arm mouse drag
                     let row = y.saturating_sub(right.y) as usize;
-                    let len = self.right_list.len();
-                    if row < len {
-                        self.selected_index = row;
+                    let clicked_id = {
+                        let mut lists = self.lock_lists();
+                        if self.mode == DemoMode::CrossContainer
+                            || self.mode == DemoMode::KeyboardDrag
+                        {
+                            lists.focused_list = 1;
+                        }
+                        if let Some(item_id) = lists.right_list.get(row).map(|item| item.id) {
+                            lists.selected_index = row;
+                            Some(item_id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(item_id) = clicked_id {
+                        self.mouse_press = Some((
+                            MouseDragOrigin {
+                                list: 1,
+                                index: row,
+                                item_id,
+                            },
+                            Position::new(x, y),
+                        ));
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let pos = Position::new(x, y);
+                if let Some((ref mut drag_state, _)) = self.mouse_drag {
+                    drag_state.update_position(pos);
+                } else if let Some((origin, start_pos)) = self.mouse_press {
+                    let label = {
+                        let lists = self.lock_lists();
+                        let src = if origin.list == 0 {
+                            &lists.left_list
+                        } else {
+                            &lists.right_list
+                        };
+                        src.get(origin.index).map(|it| it.label.clone())
+                    };
+                    if let Some(label) = label {
+                        let payload = DragPayload::new(DRAG_ITEM_MIME, label.as_bytes().to_vec())
+                            .with_display_text(label);
+                        let mut drag_state =
+                            DragState::new(WidgetId(origin.item_id as u64), payload, start_pos);
+                        drag_state.update_position(pos);
+                        self.mouse_drag = Some((drag_state, origin));
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.mouse_press = None;
+                if let Some((drag_state, origin)) = self.mouse_drag.take() {
+                    if !left.is_empty() && left.contains(x, y) {
+                        let rel_y = y.saturating_sub(left.y);
+                        self.apply_mouse_drop(drag_state, origin, 0, rel_y);
+                    } else if !right.is_empty() && right.contains(x, y) {
+                        let rel_y = y.saturating_sub(right.y);
+                        self.apply_mouse_drop(drag_state, origin, 1, rel_y);
                     }
                 }
             }
@@ -1049,6 +1635,7 @@ impl DragDropDemo {
             _ => {}
         }
         self.normalize_selection();
+        self.sync_focus_manager();
     }
 }
 
@@ -1069,10 +1656,10 @@ mod tests {
     fn demo_initial_state() {
         let demo = DragDropDemo::new();
         assert_eq!(demo.mode, DemoMode::SortableList);
-        assert_eq!(demo.selected_index, 0);
-        assert_eq!(demo.focused_list, 0);
-        assert_eq!(demo.left_list.len(), LIST_SIZE);
-        assert_eq!(demo.right_list.len(), LIST_SIZE);
+        assert_eq!(demo.selected_index(), 0);
+        assert_eq!(demo.focused_list(), 0);
+        assert_eq!(demo.left_list_len(), LIST_SIZE);
+        assert_eq!(demo.right_list_len(), LIST_SIZE);
     }
 
     #[test]
@@ -1089,65 +1676,65 @@ mod tests {
     #[test]
     fn demo_select_navigation() {
         let mut demo = DragDropDemo::new();
-        assert_eq!(demo.selected_index, 0);
+        assert_eq!(demo.selected_index(), 0);
 
         demo.select_down();
-        assert_eq!(demo.selected_index, 1);
+        assert_eq!(demo.selected_index(), 1);
 
         demo.select_down();
-        assert_eq!(demo.selected_index, 2);
+        assert_eq!(demo.selected_index(), 2);
 
         demo.select_up();
-        assert_eq!(demo.selected_index, 1);
+        assert_eq!(demo.selected_index(), 1);
 
         demo.select_up();
-        assert_eq!(demo.selected_index, 0);
+        assert_eq!(demo.selected_index(), 0);
 
         // Wrap around
         demo.select_up();
-        assert_eq!(demo.selected_index, LIST_SIZE - 1);
+        assert_eq!(demo.selected_index(), LIST_SIZE - 1);
     }
 
     #[test]
     fn demo_switch_list() {
         let mut demo = DragDropDemo::new();
-        assert_eq!(demo.focused_list, 0);
+        assert_eq!(demo.focused_list(), 0);
 
         demo.switch_list();
-        assert_eq!(demo.focused_list, 1);
+        assert_eq!(demo.focused_list(), 1);
 
         demo.switch_list();
-        assert_eq!(demo.focused_list, 0);
+        assert_eq!(demo.focused_list(), 0);
     }
 
     #[test]
     fn demo_move_item() {
         let mut demo = DragDropDemo::new();
-        let first_item_id = demo.left_list[0].id;
-        let second_item_id = demo.left_list[1].id;
+        let first_item_id = demo.left_item_id(0).unwrap();
+        let second_item_id = demo.left_item_id(1).unwrap();
 
         demo.select_down(); // Select second item
         demo.move_item_up();
 
         // Items should be swapped
-        assert_eq!(demo.left_list[0].id, second_item_id);
-        assert_eq!(demo.left_list[1].id, first_item_id);
-        assert_eq!(demo.selected_index, 0);
+        assert_eq!(demo.left_item_id(0).unwrap(), second_item_id);
+        assert_eq!(demo.left_item_id(1).unwrap(), first_item_id);
+        assert_eq!(demo.selected_index(), 0);
     }
 
     #[test]
     fn demo_transfer_item() {
         let mut demo = DragDropDemo::new();
         demo.mode = DemoMode::CrossContainer;
-        let left_len = demo.left_list.len();
-        let right_len = demo.right_list.len();
-        let item_id = demo.left_list[0].id;
+        let left_len = demo.left_list_len();
+        let right_len = demo.right_list_len();
+        let item_id = demo.left_item_id(0).unwrap();
 
         demo.transfer_item();
 
-        assert_eq!(demo.left_list.len(), left_len - 1);
-        assert_eq!(demo.right_list.len(), right_len + 1);
-        assert_eq!(demo.right_list.last().unwrap().id, item_id);
+        assert_eq!(demo.left_list_len(), left_len - 1);
+        assert_eq!(demo.right_list_len(), right_len + 1);
+        assert_eq!(demo.right_last_item_id().unwrap(), item_id);
     }
 
     #[test]
@@ -1188,7 +1775,7 @@ mod tests {
         let mut demo = DragDropDemo::new();
         demo.layout_left.set(Rect::new(0, 2, 30, 10));
         demo.handle_mouse(MouseEventKind::Down(MouseButton::Left), 10, 5);
-        assert_eq!(demo.selected_index, 3);
+        assert_eq!(demo.selected_index(), 3);
     }
 
     #[test]
@@ -1196,21 +1783,21 @@ mod tests {
         let mut demo = DragDropDemo::new();
         demo.mode = DemoMode::CrossContainer;
         demo.layout_right.set(Rect::new(40, 2, 30, 10));
-        assert_eq!(demo.focused_list, 0);
+        assert_eq!(demo.focused_list(), 0);
         demo.handle_mouse(MouseEventKind::Down(MouseButton::Left), 50, 4);
-        assert_eq!(demo.focused_list, 1);
-        assert_eq!(demo.selected_index, 2);
+        assert_eq!(demo.focused_list(), 1);
+        assert_eq!(demo.selected_index(), 2);
     }
 
     #[test]
     fn scroll_navigates_list() {
         let mut demo = DragDropDemo::new();
         demo.layout_left.set(Rect::new(0, 0, 30, 10));
-        assert_eq!(demo.selected_index, 0);
+        assert_eq!(demo.selected_index(), 0);
         demo.handle_mouse(MouseEventKind::ScrollDown, 10, 5);
-        assert_eq!(demo.selected_index, 1);
+        assert_eq!(demo.selected_index(), 1);
         demo.handle_mouse(MouseEventKind::ScrollUp, 10, 5);
-        assert_eq!(demo.selected_index, 0);
+        assert_eq!(demo.selected_index(), 0);
     }
 
     #[test]
@@ -1218,11 +1805,11 @@ mod tests {
         let mut demo = DragDropDemo::new();
         demo.mode = DemoMode::SortableList;
         demo.layout_left.set(Rect::new(0, 0, 30, 10));
-        demo.selected_index = 2;
-        let original_id = demo.left_list[2].id;
+        demo.lock_lists().selected_index = 2;
+        let original_id = demo.left_item_id(2).unwrap();
         demo.handle_mouse(MouseEventKind::Down(MouseButton::Right), 10, 5);
-        assert_eq!(demo.left_list[1].id, original_id);
-        assert_eq!(demo.selected_index, 1);
+        assert_eq!(demo.left_item_id(1).unwrap(), original_id);
+        assert_eq!(demo.selected_index(), 1);
     }
 
     #[test]
@@ -1230,20 +1817,23 @@ mod tests {
         let mut demo = DragDropDemo::new();
         demo.layout_left.set(Rect::new(0, 0, 30, 10));
         demo.handle_mouse(MouseEventKind::Moved, 10, 5);
-        assert_eq!(demo.selected_index, 0);
+        assert_eq!(demo.selected_index(), 0);
     }
 
     #[test]
     fn keyboard_drag_start_on_empty_focused_list_is_safe() {
         let mut demo = DragDropDemo::new();
         demo.mode = DemoMode::KeyboardDrag;
-        demo.left_list.clear();
-        demo.focused_list = 0;
-        demo.selected_index = 5;
+        {
+            let mut lists = demo.lock_lists();
+            lists.left_list.clear();
+            lists.focused_list = 0;
+            lists.selected_index = 5;
+        }
 
         let _ = demo.update(&press(KeyCode::Char(' ')));
 
-        assert_eq!(demo.selected_index, 0);
+        assert_eq!(demo.selected_index(), 0);
         assert!(
             demo.announcements
                 .iter()
@@ -1255,15 +1845,18 @@ mod tests {
     fn transfer_item_from_single_item_list_resets_selection() {
         let mut demo = DragDropDemo::new();
         demo.mode = DemoMode::CrossContainer;
-        demo.left_list = vec![DragItem::new(99, "Only", theme::accent::PRIMARY.into())];
-        demo.right_list.clear();
-        demo.focused_list = 0;
-        demo.selected_index = 0;
+        {
+            let mut lists = demo.lock_lists();
+            lists.left_list = vec![DragItem::new(99, "Only", theme::accent::PRIMARY.into())];
+            lists.right_list.clear();
+            lists.focused_list = 0;
+            lists.selected_index = 0;
+        }
 
         demo.transfer_item();
 
-        assert!(demo.left_list.is_empty());
-        assert_eq!(demo.selected_index, 0);
+        assert_eq!(demo.left_list_len(), 0);
+        assert_eq!(demo.selected_index(), 0);
     }
 
     #[test]
@@ -1274,7 +1867,7 @@ mod tests {
 
         let targets = demo.build_drop_targets();
         let left_first = &targets[0];
-        let right_first = &targets[demo.left_list.len()];
+        let right_first = &targets[demo.left_list_len()];
 
         assert_eq!(left_first.bounds.x, 2);
         assert_eq!(left_first.bounds.y, 4);

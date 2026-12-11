@@ -8350,6 +8350,12 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         let frame_time = render_elapsed.saturating_add(present_elapsed);
         self.budget.record_frame_time(frame_time);
         let frame_time_us = frame_time.as_secs_f64() * 1_000_000.0;
+        crate::metrics_registry::METRICS
+            .counter(crate::metrics_registry::BuiltinCounter::RenderFramesTotal)
+            .inc();
+        crate::metrics_registry::METRICS
+            .histogram(crate::metrics_registry::BuiltinHistogram::RenderFrameDurationUs)
+            .observe(frame_time.as_micros().min(u128::from(u64::MAX)) as u64);
 
         if let (Some(predictor), Some(prediction)) = (
             self.conformal_predictor.as_mut(),

@@ -15,7 +15,7 @@ categories = ["command-line-interface", "gui"]
 default = []
 # Compiles internal research modules not reachable from Program/Frame/
 # TerminalWriter. Not part of the supported API. See README "Experimental modules".
-experimental = []
+experimental = ["ftui-backend/experimental", "ftui-tty?/experimental"]
 # Enable dedicated render/output thread (Mode B).
 # When enabled, all terminal output is serialized on a background thread,
 # preventing interleaving between logs and UI presents.

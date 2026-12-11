@@ -2,11 +2,12 @@
 
 //! Shared UI chrome: tab bar, status bar, and help overlay.
 
+use ftui_a11y::node::{A11yNodeInfo, A11yRole, A11yState};
 use ftui_core::geometry::Rect;
 use ftui_render::cell::{Cell, CellAttrs, CellContent};
 use ftui_render::frame::{Frame, HitId};
 use ftui_runtime::MouseCapturePolicy;
-use ftui_style::{Style, StyleFlags};
+use ftui_style::{Style, StyleFlags, StyleSheet};
 use ftui_text::{Line, Span, Text, WrapMode, display_width, grapheme_width, graphemes};
 use ftui_widgets::Widget;
 use ftui_widgets::block::{Alignment, Block};
@@ -65,6 +66,15 @@ pub const STATUS_DEBUG_TOGGLE: u32 = STATUS_HIT_BASE + 4;
 pub const STATUS_MOUSE_TOGGLE: u32 = STATUS_HIT_BASE + 5;
 
 const TAB_ACCENT_ALPHA: u8 = 220;
+
+const A11Y_TAB_BAR_ID: u64 = 0x4348_524D_0000_0001;
+const A11Y_TAB_ITEM_BASE: u64 = 0x4348_524D_0000_1000;
+const A11Y_CATEGORY_BAR_ID: u64 = 0x4348_524D_0000_0002;
+const A11Y_CATEGORY_ITEM_BASE: u64 = 0x4348_524D_0000_2000;
+const A11Y_SCREEN_TABS_ID: u64 = 0x4348_524D_0000_0003;
+const A11Y_SCREEN_TAB_ITEM_BASE: u64 = 0x4348_524D_0000_3000;
+const A11Y_STATUS_BAR_ID: u64 = 0x4348_524D_0000_0004;
+const A11Y_STATUS_BUTTON_BASE: u64 = 0x4348_524D_0000_4000;
 
 /// Convert a hit ID back to a ScreenId if it falls in the tab range.
 pub fn screen_from_hit_id(id: HitId) -> Option<ScreenId> {
@@ -458,9 +468,28 @@ fn render_chrome_span(
 /// The current screen's tab uses the screen's accent color background + bold primary.
 /// Other tabs are rendered in muted foreground.
 pub fn render_tab_bar(current: ScreenId, frame: &mut Frame, area: Rect) {
+    render_tab_bar_with_stylesheet(current, None, frame, area);
+}
+
+/// Render the tab bar using optional stylesheet overrides (`chrome.tab_bar`) and
+/// emitting semantic [`A11yRole::Tab`] accessibility nodes.
+pub fn render_tab_bar_with_stylesheet(
+    current: ScreenId,
+    stylesheet: Option<&StyleSheet>,
+    frame: &mut Frame,
+    area: Rect,
+) {
     // Fill background
-    let bg_style = theme::tab_bar();
+    let bg_style = stylesheet
+        .and_then(|sheet| sheet.get("chrome.tab_bar"))
+        .map(theme::apply_large_text)
+        .unwrap_or_else(theme::tab_bar);
+    let base_bg = bg_style.bg.unwrap_or_else(|| theme::alpha::SURFACE.into());
     clear_chrome_area(frame, area, bg_style);
+
+    let mut bar_node =
+        A11yNodeInfo::new(A11Y_TAB_BAR_ID, A11yRole::Group, area).with_name("Navigation Tabs");
+    let mut tab_nodes = Vec::new();
 
     // Lay out tabs left-to-right
     let mut x = area.x;
@@ -490,7 +519,7 @@ pub fn render_tab_bar(current: ScreenId, frame: &mut Frame, area: Rect) {
         let bg = if is_active {
             theme::with_alpha(accent_for(id), TAB_ACCENT_ALPHA)
         } else {
-            theme::alpha::SURFACE.into()
+            base_bg
         };
         let label_style = if is_active {
             Style::new()
@@ -521,6 +550,19 @@ pub fn render_tab_bar(current: ScreenId, frame: &mut Frame, area: Rect) {
         // Register hit region for mouse clicks
         frame.register_hit_region(tab_area, HitId::new(TAB_HIT_BASE + i as u32));
 
+        let tab_a11y_id = A11Y_TAB_ITEM_BASE + i as u64;
+        bar_node.children.push(tab_a11y_id);
+        let tab_state = A11yState {
+            selected: is_active,
+            ..Default::default()
+        };
+        tab_nodes.push(
+            A11yNodeInfo::new(tab_a11y_id, A11yRole::Tab, tab_area)
+                .with_name(meta.title)
+                .with_parent(A11Y_TAB_BAR_ID)
+                .with_state(tab_state),
+        );
+
         x += label_width;
 
         // Subtle separator between tabs (only if the next tab will fit)
@@ -545,11 +587,18 @@ pub fn render_tab_bar(current: ScreenId, frame: &mut Frame, area: Rect) {
 
             let sep_area = Rect::new(x, area.y, 1, 1);
             let sep_style = Style::new()
-                .bg(theme::alpha::SURFACE)
+                .bg(base_bg)
                 .fg(theme::fg::MUTED)
                 .attrs(StyleFlags::DIM);
             render_chrome_spans(frame, sep_area, sep_style, &[Span::raw("│")]);
             x = x.saturating_add(1);
+        }
+    }
+
+    if !area.is_empty() {
+        frame.push_a11y(bar_node);
+        for node in tab_nodes {
+            frame.push_a11y(node);
         }
     }
 }
@@ -558,6 +607,10 @@ pub fn render_tab_bar(current: ScreenId, frame: &mut Frame, area: Rect) {
 pub fn render_category_tabs(current: ScreenId, frame: &mut Frame, area: Rect) {
     let bg_style = theme::tab_bar();
     Paragraph::new("").style(bg_style).render(area, frame);
+
+    let mut group_node = A11yNodeInfo::new(A11Y_CATEGORY_BAR_ID, A11yRole::Group, area)
+        .with_name("Screen Categories");
+    let mut tab_nodes = Vec::new();
 
     let current_category = screens::screen_category(current);
     let mut x = area.x;
@@ -592,9 +645,20 @@ pub fn render_category_tabs(current: ScreenId, frame: &mut Frame, area: Rect) {
             Span::styled(" ", pad_style),
         ]);
         Paragraph::new(Text::from_lines([line])).render(tab_area, frame);
-        frame.register_hit_region(
-            tab_area,
-            HitId::new(CATEGORY_HIT_BASE + category_index(category) as u32),
+        let cat_idx = category_index(category);
+        frame.register_hit_region(tab_area, HitId::new(CATEGORY_HIT_BASE + cat_idx as u32));
+
+        let cat_a11y_id = A11Y_CATEGORY_ITEM_BASE + cat_idx as u64;
+        group_node.children.push(cat_a11y_id);
+        let tab_state = A11yState {
+            selected: is_active,
+            ..Default::default()
+        };
+        tab_nodes.push(
+            A11yNodeInfo::new(cat_a11y_id, A11yRole::Tab, tab_area)
+                .with_name(label)
+                .with_parent(A11Y_CATEGORY_BAR_ID)
+                .with_state(tab_state),
         );
 
         x += label_width;
@@ -606,6 +670,13 @@ pub fn render_category_tabs(current: ScreenId, frame: &mut Frame, area: Rect) {
                 .attrs(StyleFlags::DIM);
             Paragraph::new("│").style(sep_style).render(sep_area, frame);
             x = x.saturating_add(1);
+        }
+    }
+
+    if !area.is_empty() {
+        frame.push_a11y(group_node);
+        for node in tab_nodes {
+            frame.push_a11y(node);
         }
     }
 }
@@ -627,8 +698,12 @@ pub fn render_screen_tabs_for_category(
     let bg_style = theme::tab_bar();
     Paragraph::new("").style(bg_style).render(area, frame);
 
+    let mut group_node = A11yNodeInfo::new(A11Y_SCREEN_TABS_ID, A11yRole::Group, area)
+        .with_name(format!("{} Screens", category.short_label()));
+    let mut tab_nodes = Vec::new();
+
     let mut x = area.x;
-    for meta in screens::screens_in_category(category) {
+    for (idx, meta) in screens::screens_in_category(category).enumerate() {
         let id = meta.id;
         let label_text = meta.short_label;
         let label_width = 1 + display_width(label_text) as u16 + 1;
@@ -660,6 +735,19 @@ pub fn render_screen_tabs_for_category(
         ]);
         Paragraph::new(Text::from_lines([line])).render(tab_area, frame);
 
+        let tab_a11y_id = A11Y_SCREEN_TAB_ITEM_BASE + idx as u64;
+        group_node.children.push(tab_a11y_id);
+        let tab_state = A11yState {
+            selected: is_active,
+            ..Default::default()
+        };
+        tab_nodes.push(
+            A11yNodeInfo::new(tab_a11y_id, A11yRole::Tab, tab_area)
+                .with_name(meta.title)
+                .with_parent(A11Y_SCREEN_TABS_ID)
+                .with_state(tab_state),
+        );
+
         x += label_width;
         if x < area.x + area.width {
             let sep_area = Rect::new(x, area.y, 1, 1);
@@ -669,6 +757,13 @@ pub fn render_screen_tabs_for_category(
                 .attrs(StyleFlags::DIM);
             Paragraph::new("│").style(sep_style).render(sep_area, frame);
             x = x.saturating_add(1);
+        }
+    }
+
+    if !area.is_empty() {
+        frame.push_a11y(group_node);
+        for node in tab_nodes {
+            frame.push_a11y(node);
         }
     }
 }
@@ -720,9 +815,23 @@ pub struct StatusBarState<'a> {
 /// - **Center segment**: Live metrics (tick/frame counts) in muted style
 /// - **Right segment**: Terminal dimensions and elapsed time
 pub fn render_status_bar(state: &StatusBarState<'_>, frame: &mut Frame, area: Rect) {
+    render_status_bar_with_stylesheet(state, None, frame, area);
+}
+
+/// Render the status bar using optional stylesheet overrides (`chrome.status_bar`)
+/// and emitting semantic [`A11yRole::Toolbar`] + toggle [`A11yRole::Button`] nodes.
+pub fn render_status_bar_with_stylesheet(
+    state: &StatusBarState<'_>,
+    stylesheet: Option<&StyleSheet>,
+    frame: &mut Frame,
+    area: Rect,
+) {
     // Fill background
-    let bg_style = theme::status_bar();
-    let bg_color = theme::alpha::SURFACE;
+    let bg_style = stylesheet
+        .and_then(|sheet| sheet.get("chrome.status_bar"))
+        .map(theme::apply_large_text)
+        .unwrap_or_else(theme::status_bar);
+    let bg_color = bg_style.bg.unwrap_or_else(|| theme::alpha::SURFACE.into());
     clear_chrome_area(frame, area, bg_style);
 
     // Get screen accent color for title emphasis
@@ -1085,41 +1194,74 @@ pub fn render_status_bar(state: &StatusBarState<'_>, frame: &mut Frame, area: Re
 
     // Register hit regions for clickable status bar elements (bd-iuvb.17.4).
     // Uses pre-computed positions from above (before spans consumed the strings).
-    if help_toggle_w > 0 {
-        frame.register_hit_region(
-            Rect::new(help_toggle_x, area.y, help_toggle_w, 1),
-            HitId::new(STATUS_HELP_TOGGLE),
+    let mut toolbar_node = A11yNodeInfo::new(A11Y_STATUS_BAR_ID, A11yRole::Toolbar, area)
+        .with_name("Status Bar")
+        .with_description(format!(
+            "{} [{}/{}] | {} | {}x{}",
+            state.screen_title,
+            state.screen_index + 1,
+            state.screen_count,
+            state.theme_name,
+            state.terminal_width,
+            state.terminal_height
+        ));
+    let mut status_buttons = Vec::new();
+    let mut push_btn = |offset: u64, rect: Rect, label: &str, active: bool| {
+        let id = A11Y_STATUS_BUTTON_BASE + offset;
+        toolbar_node.children.push(id);
+        let st = A11yState {
+            selected: active,
+            ..Default::default()
+        };
+        status_buttons.push(
+            A11yNodeInfo::new(id, A11yRole::Button, rect)
+                .with_name(label)
+                .with_parent(A11Y_STATUS_BAR_ID)
+                .with_state(st),
         );
+    };
+
+    if help_toggle_w > 0 {
+        let rect = Rect::new(help_toggle_x, area.y, help_toggle_w, 1);
+        frame.register_hit_region(rect, HitId::new(STATUS_HELP_TOGGLE));
+        push_btn(0, rect, "Toggle Help", state.help_visible);
     }
     if palette_toggle_w > 0 {
-        frame.register_hit_region(
-            Rect::new(palette_toggle_x, area.y, palette_toggle_w, 1),
-            HitId::new(STATUS_PALETTE_TOGGLE),
-        );
+        let rect = Rect::new(palette_toggle_x, area.y, palette_toggle_w, 1);
+        frame.register_hit_region(rect, HitId::new(STATUS_PALETTE_TOGGLE));
+        push_btn(1, rect, "Toggle Command Palette", state.palette_visible);
     }
     if perf_toggle_w > 0 {
-        frame.register_hit_region(
-            Rect::new(perf_toggle_x, area.y, perf_toggle_w, 1),
-            HitId::new(STATUS_PERF_TOGGLE),
-        );
+        let rect = Rect::new(perf_toggle_x, area.y, perf_toggle_w, 1);
+        frame.register_hit_region(rect, HitId::new(STATUS_PERF_TOGGLE));
+        push_btn(2, rect, "Toggle Performance HUD", state.perf_hud_visible);
     }
     if debug_toggle_w > 0 {
-        frame.register_hit_region(
-            Rect::new(debug_toggle_x, area.y, debug_toggle_w, 1),
-            HitId::new(STATUS_DEBUG_TOGGLE),
-        );
+        let rect = Rect::new(debug_toggle_x, area.y, debug_toggle_w, 1);
+        frame.register_hit_region(rect, HitId::new(STATUS_DEBUG_TOGGLE));
+        push_btn(3, rect, "Toggle Debug Overlay", state.debug_visible);
     }
     if mouse_hit_w > 0 {
-        frame.register_hit_region(
-            Rect::new(mouse_hit_x, area.y, mouse_hit_w, 1),
-            HitId::new(STATUS_MOUSE_TOGGLE),
-        );
+        let rect = Rect::new(mouse_hit_x, area.y, mouse_hit_w, 1);
+        frame.register_hit_region(rect, HitId::new(STATUS_MOUSE_TOGGLE));
+        push_btn(4, rect, "Cycle Mouse Capture", state.mouse_capture_enabled);
     }
     if a11y_hit_w > 0 {
-        frame.register_hit_region(
-            Rect::new(a11y_hit_x, area.y, a11y_hit_w, 1),
-            HitId::new(STATUS_A11Y_TOGGLE),
+        let rect = Rect::new(a11y_hit_x, area.y, a11y_hit_w, 1);
+        frame.register_hit_region(rect, HitId::new(STATUS_A11Y_TOGGLE));
+        push_btn(
+            5,
+            rect,
+            "Toggle Accessibility Panel",
+            state.a11y_high_contrast || state.a11y_reduced_motion || state.a11y_large_text,
         );
+    }
+
+    if !area.is_empty() {
+        frame.push_a11y(toolbar_node);
+        for btn in status_buttons {
+            frame.push_a11y(btn);
+        }
     }
 }
 

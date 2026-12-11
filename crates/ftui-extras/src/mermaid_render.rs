@@ -5029,6 +5029,75 @@ fn draw_polygon(painter: &mut Painter, points: &[(i32, i32)]) {
     }
 }
 
+/// Build semantic accessibility nodes for a Mermaid diagram rendered into `area`.
+#[must_use]
+pub fn mermaid_a11y_nodes(ir: &MermaidDiagramIr, area: Rect) -> Vec<ftui_a11y::node::A11yNodeInfo> {
+    use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+    if area.is_empty() {
+        return Vec::new();
+    }
+    let base_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
+    let max_children = ir.nodes.len().min(32);
+    let child_ids: Vec<u64> = (0..max_children)
+        .map(|idx| base_id.wrapping_add(1).wrapping_add(idx as u64))
+        .collect();
+    let group = A11yNodeInfo::new(base_id, A11yRole::Group, area)
+        .with_name(format!("Mermaid {:?} diagram", ir.diagram_type))
+        .with_description(format!(
+            "{} nodes, {} edges",
+            ir.nodes.len(),
+            ir.edges.len()
+        ))
+        .with_children(child_ids);
+    let mut nodes = Vec::with_capacity(1 + max_children);
+    nodes.push(group);
+    for (idx, node) in ir.nodes.iter().take(max_children).enumerate() {
+        let label = node
+            .label
+            .and_then(|id| ir.labels.get(id.0))
+            .map(|l| l.text.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(node.id.as_str());
+        nodes.push(
+            A11yNodeInfo::new(
+                base_id.wrapping_add(1).wrapping_add(idx as u64),
+                A11yRole::Label,
+                area,
+            )
+            .with_name(label)
+            .with_parent(base_id),
+        );
+    }
+    nodes
+}
+
+/// Push scissor-clipped accessibility nodes for a Mermaid diagram into `frame`.
+pub fn push_mermaid_a11y_nodes(
+    ir: &MermaidDiagramIr,
+    area: Rect,
+    frame: &mut ftui_render::frame::Frame,
+) {
+    if !frame.a11y_enabled() {
+        return;
+    }
+    let bounds = area.intersection(&frame.buffer.current_scissor());
+    if bounds.is_empty() {
+        return;
+    }
+    let nodes = mermaid_a11y_nodes(ir, bounds);
+    if let Some((root, children)) = nodes.split_first() {
+        let mut root_node = root.clone();
+        root_node.children.clear();
+        frame.with_a11y_scope(root_node, |frame| {
+            for child in children {
+                let mut child_node = child.clone();
+                child_node.parent = None;
+                frame.push_a11y(child_node);
+            }
+        });
+    }
+}
+
 /// Render a mermaid diagram into a buffer area using default settings.
 ///
 /// This is a convenience function that combines layout computation and rendering.

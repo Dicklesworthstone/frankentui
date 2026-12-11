@@ -386,6 +386,12 @@ pub struct CommandPalette {
     max_visible: usize,
     /// Custom title for the palette border (default: " Command Palette ").
     title: String,
+    /// Custom placeholder shown when query is empty (default: "Type to search...").
+    placeholder: String,
+    /// Custom hint shown when no actions are registered (default: "No actions registered").
+    empty_hint: String,
+    /// Custom hint shown when query matches zero actions (default: "No results").
+    no_results_hint: String,
     /// When true, use the full `Rect` passed to `render()` instead of
     /// computing a centered sub-area.
     fill_area: bool,
@@ -442,6 +448,9 @@ impl CommandPalette {
             generation: 0,
             max_visible: 10,
             title: " Command Palette ".to_string(),
+            placeholder: "Type to search...".to_string(),
+            empty_hint: "No actions registered".to_string(),
+            no_results_hint: "No results".to_string(),
             fill_area: false,
             accessibility_id: Self::next_accessibility_id(),
             hit_id: None,
@@ -486,6 +495,27 @@ impl CommandPalette {
     /// Set a custom title for the palette border.
     pub fn set_title(&mut self, title: impl Into<String>) {
         self.title = title.into();
+    }
+
+    /// Override the search input placeholder text (for localization).
+    #[must_use]
+    pub fn with_placeholder(mut self, placeholder: impl Into<String>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    /// Override the hint shown when no actions are registered (for localization).
+    #[must_use]
+    pub fn with_empty_hint(mut self, hint: impl Into<String>) -> Self {
+        self.empty_hint = hint.into();
+        self
+    }
+
+    /// Override the hint shown when a search matches no results (for localization).
+    #[must_use]
+    pub fn with_no_results_hint(mut self, hint: impl Into<String>) -> Self {
+        self.no_results_hint = hint.into();
+        self
     }
 
     /// Use the full area passed to `render()` instead of computing a centered
@@ -1557,7 +1587,7 @@ impl CommandPalette {
         // Draw query text.
         if self.query.is_empty() {
             // Placeholder.
-            let hint = "Type to search...";
+            let hint = self.placeholder.as_str();
             let hint_fg = self.style.hint.fg.unwrap_or(PackedRgba::rgb(100, 100, 120));
             let start_x = if is_rtl {
                 let w = display_width(hint).min(area.width as usize) as u16;
@@ -1629,9 +1659,9 @@ impl CommandPalette {
         if self.filtered.is_empty() {
             // Empty state.
             let msg = if self.query.is_empty() {
-                "No actions registered"
+                self.empty_hint.as_str()
             } else {
-                "No results"
+                self.no_results_hint.as_str()
             };
             let hint_fg = self.style.hint.fg.unwrap_or(PackedRgba::rgb(100, 100, 120));
             let bg = self.palette_background();

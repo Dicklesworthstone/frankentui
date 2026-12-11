@@ -140,6 +140,8 @@ pub struct Help {
     /// Hint ids assigned by [`Help::register_with_ranker`], parallel to
     /// `entries`; empty until a ranker has been attached.
     hint_ids: Vec<usize>,
+    /// Optional localized accessibility group label (default: `"Keyboard shortcuts"`).
+    a11y_label: Option<String>,
 }
 
 /// Cached render state for [`Help`], enabling incremental layout reuse and
@@ -309,7 +311,18 @@ impl Help {
             desc_style: Style::default(),
             separator_style: Style::default(),
             hint_ids: Vec::new(),
+            a11y_label: None,
         }
+    }
+
+    /// Override the accessibility group label (default: `"Keyboard shortcuts"`).
+    ///
+    /// Allows localized applications to translate the help bar's screen-reader
+    /// landmark name without wrapping the widget.
+    #[must_use]
+    pub fn with_a11y_label(mut self, label: impl Into<String>) -> Self {
+        self.a11y_label = Some(label.into());
+        self
     }
 
     /// Build a help bar from a [`KeyMap`]: one entry per labelled binding
@@ -1186,8 +1199,9 @@ impl Help {
         }
 
         let base_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
+        let group_label = self.a11y_label.as_deref().unwrap_or("Keyboard shortcuts");
         let group = A11yNodeInfo::new(base_id, A11yRole::Group, bounds)
-            .with_name("Keyboard shortcuts")
+            .with_name(group_label)
             .with_description(format!("{} shortcuts", enabled.len()));
 
         frame.with_a11y_scope(group, |frame| {
@@ -1232,8 +1246,9 @@ impl ftui_a11y::Accessible for Help {
             .map(|idx| base_id.wrapping_add(1).wrapping_add(idx as u64))
             .collect();
 
+        let group_label = self.a11y_label.as_deref().unwrap_or("Keyboard shortcuts");
         let group = A11yNodeInfo::new(base_id, A11yRole::Group, area)
-            .with_name("Keyboard shortcuts")
+            .with_name(group_label)
             .with_description(format!("{} shortcuts", enabled.len()))
             .with_children(child_ids);
 

@@ -1554,6 +1554,22 @@ impl Widget for InspectorOverlay<'_> {
         if self.state.show_detail_panel {
             self.render_detail_panel(area, frame);
         }
+
+        if frame.a11y_enabled() {
+            let bounds = area.intersection(&frame.buffer.current_scissor());
+            if !bounds.is_empty() {
+                use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+                let group_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
+                let group = A11yNodeInfo::new(group_id, A11yRole::Group, bounds)
+                    .with_name("UI Inspector")
+                    .with_description(format!(
+                        "mode {:?}, {} widgets",
+                        self.state.mode,
+                        self.state.widgets.len()
+                    ));
+                frame.push_a11y(group);
+            }
+        }
     }
 
     fn is_essential(&self) -> bool {

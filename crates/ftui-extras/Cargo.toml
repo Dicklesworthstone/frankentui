@@ -66,7 +66,7 @@ console = [
 clipboard-fallback = ["clipboard"]
 clipboard-logging = ["clipboard", "dep:tracing"]
 image = ["dep:base64", "dep:ftui-core", "dep:image"]
-markdown = ["dep:pulldown-cmark", "dep:ftui-render", "dep:ftui-style", "dep:ftui-text", "dep:unicodeit", "dep:math-text-transform"]
+markdown = ["dep:pulldown-cmark", "dep:ftui-a11y", "dep:ftui-core", "dep:ftui-render", "dep:ftui-style", "dep:ftui-text", "dep:unicodeit", "dep:math-text-transform"]
 markdown-diagram = ["markdown", "diagram"]
 export = ["dep:ftui-render"]
 filesize = []
@@ -100,7 +100,7 @@ traceback = [
 ]
 stopwatch = []
 timer = []
-diagram = ["dep:unicode-segmentation", "dep:serde_json", "dep:ftui-core", "dep:ftui-render", "dep:ftui-style"]
+diagram = ["dep:unicode-segmentation", "dep:serde_json", "dep:ftui-a11y", "dep:ftui-core", "dep:ftui-render", "dep:ftui-style"]
 theme = ["dep:ftui-render", "dep:ftui-style"]
 text-effects = [
   "dep:ftui-a11y",

@@ -276,7 +276,8 @@ class TestCheckReadmeClaims(unittest.TestCase):
         )
 
     def test_proven_test_rejects_helper_fn_and_ignored_test(self):
-        # `Buffer::new` is a regular fn (no #[test]), and `probe_splitter_fraction` is #[ignore].
+        # `Buffer::new` is a regular fn (no #[test]), and `perf_large_graph_layout`
+        # is a documented manual perf harness #[ignore] test.
         helper_row = {
             'id': 'Z02',
             'status': 'proven',
@@ -285,7 +286,7 @@ class TestCheckReadmeClaims(unittest.TestCase):
         ignored_row = {
             'id': 'Z03',
             'status': 'proven',
-            'proof': 'test:ftui-demo-showcase::app::probe_splitter_fraction',
+            'proof': 'test:ftui-extras::mermaid_layout::perf_large_graph_layout',
         }
         errs = crc.check_proof_refs([helper_row, ignored_row], ROOT_DIR / 'crates', ROOT_DIR)
         self.assertTrue(any('Z02' in e and '#[test]' in e for e in errs), f'expected helper rejection: {errs}')

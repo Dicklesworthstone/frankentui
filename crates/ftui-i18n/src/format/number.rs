@@ -69,6 +69,10 @@ pub struct NumberFormat {
     pub style: NumberStyle,
     /// Numbering system / digit script.
     pub numbering_system: NumberingSystem,
+    /// When using [`NumberingSystem::Arab`], also convert ASCII decimal (`.`),
+    /// grouping (`,`), and percent (`%`) separators to Arabic-Indic punctuation
+    /// (`٫` U+066B, `٬` U+066C, `٪` U+066A).
+    pub native_separators: bool,
     /// Whether non-finite floating point numbers (NaN, Inf) should be formatted
     /// as symbols instead of returning `FormattingError::NonFinite`.
     pub allow_non_finite: bool,
@@ -84,6 +88,7 @@ impl Default for NumberFormat {
             rounding_mode: RoundingMode::HalfUp,
             style: NumberStyle::Decimal,
             numbering_system: NumberingSystem::Latn,
+            native_separators: false,
             allow_non_finite: false,
         }
     }
@@ -136,6 +141,14 @@ impl NumberFormat {
     #[must_use]
     pub const fn numbering_system(mut self, system: NumberingSystem) -> Self {
         self.numbering_system = system;
+        self
+    }
+
+    /// Enable Arabic-Indic decimal/grouping/percent separators (`٫`, `٬`, `٪`)
+    /// when formatting with [`NumberingSystem::Arab`].
+    #[must_use]
+    pub const fn native_separators(mut self, enabled: bool) -> Self {
+        self.native_separators = enabled;
         self
     }
 
@@ -262,7 +275,7 @@ impl NumberFormatter {
         }
 
         if self.config.numbering_system == NumberingSystem::Arab {
-            convert_to_arab_digits(&out)
+            convert_to_arab_digits(&out, self.config.native_separators)
         } else {
             out
         }
@@ -364,7 +377,7 @@ impl NumberFormatter {
         }
 
         if self.config.numbering_system == NumberingSystem::Arab {
-            Ok(convert_to_arab_digits(&out))
+            Ok(convert_to_arab_digits(&out, self.config.native_separators))
         } else {
             Ok(out)
         }
@@ -562,7 +575,7 @@ fn round_float_parts(
 }
 
 /// Convert ASCII digits in a string to Eastern Arabic numerals.
-fn convert_to_arab_digits(s: &str) -> String {
+fn convert_to_arab_digits(s: &str, native_separators: bool) -> String {
     s.chars()
         .map(|c| match c {
             '0' => '٠',
@@ -575,6 +588,9 @@ fn convert_to_arab_digits(s: &str) -> String {
             '7' => '٧',
             '8' => '٨',
             '9' => '٩',
+            '.' if native_separators => '٫',
+            ',' if native_separators => '٬',
+            '%' if native_separators => '٪',
             _ => c,
         })
         .collect()

@@ -3918,6 +3918,7 @@ impl Dashboard {
 
         Canvas::from_painter(&painter)
             .style(Style::new().fg(theme::fg::PRIMARY))
+            .aria_label("Plasma visual preview")
             .render(inner, frame);
         let hint = self
             .scroll_hint_text(DashboardFocus::Plasma)

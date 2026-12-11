@@ -23,10 +23,12 @@ default = ["runtime", "extras", "backend", "bidi"]
 # exposes `ftui::runtime::lens` and the other gated modules instead of silently
 # enabling nothing.
 experimental = [
+    "ftui-core/experimental",
     "ftui-runtime?/experimental",
     "ftui-render/experimental",
     "ftui-layout/experimental",
     "ftui-widgets/experimental",
+    "ftui-extras?/experimental",
 ]
 runtime = ["dep:ftui-runtime"]
 extras = ["dep:ftui-extras"]
@@ -68,6 +70,8 @@ state-persistence = [
 event-trace = ["runtime", "ftui-runtime/event-trace"]
 # OpenTelemetry OTLP telemetry export across the runtime loop.
 telemetry = ["runtime", "ftui-runtime/telemetry"]
+# Asupersync-backed blocking task executor behind runtime Cmd::task APIs.
+asupersync-executor = ["runtime", "ftui-runtime/asupersync-executor"]
 # Structured tracing spans across core, render, widgets, and runtime.
 tracing = ["ftui-core/tracing", "ftui-render/tracing", "ftui-widgets/tracing", "ftui-runtime?/tracing"]
 # Structured JSON tracing output via `tracing-subscriber`.
@@ -103,6 +107,7 @@ validation = ["extras", "ftui-extras/validation"]
 visual-fx = ["extras", "ftui-extras/visual-fx"]
 visual-fx-metaballs = ["extras", "ftui-extras/visual-fx-metaballs"]
 visual-fx-plasma = ["extras", "ftui-extras/visual-fx-plasma"]
+sinkhorn-morph = ["extras", "ftui-extras/sinkhorn-morph"]
 
 [lints]
 workspace = true

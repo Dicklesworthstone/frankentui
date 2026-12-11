@@ -284,6 +284,19 @@ impl DateTimeFormatter {
         &self.locale_tag
     }
 
+    /// Standalone (nominative) month name for `month` (`1..=12`).
+    ///
+    /// For inflected languages such as Russian, this returns the standalone
+    /// nominative form (e.g. `"сентябрь"`) rather than the date-formatted
+    /// genitive form (`"сентября"`).
+    #[must_use]
+    pub fn month_name_standalone(&self, month: u8) -> Option<&'static str> {
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+        Some(self.symbols.months_standalone[(month - 1) as usize])
+    }
+
     /// Format a calendar date according to the locale's conventions.
     #[must_use]
     pub fn format_date(&self, date: &Date, style: DateFormatStyle) -> String {
@@ -293,10 +306,32 @@ impl DateTimeFormatter {
         let dow_idx = date.day_of_week() as usize;
         let day_full = self.symbols.days_full[dow_idx];
 
-        let base_tag = self.locale_tag.split(['-', '_']).next().unwrap_or("en");
+        let mut parts = self.locale_tag.split(['-', '_']);
+        let base_tag = parts.next().unwrap_or("en");
+        let region_tag = parts.next();
 
-        match base_tag {
-            "en" => match style {
+        match (base_tag, region_tag) {
+            ("en", Some("GB")) => match style {
+                DateFormatStyle::Short => {
+                    format!("{:02}/{:02}/{:04}", date.day(), date.month(), date.year())
+                }
+                DateFormatStyle::Medium => {
+                    format!("{} {} {}", date.day(), month_abbr, date.year())
+                }
+                DateFormatStyle::Long => {
+                    format!("{} {} {}", date.day(), month_full, date.year())
+                }
+                DateFormatStyle::Full => {
+                    format!(
+                        "{}, {} {} {}",
+                        day_full,
+                        date.day(),
+                        month_full,
+                        date.year()
+                    )
+                }
+            },
+            ("en", _) => match style {
                 DateFormatStyle::Short => {
                     format!("{:02}/{:02}/{:04}", date.month(), date.day(), date.year())
                 }
@@ -316,7 +351,7 @@ impl DateTimeFormatter {
                     )
                 }
             },
-            "de" => match style {
+            ("de", _) => match style {
                 DateFormatStyle::Short => {
                     format!("{:02}.{:02}.{:04}", date.day(), date.month(), date.year())
                 }
@@ -336,7 +371,21 @@ impl DateTimeFormatter {
                     )
                 }
             },
-            "fr" => match style {
+            ("fr", Some("CA")) => match style {
+                DateFormatStyle::Short => {
+                    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+                }
+                DateFormatStyle::Medium => {
+                    format!("{} {} {}", date.day(), month_abbr, date.year())
+                }
+                DateFormatStyle::Long => {
+                    format!("{} {} {}", date.day(), month_full, date.year())
+                }
+                DateFormatStyle::Full => {
+                    format!("{} {} {} {}", day_full, date.day(), month_full, date.year())
+                }
+            },
+            ("fr", _) => match style {
                 DateFormatStyle::Short => {
                     format!("{:02}/{:02}/{:04}", date.day(), date.month(), date.year())
                 }
@@ -350,7 +399,7 @@ impl DateTimeFormatter {
                     format!("{} {} {} {}", day_full, date.day(), month_full, date.year())
                 }
             },
-            "es" => match style {
+            ("es", _) => match style {
                 DateFormatStyle::Short => {
                     format!("{:02}/{:02}/{:04}", date.day(), date.month(), date.year())
                 }
@@ -370,7 +419,7 @@ impl DateTimeFormatter {
                     )
                 }
             },
-            "ru" => match style {
+            ("ru", _) => match style {
                 DateFormatStyle::Short => {
                     format!("{:02}.{:02}.{:04}", date.day(), date.month(), date.year())
                 }
@@ -390,7 +439,7 @@ impl DateTimeFormatter {
                     )
                 }
             },
-            "ar" => match style {
+            ("ar", _) => match style {
                 DateFormatStyle::Short => {
                     format!("{:02}/{:02}/{:04}", date.day(), date.month(), date.year())
                 }
@@ -410,7 +459,7 @@ impl DateTimeFormatter {
                     )
                 }
             },
-            "ja" => match style {
+            ("ja", _) => match style {
                 DateFormatStyle::Short | DateFormatStyle::Medium => {
                     format!("{:04}/{:02}/{:02}", date.year(), date.month(), date.day())
                 }
