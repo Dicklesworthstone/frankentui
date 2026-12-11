@@ -1639,7 +1639,7 @@ BLESS=1 cargo test -p ftui-demo-showcase
 
 ### What's the performance like?
 
-The 16‑byte cell design puts 4 cells per cache line. On an 80×24 grid at 5% change (`opt-level = 3`), the full diff + present pipeline runs in `7.99 µs` (emitting `169 B` of ANSI against an `832 B` budget), certified diff takes `69.4 ns` on a spinner tick at 120×40 (`69.2 Gcells/s`), `InputParser::parse` takes `108.7 ns/event`, S3-FIFO cached grapheme width lookup takes `16.0 ns`, and `FrameArena` reduces steady-state heap allocations to `0 allocs/frame` on an 80×24 ASCII dashboard (`3 allocs/frame` / `42 B` on Unicode, down 99.5% from `661 allocs`). All 28 SLO thresholds in [`tests/baseline.json`](tests/baseline.json) are enforced by `./scripts/perf_regression_gate.sh`; see [`docs/perf/baseline_2026-10-19.md`](docs/perf/baseline_2026-10-19.md).
+The 16‑byte cell design puts 4 cells per cache line. In the refreshed 2026-12-11 `opt-level = 3` RCH fleet baseline, on an 80×24 grid at 5% scattered multi-style TrueColor change (`make_styled_pair`), the full diff + present pipeline runs in `12.51 µs` and emits `3,667 B` of ANSI against a `4,820 B` budget (while 3 contiguous uniform runs at 5% emit `169 B` against an `832 B` budget). Paired same-invocation runs show Mode B `RenderThreadPresenter` cutting headless 80×24 main-thread frame time from `23.22 µs` (Mode A sync) to `7.43 µs` (`3.12×` faster) and `CachedWidget` hit replay (cells + hit grid + a11y + links) cutting 80×24 `Table` render time from `98.72 µs` to `58.69 µs` (`1.68×` faster). Certified diff takes `69.4 ns` on a spinner tick at 120×40 (`69.2 Gcells/s`), `FenwickTree64` 100k scroll takes `5.72 ns`, `InputParser::parse` takes `163.2 ns/event`, S3-FIFO cached grapheme width lookup takes `23.3 ns`, and `FrameArena` reduces steady-state heap allocations to `0 allocs/frame` on an 80×24 ASCII dashboard (`2 allocs/frame` / `6 B` on Unicode for `GraphemePool::intern`, down 99.8% from `920 allocs`). All 31 two-tier thresholds (absolute SLO ceiling + `1.50×–1.75×` calibrated relative envelope) in [`tests/baseline.json`](tests/baseline.json) are enforced by `./scripts/perf_regression_gate.sh`; see [`docs/perf/baseline_2026-10-19.md`](docs/perf/baseline_2026-10-19.md).
 
 ### How does the rollout system work?
 
@@ -2674,43 +2674,42 @@ Note it clears the initial dirty state first: a fresh `Buffer` starts with every
 
 <!-- perf:begin -->
 ```bash
-# Run the full 28-threshold SLO + Criterion + byte-budget + allocation gate
+# Run the full 31-threshold two-tier SLO + calibrated opt-level=3 + byte-budget + allocation gate
 ./scripts/perf_regression_gate.sh --quick --json
 python3 -B scripts/render_perf_readme.py --check
 
-# Paired certified vs dirty vs full-scan diff benchmarks (120×40, opt-level = 3):
-cargo bench -p ftui-render --bench diff_bench
+# Paired incumbent benchmarks (same invocation, opt-level = 3):
 cargo bench -p ftui-render --bench diff_paths_paired
-# diff_paths_paired (certified, spinner_tick 120x40)      p50: [69.4 ns]   throughput: [69.2 Gcells/s]
-# diff_paths_paired (certified, overmarked_chrome 120x40) p50: [201.7 ns]  throughput: [23.8 Gcells/s]
-# diff_paths_paired (certified, scattered_5pct 120x40)    p50: [950.8 ns]  throughput: [5.05 Gcells/s]
-# diff/sparse_5pct/compute/120x40  (full scan)            p50: [2.24 µs]   throughput: [2.14 Gcells/s]
-# diff/heavy_50pct/compute/120x40  (full scan)            p50: [3.32 µs]   throughput: [1.45 Gcells/s]
-# diff/full_100pct/compute/120x40  (full scan)            p50: [5.29 µs]   throughput: [907 Mcells/s]
+cargo bench -p ftui-runtime --bench render_frame_bench -- render_mode_paired_80x24
+cargo bench -p ftui-widgets --bench widget_bench -- cached_widget_80x24
 ```
 
 | Operation / Metric | Criterion / Scene ID | Observed (Mean, 95% CI) | Enforced Budget |
 |---|---|---|---|
-| Full frame pipeline (80×24 @ 5%) | `pipeline/truecolor/diff_and_present/full/80x24@5%` | `7.99 µs` (`[7.88 µs, 8.10 µs]`) | `2.00 ms` (+10%) |
-| Diff compute (80×24 @ 5% full scan) | `diff/sparse_5pct/compute/80x24` | `967.8 ns` (`[939.5 ns, 995.5 ns]`) | `200.00 µs` (+10%) |
-| Diff compute (200×60 @ 5% dirty rows) | `diff/sparse_5pct_rows/compute_dirty/200x60` | `6.57 µs` (`[6.36 µs, 6.84 µs]`) | `84.00 µs` (+10%) |
-| Presenter ANSI emit (80×24 @ 5%) | `present/truecolor/sparse_5pct/present/80x24` | `6.59 µs` (`[6.51 µs, 6.66 µs]`) | `3.00 ms` (+10%) |
-| Presenter ANSI emit (120×40 @ 5%) | `present/truecolor/sparse_5pct/present/120x40` | `16.62 µs` (`[15.31 µs, 17.79 µs]`) | `6.00 ms` (+10%) |
-| Presenter ANSI emit (200×60 @ 5%) | `present/truecolor/sparse_5pct/present/200x60` | `41.81 µs` (`[39.52 µs, 44.47 µs]`) | `18.00 ms` (+10%) |
-| ANSI bytes emitted (80×24 @ 5%, 96 cells) | `bytes:present/bytes/sparse_5pct/80x24` | `169 B` (<= `832 B`) | `832 B` (`8*cells+64`) |
-| Input parse + dispatch (per event) | `input/parse_dispatch/mixed_event_stream/per_event` | `108.7 ns` (`[102.2 ns, 114.2 ns]`) | `100.00 µs` (+10%) |
-| Word wrap (200 lines @ 80 cols) | `wrap/word/200_lines_80_cols` | `516.70 µs` (`[491.23 µs, 542.70 µs]`) | `2.00 ms` (+10%) |
-| Grapheme width lookup (S3-FIFO cached) | `text_width/non_ascii_corpus/cached` | `16.0 ns` (`[15.1 ns, 17.2 ns]`) | `30.0 ns` (+10%) |
-| Flex layout solver (10 constraints) | `layout/flex_split/horizontal/10` | `95.1 ns` (`[91.2 ns, 99.0 ns]`) | `20.00 µs` (+10%) |
-| Virtualized Fenwick scroll (100k items) | `virtualized/scroll_to/variable_fenwick/100000` | `6.947 ns` (`[6.752 ns, 7.206 ns]`) | `1.00 µs` (+10%) |
-| Command palette scan (1,000 items) | `command_palette/score_corpus/palette_corpus_1000_scan` | `105.67 µs` (`[97.82 µs, 118.77 µs]`) | `7.50 ms` (+10%) |
-| Runtime first frame (`80×24` headless) | `runtime/first_frame/headless_80x24` | `23.63 µs` (`[22.92 µs, 24.40 µs]`) | `10.00 ms` (+10%) |
-| Runtime `Cmd::msg` roundtrip | `runtime/command_roundtrip/cmd_msg` | `64.0 ns` (`[63.5 ns, 64.4 ns]`) | `500.00 µs` (+10%) |
-| Runtime shutdown latency | `runtime/shutdown_latency/headless` | `785.5 ns` (`[774.1 ns, 798.0 ns]`) | `5.00 ms` (+10%) |
-| Steady-state heap allocs (ASCII 80×24) | `allocs:ascii_dashboard_80x24` | `0 allocs` (`0 B`, down from `1397` / `142,688 B`) | `0 allocs/frame` |
-| Steady-state heap allocs (Unicode 80×24) | `allocs:unicode_dashboard_80x24` | `3 allocs` (`42 B`, down from `661` / `79,962 B`) | `4 allocs/frame` |
+| Full frame pipeline (80×24 @ 5% styled) | `pipeline/truecolor/diff_and_present/full/80x24@5%` | `12.51 µs` (`[11.06 µs, 14.39 µs]`) | `<= 18.76 µs` (`1.50×` base; SLO `2.00 ms`) |
+| Diff compute (80×24 @ 5% full scan) | `diff/sparse_5pct/compute/80x24` | `1.40 µs` (`[1.40 µs, 1.40 µs]`) | `<= 2.10 µs` (`1.50×` base; SLO `200.00 µs`) |
+| Diff compute (200×60 @ 5% dirty rows) | `diff/sparse_5pct_rows/compute_dirty/200x60` | `12.10 µs` (`[12.10 µs, 12.11 µs]`) | `<= 18.15 µs` (`1.50×` base; SLO `84.00 µs`) |
+| Presenter ANSI emit (80×24 @ 5% styled) | `present/truecolor/sparse_5pct/present/80x24` | `9.18 µs` (`[8.98 µs, 9.35 µs]`) | `<= 13.77 µs` (`1.50×` base; SLO `3.00 ms`) |
+| Presenter ANSI emit (80×24 @ 50% multi-style) | `present/truecolor/heavy_50pct/present/80x24` | `186.58 µs` (`[157.65 µs, 229.71 µs]`) | `<= 279.87 µs` (`1.50×` base; SLO `600.00 µs`) |
+| Presenter ANSI emit (120×40 @ 5% styled) | `present/truecolor/sparse_5pct/present/120x40` | `18.86 µs` (`[16.30 µs, 23.00 µs]`) | `<= 28.29 µs` (`1.50×` base; SLO `6.00 ms`) |
+| Presenter ANSI emit (200×60 @ 5% styled) | `present/truecolor/sparse_5pct/present/200x60` | `42.22 µs` (`[40.23 µs, 43.93 µs]`) | `<= 63.33 µs` (`1.50×` base; SLO `18.00 ms`) |
+| ANSI bytes emitted (80×24 @ 5% contiguous runs) | `bytes:present/bytes/sparse_5pct/80x24` | `169 B` (<= `832 B`) | `832 B` (`8*cells+64`) |
+| ANSI bytes emitted (80×24 @ 5% scattered 5-style) | `bytes:present/bytes/styled_sparse_5pct/80x24` | `3667 B` (<= `4820 B`) | `4820 B` (`expected_max_bytes`) |
+| Input parse + dispatch (per event) | `input/parse_dispatch/mixed_event_stream/per_event` | `163.2 ns` (`[162.4 ns, 164.3 ns]`) | `<= 244.5 ns` (`1.50×` base; SLO `100.00 µs`) |
+| Word wrap (200 lines @ 80 cols) | `wrap/word/200_lines_80_cols` | `819.86 µs` (`[677.08 µs, 1.03 ms]`) | `<= 1.23 ms` (`1.50×` base; SLO `2.00 ms`) |
+| Grapheme width lookup (S3-FIFO cached) | `text_width/non_ascii_corpus/cached` | `23.3 ns` (`[21.2 ns, 26.3 ns]`) | `<= 40.8 ns` (`1.75×` base; SLO `30.0 ns`) |
+| Flex layout solver (10 constraints) | `layout/flex_split/horizontal/10` | `160.1 ns` (`[144.0 ns, 172.9 ns]`) | `<= 240.0 ns` (`1.50×` base; SLO `20.00 µs`) |
+| Virtualized FenwickTree64 scroll (100k items) | `virtualized/scroll_to/variable_fenwick/100000` | `5.724 ns` (`[5.526 ns, 5.925 ns]`) | `<= 10.0 ns` (`1.75×` base; SLO `1.00 µs`) |
+| `CachedWidget` hit replay (cells+hit+a11y, 80×24) | `widget/cached_widget_80x24/cached_hit_replay` | `58.69 µs` (`[58.44 µs, 59.13 µs]`) | `<= 88.04 µs` (`1.50×` base; SLO `120.00 µs`) |
+| Command palette scan (1,000 items) | `command_palette/score_corpus/palette_corpus_1000_scan` | `194.96 µs` (`[194.41 µs, 195.40 µs]`) | `<= 292.44 µs` (`1.50×` base; SLO `7.50 ms`) |
+| Runtime first frame (`80×24` headless) | `runtime/first_frame/headless_80x24` | `32.51 µs` (`[32.39 µs, 32.62 µs]`) | `<= 48.77 µs` (`1.50×` base; SLO `10.00 ms`) |
+| Runtime Mode B `RenderThreadPresenter` (`80×24` @ 5%) | `runtime/render_mode_paired_80x24/mode_b_render_thread` | `7.43 µs` (`[5.86 µs, 9.87 µs]`) | `<= 13.01 µs` (`1.75×` base; SLO `150.00 µs`) |
+| Runtime `Cmd::msg` roundtrip | `runtime/command_roundtrip/cmd_msg` | `81.7 ns` (`[80.8 ns, 82.7 ns]`) | `<= 122.6 ns` (`1.50×` base; SLO `500.00 µs`) |
+| Runtime shutdown latency | `runtime/shutdown_latency/headless` | `1.12 µs` (`[1.11 µs, 1.13 µs]`) | `<= 1.67 µs` (`1.50×` base; SLO `5.00 ms`) |
+| Steady-state heap allocs (ASCII 80×24) | `allocs:ascii_dashboard_80x24` | `0 allocs` (`0 B`, down from `2037` / `168,288 B`) | `0 allocs/frame` |
+| Steady-state heap allocs (Unicode 80×24) | `allocs:unicode_dashboard_80x24` | `2 allocs` (`6 B`, down from `920` / `92,726 B`) | `2 allocs/frame` |
 
-Full 28-metric table, confidence intervals, byte-efficiency breakdown, and `FrameArena` allocation report: [`docs/perf/baseline_2026-10-19.md`](docs/perf/baseline_2026-10-19.md) (generated from [`docs/perf/regression_report_2026-10-19.jsonl`](docs/perf/regression_report_2026-10-19.jsonl)).
+Full 31-metric table, confidence intervals, byte-efficiency breakdown, and `FrameArena` allocation report: [`docs/perf/baseline_2026-10-19.md`](docs/perf/baseline_2026-10-19.md) (generated from [`docs/perf/regression_report_2026-10-19.jsonl`](docs/perf/regression_report_2026-10-19.jsonl)).
 <!-- perf:end -->
 
 ---

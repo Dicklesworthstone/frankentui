@@ -34,5 +34,17 @@
     "expected_max_bytes": 24080,
     "within_budget": true,
     "within_expected_max_bytes": true
+  },
+  {
+    "scene": "present/bytes/styled_sparse_5pct/80x24",
+    "cols": 80,
+    "rows": 24,
+    "cells_changed": 96,
+    "runs": 96,
+    "bytes": 3667,
+    "budget": 4820,
+    "expected_max_bytes": 4820,
+    "within_budget": true,
+    "within_expected_max_bytes": true
   }
 ]
