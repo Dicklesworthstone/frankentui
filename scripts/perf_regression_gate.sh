@@ -422,14 +422,20 @@ PY
     local incomplete=0
 
     # Capture host, toolchain, and git provenance dynamically for downstream report generators.
-    local host_arch cpu_model platform_desc rustc_ver toolchain_pin git_sha profile_desc
+    local host_arch cpu_model rch_workers platform_desc rustc_ver toolchain_pin git_sha profile_desc
     host_arch=$(uname -m 2>/dev/null || echo "unknown")
     cpu_model=$(awk -F: '/^model name[[:space:]]*:/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' /proc/cpuinfo 2>/dev/null || echo "unknown")
-    platform_desc="$(uname -s 2>/dev/null || echo Linux) ${host_arch} (${cpu_model})"
+    rch_workers=$(grep -h "CARGO_TARGET_DIR=.*\.rch-target-" "${RESULTS_DIR}"/*_bench.txt 2>/dev/null \
+        | sed -E 's/.*\.rch-target-([^-/]+)-.*/\1/' | sort -u | paste -sd ',' - | sed 's/,/, /g' || true)
+    if [[ -n "$rch_workers" ]]; then
+        platform_desc="$(uname -s 2>/dev/null || echo Linux) ${host_arch} (RCH workers: ${rch_workers}; coordinator: ${cpu_model})"
+    else
+        platform_desc="$(uname -s 2>/dev/null || echo Linux) ${host_arch} (${cpu_model})"
+    fi
     rustc_ver=$(rustc --version 2>/dev/null || echo "unknown")
-    toolchain_pin=$(awk -F'"' '/channel[[:space:]]*=/ { print $2; exit }' "${PROJECT_ROOT}/rust-toolchain.toml" 2>/dev/null || echo "unknown")
+    toolchain_pin=$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' "${PROJECT_ROOT}/rust-toolchain.toml" 2>/dev/null || echo "unknown")
     git_sha=$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
-    profile_desc='Workspace release (opt-level = 3, lto = true, codegen-units = 1, panic = "abort")'
+    profile_desc='Workspace bench profile (opt-level = 3, lto = true, codegen-units = 1, debug = true)'
 
     # Initialize JSONL report.
     if [[ "$JSON_OUTPUT" == "true" ]]; then
