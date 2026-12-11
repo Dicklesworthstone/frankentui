@@ -943,12 +943,71 @@ impl Buffer {
     ///
     /// Returns `None` if coordinates are out of bounds.
     /// Proactively marks the row dirty since the caller may mutate the cell.
+    ///
+    /// **Note:** This is a raw unchecked accessor that does **not** enforce
+    /// [`Self::current_scissor`]. Prefer [`Self::mutate_cell_clipped`],
+    /// [`Self::mutate_rect_clipped`], [`Self::set`], or [`Self::fill_rect_clipped`]
+    /// in widget rendering code.
     #[inline]
     #[must_use]
     pub fn get_mut(&mut self, x: u16, y: u16) -> Option<&mut Cell> {
         let idx = self.index(x, y)?;
         self.mark_dirty_span(y, x, x.saturating_add(1));
         Some(&mut self.cells[idx])
+    }
+
+    /// Mutate the cell at `(x, y)` in place only if it falls within both buffer
+    /// bounds and [`Self::current_scissor`].
+    ///
+    /// Marks the mutated cell dirty and returns `true` if `f` was invoked, or
+    /// `false` if `(x, y)` was clipped or out of bounds.
+    #[inline]
+    pub fn mutate_cell_clipped(&mut self, x: u16, y: u16, f: impl FnOnce(&mut Cell)) -> bool {
+        if !self.current_scissor().contains(x, y) {
+            return false;
+        }
+        let Some(idx) = self.index(x, y) else {
+            return false;
+        };
+        self.mark_dirty_span(y, x, x.saturating_add(1));
+        f(&mut self.cells[idx]);
+        true
+    }
+
+    /// Mutate every cell in `rect ∩ self.current_scissor()` in place.
+    ///
+    /// Marks each clipped row span dirty once and never touches cells outside
+    /// the active scissor region.
+    #[inline]
+    pub fn mutate_rect_clipped(&mut self, rect: Rect, mut f: impl FnMut(u16, u16, &mut Cell)) {
+        let clipped = self.current_scissor().intersection(&rect);
+        if clipped.is_empty() {
+            return;
+        }
+        let row_width = self.width as usize;
+        for y in clipped.y..clipped.bottom() {
+            if y >= self.height {
+                break;
+            }
+            let x_end = clipped.right().min(self.width);
+            if clipped.x >= x_end {
+                continue;
+            }
+            self.mark_dirty_span(y, clipped.x, x_end);
+            let row_start = y as usize * row_width;
+            for x in clipped.x..x_end {
+                f(x, y, &mut self.cells[row_start + x as usize]);
+            }
+        }
+    }
+
+    /// Fill a rectangular region with `cell`, clipped to [`Self::current_scissor`].
+    ///
+    /// Applies the active opacity stack, preserves wide-character boundary
+    /// invariants, and updates dirty tracking.
+    #[inline]
+    pub fn fill_rect_clipped(&mut self, rect: Rect, cell: Cell) {
+        self.fill(rect, cell);
     }
 
     /// Get a reference to the cell at (x, y) without bounds checking.
@@ -1891,6 +1950,26 @@ impl Buffer {
         }
 
         self.pop_scissor();
+    }
+
+    /// Copy a rectangular region from `src` without re-applying this buffer's
+    /// active opacity stack.
+    ///
+    /// Intended for cached-widget blits where `src` was already rendered under
+    /// the destination buffer's `current_opacity()`: re-applying opacity during
+    /// copy would double-attenuate cell alpha. Still enforces the destination
+    /// scissor stack, wide-character clipping, and src-over background
+    /// compositing.
+    pub fn copy_from_without_opacity(
+        &mut self,
+        src: &Buffer,
+        src_rect: Rect,
+        dst_x: u16,
+        dst_y: u16,
+    ) {
+        let saved = std::mem::replace(&mut self.opacity_stack, vec![1.0]);
+        self.copy_from(src, src_rect, dst_x, dst_y);
+        self.opacity_stack = saved;
     }
 
     /// Check if two buffers have identical content.

@@ -355,8 +355,11 @@ impl Widget for Paragraph<'_> {
         .entered();
 
         let deg = frame.buffer.degradation;
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
 
-        // Skeleton+: clear the owned area so previously rendered content does not linger.
+        // Skeleton: clear the owned area so previously rendered content does not linger.
         if !deg.render_content() {
             clear_text_area(frame, area, Style::default());
             return;

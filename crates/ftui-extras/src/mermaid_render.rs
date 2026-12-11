@@ -14,6 +14,7 @@ use ftui_core::geometry::Rect;
 use ftui_core::glyph_policy::{GlyphMode, GlyphPolicy};
 use ftui_core::terminal_capabilities::{TerminalCapabilities, TerminalProfile};
 use ftui_core::text_width::display_width;
+use ftui_render::budget::DegradationLevel;
 use ftui_render::buffer::Buffer;
 use ftui_render::cell::{Cell, PackedRgba};
 use ftui_render::drawing::{BorderChars, Draw};
@@ -990,8 +991,66 @@ impl MermaidRenderer {
         Some(format!("{prefix}{count}"))
     }
 
+    /// Render a compact ASCII summary when `DegradationLevel` suppresses decorative diagrams.
+    fn render_degraded_summary(ir: &MermaidDiagramIr, area: Rect, buf: &mut Buffer) {
+        if area.is_empty() {
+            return;
+        }
+        let summary = format!(
+            "[Mermaid {:?}: {} nodes, {} edges]",
+            ir.diagram_type,
+            ir.nodes.len(),
+            ir.edges.len()
+        );
+        let y = area.y;
+        let max_x = area.right();
+        let mut x = area.x;
+        for ch in summary.chars() {
+            if x >= max_x {
+                break;
+            }
+            buf.set(x, y, Cell::from_char(ch));
+            x = x.saturating_add(1);
+        }
+    }
+
     /// Render a diagram layout into the buffer within the given area.
     pub fn render(
+        &self,
+        layout: &DiagramLayout,
+        ir: &MermaidDiagramIr,
+        area: Rect,
+        buf: &mut Buffer,
+    ) {
+        let deg = buf.degradation;
+        if deg == DegradationLevel::SkipFrame || area.is_empty() {
+            return;
+        }
+        if !deg.render_decorative() {
+            Self::render_degraded_summary(ir, area, buf);
+            return;
+        }
+        if !deg.use_unicode_borders() && self.glyph_mode != MermaidGlyphMode::Ascii {
+            let ascii_renderer = Self {
+                glyphs: GlyphPalette::for_mode(MermaidGlyphMode::Ascii),
+                colors: self.colors,
+                glyph_mode: MermaidGlyphMode::Ascii,
+            };
+            ascii_renderer.render(layout, ir, area, buf);
+            return;
+        }
+        if !deg.apply_styling() {
+            let mut tmp = Buffer::new(area.width, area.height);
+            tmp.degradation = DegradationLevel::SimpleBorders;
+            let local_area = Rect::from_size(area.width, area.height);
+            self.render_inner(layout, ir, local_area, &mut tmp);
+            copy_buffer_unstyled(&tmp, area, buf);
+            return;
+        }
+        self.render_inner(layout, ir, area, buf);
+    }
+
+    fn render_inner(
         &self,
         layout: &DiagramLayout,
         ir: &MermaidDiagramIr,
@@ -1055,6 +1114,48 @@ impl MermaidRenderer {
 
     /// Render with an explicit fidelity plan, adapting detail level to scale.
     pub fn render_with_plan(
+        &self,
+        layout: &DiagramLayout,
+        ir: &MermaidDiagramIr,
+        plan: &RenderPlan,
+        buf: &mut Buffer,
+    ) {
+        let deg = buf.degradation;
+        if deg == DegradationLevel::SkipFrame || plan.diagram_area.is_empty() {
+            return;
+        }
+        if !deg.render_decorative() {
+            Self::render_degraded_summary(ir, plan.diagram_area, buf);
+            return;
+        }
+        if !deg.use_unicode_borders() && self.glyph_mode != MermaidGlyphMode::Ascii {
+            let ascii_renderer = Self {
+                glyphs: GlyphPalette::for_mode(MermaidGlyphMode::Ascii),
+                colors: self.colors,
+                glyph_mode: MermaidGlyphMode::Ascii,
+            };
+            ascii_renderer.render_with_plan(layout, ir, plan, buf);
+            return;
+        }
+        if !deg.apply_styling() {
+            let area = plan.diagram_area;
+            let mut tmp = Buffer::new(area.width, area.height);
+            tmp.degradation = DegradationLevel::SimpleBorders;
+            let mut local_plan = plan.clone();
+            local_plan.diagram_area = Rect::from_size(area.width, area.height);
+            local_plan.legend_area = plan.legend_area.and_then(|la| {
+                let lx = la.x.checked_sub(area.x)?;
+                let ly = la.y.checked_sub(area.y)?;
+                Some(Rect::new(lx, ly, la.width, la.height))
+            });
+            self.render_with_plan_inner(layout, ir, &local_plan, &mut tmp);
+            copy_buffer_unstyled(&tmp, area, buf);
+            return;
+        }
+        self.render_with_plan_inner(layout, ir, plan, buf);
+    }
+
+    fn render_with_plan_inner(
         &self,
         layout: &DiagramLayout,
         ir: &MermaidDiagramIr,
@@ -4942,6 +5043,36 @@ pub fn render_diagram(
     let _plan = render_diagram_adaptive(layout, ir, config, area, buf);
 }
 
+/// Copy non-default cells from a local scratch buffer into `dst` at `area`,
+/// stripping foreground/background colors and style flags while respecting
+/// `dst.current_scissor()`.
+fn copy_buffer_unstyled(src: &Buffer, area: Rect, dst: &mut Buffer) {
+    let default_cell = Cell::default();
+    for ly in 0..src.height() {
+        let Some(ty) = area.y.checked_add(ly) else {
+            break;
+        };
+        for lx in 0..src.width() {
+            let Some(tx) = area.x.checked_add(lx) else {
+                break;
+            };
+            let Some(cell) = src.get(lx, ly) else {
+                continue;
+            };
+            if *cell == default_cell || cell.is_continuation() {
+                continue;
+            }
+            let unstyled = Cell {
+                content: cell.content,
+                fg: default_cell.fg,
+                bg: default_cell.bg,
+                attrs: default_cell.attrs,
+            };
+            dst.set(tx, ty, unstyled);
+        }
+    }
+}
+
 /// Render with automatic scale adaptation and fidelity tier selection.
 ///
 /// Selects the fidelity tier based on diagram density and available space,
@@ -4954,8 +5085,19 @@ pub fn render_diagram_adaptive(
     buf: &mut Buffer,
 ) -> RenderPlan {
     let plan = select_render_plan(config, layout, ir, area);
+    let deg = buf.degradation;
+    if deg == DegradationLevel::SkipFrame || area.is_empty() {
+        return plan;
+    }
+    if !deg.render_decorative() {
+        MermaidRenderer::render_degraded_summary(ir, plan.diagram_area, buf);
+        return plan;
+    }
+
     #[cfg(feature = "canvas")]
-    let use_canvas = {
+    let use_canvas = if !deg.use_unicode_borders() {
+        false
+    } else {
         let policy = glyph_policy_for_config(config);
         let render_mode = resolve_render_mode(config, &policy);
         render_mode != MermaidRenderMode::CellOnly
@@ -4974,7 +5116,7 @@ pub fn render_diagram_adaptive(
             render_diagram_canvas_with_plan(layout, ir, config, &plan, rm, buf);
         }
     }
-    if config.debug_overlay {
+    if config.debug_overlay && deg.render_decorative() {
         render_debug_overlay(layout, ir, &plan, area, buf);
         let info = collect_overlay_info(layout, ir, &plan);
         emit_overlay_jsonl(config, &info, area);

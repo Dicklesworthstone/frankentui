@@ -126,20 +126,16 @@ impl Widget for Columns<'_> {
         )
         .entered();
 
-        if area.is_empty() {
+        if area.is_empty() || !frame.buffer.degradation.allows_widget(self.is_essential()) {
             return;
         }
 
         // Columns owns the full layout rect. Clear stale child glyphs before
         // rendering the current column set while preserving any parent-applied
         // styling already present in the buffer.
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    cell.content = ftui_render::cell::CellContent::EMPTY;
-                }
-            }
-        }
+        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
+            cell.content = ftui_render::cell::CellContent::EMPTY;
+        });
 
         if self.columns.is_empty() {
             return;

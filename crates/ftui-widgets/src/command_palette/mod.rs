@@ -1165,7 +1165,11 @@ impl CommandPalette {
 
 impl Widget for CommandPalette {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if !self.visible || area.width < 10 || area.height < 5 {
+        if !self.visible
+            || area.width < 10
+            || area.height < 5
+            || frame.buffer.degradation == ftui_render::budget::DegradationLevel::SkipFrame
+        {
             self.last_palette_area.set(Rect::default());
             self.last_input_area.set(Rect::default());
             self.last_results_area.set(Rect::default());
@@ -1213,7 +1217,7 @@ impl Widget for CommandPalette {
         );
         self.draw_query_input(input_area, frame);
 
-        // Draw results list.
+        // Draw results list (skip at Skeleton so essential query bar remains fast).
         let results_y = palette_area.y + 2;
         let results_height = palette_area.height.saturating_sub(3);
         let results_area = Rect::new(
@@ -1222,7 +1226,9 @@ impl Widget for CommandPalette {
             palette_area.width.saturating_sub(2),
             results_height,
         );
-        self.draw_results(results_area, frame);
+        if frame.buffer.degradation.render_content() {
+            self.draw_results(results_area, frame);
+        }
 
         let is_rtl = frame.text_direction.is_rtl();
         self.last_palette_area.set(palette_area);
@@ -1436,17 +1442,12 @@ impl CommandPalette {
     fn clear_area(&self, area: Rect, frame: &mut Frame) {
         let apply_styling = frame.buffer.degradation.apply_styling();
         let bg = self.palette_background();
-        let clipped = area.intersection(&frame.buffer.current_scissor());
-        for y in clipped.y..clipped.bottom() {
-            for x in clipped.x..clipped.right() {
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    *cell = Cell::from_char(' ');
-                    if apply_styling {
-                        cell.bg = bg;
-                    }
-                }
+        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
+            *cell = Cell::from_char(' ');
+            if apply_styling {
+                cell.bg = bg;
             }
-        }
+        });
     }
 
     /// Draw a rounded (or ASCII-degraded) border around the palette.

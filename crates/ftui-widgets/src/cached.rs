@@ -9,7 +9,7 @@ use ftui_core::geometry::Rect;
 use ftui_render::budget::DegradationLevel;
 use ftui_render::buffer::Buffer;
 use ftui_render::cell::{Cell, GraphemeId};
-use ftui_render::frame::{Frame, HitGrid, TextDirection};
+use ftui_render::frame::{Frame, HitCell, HitGrid, RemeasureRequest, TextDirection, WidgetSignal};
 use ftui_render::grapheme_pool::GraphemePool;
 use ftui_render::link_registry::LinkRegistry;
 use std::collections::hash_map::DefaultHasher;
@@ -83,6 +83,10 @@ struct CachedBuffer {
     cursor_position: Option<(u16, u16)>,
     /// Explicit cursor visibility override when the widget toggled cursor visibility.
     cursor_visible: Option<bool>,
+    /// Scheduling signals emitted by the cached widget (or budgeted descendants).
+    widget_signals: Vec<WidgetSignal>,
+    /// VOI remeasure requests emitted by the cached widget (or virtualized descendants).
+    remeasure_requests: Vec<RemeasureRequest>,
 }
 
 impl CachedBuffer {
@@ -96,6 +100,8 @@ impl CachedBuffer {
         a11y_explicit_focus: Option<Option<u64>>,
         cursor_position: Option<(u16, u16)>,
         cursor_visible: Option<bool>,
+        widget_signals: Vec<WidgetSignal>,
+        remeasure_requests: Vec<RemeasureRequest>,
     ) -> Self {
         let mut graphemes: Vec<(GraphemeId, String)> = Vec::new();
         let mut links: Vec<(u32, String)> = Vec::new();
@@ -123,6 +129,8 @@ impl CachedBuffer {
             a11y_explicit_focus,
             cursor_position,
             cursor_visible,
+            widget_signals,
+            remeasure_requests,
         }
     }
 
@@ -131,15 +139,56 @@ impl CachedBuffer {
             .iter()
             .all(|(id, text)| pool.get(*id) == Some(text.as_str()))
     }
+
+    fn approx_size_bytes(&self) -> usize {
+        let cells_bytes = self.buffer.len() * size_of::<Cell>();
+        let hit_grid_bytes = self.hit_grid.as_ref().map_or(0, |grid| {
+            usize::from(grid.width()) * usize::from(grid.height()) * size_of::<HitCell>()
+        });
+        let graphemes_bytes = self.graphemes.len() * size_of::<(GraphemeId, String)>()
+            + self
+                .graphemes
+                .iter()
+                .map(|(_, text)| text.capacity())
+                .sum::<usize>();
+        let links_bytes = self.links.len() * size_of::<(u32, String)>()
+            + self
+                .links
+                .iter()
+                .map(|(_, url)| url.capacity())
+                .sum::<usize>();
+        let a11y_bytes = self.a11y_nodes.len() * size_of::<A11yNodeInfo>()
+            + self
+                .a11y_nodes
+                .iter()
+                .map(|node| {
+                    node.name.as_ref().map_or(0, String::capacity)
+                        + node.description.as_ref().map_or(0, String::capacity)
+                        + node.shortcut.as_ref().map_or(0, String::capacity)
+                        + node.children.capacity() * size_of::<u64>()
+                })
+                .sum::<usize>();
+        let signals_bytes = self.widget_signals.len() * size_of::<WidgetSignal>();
+        let remeasure_bytes = self.remeasure_requests.len() * size_of::<RemeasureRequest>();
+
+        cells_bytes
+            + hit_grid_bytes
+            + graphemes_bytes
+            + links_bytes
+            + a11y_bytes
+            + signals_bytes
+            + remeasure_bytes
+    }
 }
 
 /// State for a cached widget.
 #[derive(Debug, Clone, Default)]
 pub struct CachedWidgetState {
     cache: Option<CachedBuffer>,
-    last_area: Option<Rect>,
+    last_size: Option<(u16, u16)>,
     dirty: bool,
     last_key: Option<u64>,
+    last_opacity_bits: Option<u32>,
     last_degradation: Option<DegradationLevel>,
     last_text_direction: Option<TextDirection>,
     last_has_links: Option<bool>,
@@ -152,7 +201,7 @@ pub struct CachedWidgetState {
 enum CacheMissReason {
     Empty,
     Dirty,
-    AreaChanged,
+    SizeChanged,
     KeyChanged,
     ContextChanged,
     GraphemesStale,
@@ -231,11 +280,12 @@ impl CachedWidgetState {
         self.cache = None;
     }
 
-    /// Approximate cache size in bytes.
+    /// Approximate cache size in bytes (including cells, hit grid, graphemes,
+    /// links, accessibility nodes, widget signals, and remeasure requests).
     pub fn cache_size_bytes(&self) -> usize {
         self.cache
             .as_ref()
-            .map(|cache| cache.buffer.len() * size_of::<Cell>())
+            .map(CachedBuffer::approx_size_bytes)
             .unwrap_or(0)
     }
 
@@ -267,21 +317,29 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
         )
         .entered();
 
+        if frame.buffer.degradation == DegradationLevel::SkipFrame {
+            return;
+        }
+
         if area.is_empty() {
             state.clear_cache();
-            state.last_area = Some(area);
+            state.last_size = Some((area.width, area.height));
             return;
         }
 
         let key = self.key.cache_key(&self.inner);
-        let area_changed = state.last_area != Some(area);
+        let size = (area.width, area.height);
+        let size_changed = state.last_size != Some(size);
         let key_changed = key != state.last_key;
+        let opacity = frame.buffer.current_opacity();
+        let opacity_bits = opacity.to_bits();
         let degradation = frame.buffer.degradation;
         let text_direction = frame.text_direction;
         let has_links = frame.links.is_some();
         let has_hit_grid = frame.hit_grid.is_some();
         let has_a11y = frame.a11y_enabled();
-        let context_changed = state.last_degradation != Some(degradation)
+        let context_changed = state.last_opacity_bits != Some(opacity_bits)
+            || state.last_degradation != Some(degradation)
             || state.last_text_direction != Some(text_direction)
             || state.last_has_links != Some(has_links)
             || state.last_has_hit_grid != Some(has_hit_grid)
@@ -293,7 +351,7 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
 
         let needs_render = state.cache.is_none()
             || state.dirty
-            || area_changed
+            || size_changed
             || key_changed
             || context_changed
             || graphemes_stale;
@@ -303,8 +361,8 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             CacheMissReason::Empty
         } else if state.dirty {
             CacheMissReason::Dirty
-        } else if area_changed {
-            CacheMissReason::AreaChanged
+        } else if size_changed {
+            CacheMissReason::SizeChanged
         } else if key_changed {
             CacheMissReason::KeyChanged
         } else if context_changed {
@@ -317,12 +375,24 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             let local_area = Rect::from_size(area.width, area.height);
             let mut local_links = has_links.then(LinkRegistry::new);
             let mut local_a11y = has_a11y.then(A11yTreeBuilder::new);
-            let (buffer, hit_grid, a11y_order, a11y_explicit_focus, cursor_pos, cursor_vis) = {
+            let (
+                buffer,
+                hit_grid,
+                a11y_order,
+                a11y_explicit_focus,
+                cursor_pos,
+                cursor_vis,
+                widget_signals,
+                remeasure_requests,
+            ) = {
                 // Create a temporary frame carrying the parent frame's rendering context,
-                // hit testing, accessibility builder, and cursor state.
+                // opacity, hit testing, accessibility builder, and cursor state.
                 let mut cache_frame = Frame::new(area.width, area.height, frame.pool);
                 cache_frame.set_degradation(degradation);
                 cache_frame.set_text_direction(text_direction);
+                if opacity < 1.0 {
+                    cache_frame.buffer.push_opacity(opacity);
+                }
                 cache_frame.cursor_visible = frame.cursor_visible;
                 if has_hit_grid {
                     cache_frame.enable_hit_testing();
@@ -338,6 +408,8 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
                 let explicit_focus = cache_frame.a11y_explicit_focus();
                 let cursor_pos = cache_frame.cursor_position;
                 let cursor_vis = cache_frame.cursor_visible_override();
+                let signals = cache_frame.take_widget_signals();
+                let remeasures = cache_frame.take_remeasure_requests();
                 (
                     cache_frame.buffer,
                     cache_frame.hit_grid,
@@ -345,6 +417,8 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
                     explicit_focus,
                     cursor_pos,
                     cursor_vis,
+                    signals,
+                    remeasures,
                 )
             };
             let a11y_nodes = if let Some(ref builder) = local_a11y {
@@ -361,7 +435,7 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             } else {
                 Vec::new()
             };
-            // Extract buffer plus grapheme, link, hit, a11y, and cursor snapshots for safe hits.
+            // Extract buffer plus grapheme, link, hit, a11y, cursor, and scheduling snapshots.
             state.cache = Some(CachedBuffer::from_parts(
                 buffer,
                 frame.pool,
@@ -371,10 +445,13 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
                 a11y_explicit_focus,
                 cursor_pos,
                 cursor_vis,
+                widget_signals,
+                remeasure_requests,
             ));
-            state.last_area = Some(area);
+            state.last_size = Some(size);
             state.dirty = false;
             state.last_key = key;
+            state.last_opacity_bits = Some(opacity_bits);
             state.last_degradation = Some(degradation);
             state.last_text_direction = Some(text_direction);
             state.last_has_links = Some(has_links);
@@ -397,9 +474,11 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
 
         if let Some(cache) = &state.cache {
             let src_rect = Rect::from_size(area.width, area.height);
+            // `cache.buffer` was rendered with `frame.buffer.current_opacity()`
+            // already applied; copy without double-attenuating opacity.
             frame
                 .buffer
-                .copy_from(&cache.buffer, src_rect, area.x, area.y);
+                .copy_from_without_opacity(&cache.buffer, src_rect, area.x, area.y);
             let clip = area.intersection(&frame.buffer.current_scissor());
             if !cache.links.is_empty() && frame.links.is_some() && !clip.is_empty() {
                 // Lazily register each local link ID only if an unclipped cell
@@ -559,6 +638,14 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             {
                 frame.set_cursor_visible(vis);
             }
+
+            // Replay captured widget scheduling signals and VOI remeasure requests.
+            for signal in &cache.widget_signals {
+                frame.register_widget_signal(signal.clone());
+            }
+            for req in &cache.remeasure_requests {
+                frame.push_remeasure_request(*req);
+            }
         }
     }
 }
@@ -624,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn area_change_forces_rerender() {
+    fn size_change_forces_rerender() {
         let count = Rc::new(CounterCell::new(0));
         let widget = CountWidget {
             count: count.clone(),
@@ -635,9 +722,31 @@ mod tests {
         let mut frame = Frame::new(6, 6, &mut pool);
 
         cached.render(Rect::new(0, 0, 3, 3), &mut frame, &mut state);
-        cached.render(Rect::new(1, 1, 3, 3), &mut frame, &mut state);
+        cached.render(Rect::new(0, 0, 4, 3), &mut frame, &mut state);
 
         assert_eq!(count.get(), 2);
+    }
+
+    #[test]
+    fn translation_hits_cache_and_translates_output() {
+        let count = Rc::new(CounterCell::new(0));
+        let widget = CountWidget {
+            count: count.clone(),
+        };
+        let cached = CachedWidget::new(widget);
+        let mut state = CachedWidgetState::default();
+        let mut pool = GraphemePool::new();
+        let mut frame = Frame::new(6, 6, &mut pool);
+
+        cached.render(Rect::new(0, 0, 3, 3), &mut frame, &mut state);
+        cached.render(Rect::new(2, 1, 3, 3), &mut frame, &mut state);
+
+        assert_eq!(
+            count.get(),
+            1,
+            "pure (x, y) translation with same (w, h) must hit cache"
+        );
+        assert_eq!(frame.buffer.get(2, 1).unwrap().content.as_char(), Some('x'));
     }
 
     #[test]
@@ -1263,5 +1372,125 @@ mod tests {
                 "clipped-out a11y node must not leak through scissor"
             );
         }
+    }
+
+    #[test]
+    fn cached_widget_replays_signals_remeasures_opacity_and_reports_size() {
+        use ftui_a11y::node::{A11yNodeInfo, A11yRole};
+        use ftui_render::cell::PackedRgba;
+        use ftui_render::frame::{HitId, HitRegion, RemeasureRequest, WidgetSignal};
+
+        struct SideChannelWidget {
+            renders: Rc<CounterCell<u32>>,
+        }
+
+        impl Widget for SideChannelWidget {
+            fn render(&self, area: Rect, frame: &mut Frame) {
+                self.renders.set(self.renders.get() + 1);
+                let mut cell = Cell::from_char('S');
+                cell.fg = PackedRgba::rgb(200, 100, 50);
+                cell.bg = PackedRgba::rgb(40, 80, 120);
+                frame.buffer.set(area.x, area.y, cell);
+                frame.register_hit(
+                    Rect::new(area.x, area.y, 1, 1),
+                    HitId::new(11),
+                    HitRegion::Button,
+                    7,
+                );
+                frame.push_a11y(
+                    A11yNodeInfo::new(500, A11yRole::Button, Rect::new(area.x, area.y, 2, 1))
+                        .with_name("Action"),
+                );
+                frame.register_widget_signal(WidgetSignal::new(901));
+                frame.push_remeasure_request(RemeasureRequest {
+                    widget_id: 901,
+                    index: 3,
+                    voi: 0.42,
+                    cost: 0.1,
+                    alpha: 2.0,
+                    beta: 3.0,
+                });
+            }
+        }
+
+        let renders = Rc::new(CounterCell::new(0));
+        let cached = CachedWidget::new(SideChannelWidget {
+            renders: renders.clone(),
+        });
+        let mut state = CachedWidgetState::new();
+        let mut pool = GraphemePool::new();
+
+        // Render at (1, 1) with opacity 0.5
+        let f1_cell = {
+            let mut f1 = Frame::with_hit_grid(8, 5, &mut pool);
+            let mut b1 = A11yTreeBuilder::new();
+            f1.set_a11y(&mut b1);
+            f1.buffer.push_opacity(0.5);
+            cached.render(Rect::new(1, 1, 3, 2), &mut f1, &mut state);
+            f1.buffer.pop_opacity();
+            assert_eq!(renders.get(), 1);
+            assert_eq!(f1.widget_signals().len(), 1);
+            assert_eq!(f1.widget_signals()[0].widget_id, 901);
+            assert_eq!(f1.remeasure_requests().len(), 1);
+            assert_eq!(f1.remeasure_requests()[0].index, 3);
+            f1.buffer.get(1, 1).copied()
+        };
+
+        // Compare cell color against direct uncached render at opacity 0.5 (no double-attenuation!).
+        let direct_cell = {
+            let mut f_direct = Frame::with_hit_grid(8, 5, &mut pool);
+            f_direct.buffer.push_opacity(0.5);
+            SideChannelWidget {
+                renders: Rc::new(CounterCell::new(0)),
+            }
+            .render(Rect::new(1, 1, 3, 2), &mut f_direct);
+            f_direct.buffer.pop_opacity();
+            f_direct.buffer.get(1, 1).copied()
+        };
+        assert_eq!(
+            f1_cell, direct_cell,
+            "cached render under opacity must match direct render without double-attenuation"
+        );
+
+        // cache_size_bytes must exceed raw cell buffer size because hit_grid/a11y/signals/remeasures are included.
+        let raw_cell_bytes = 6 * std::mem::size_of::<Cell>();
+        assert!(
+            state.cache_size_bytes() > raw_cell_bytes,
+            "cache_size_bytes ({}) must account for side channels beyond cells ({})",
+            state.cache_size_bytes(),
+            raw_cell_bytes
+        );
+
+        // Translate to (4, 2) at same opacity 0.5 -> MUST be a cache HIT and translate hit/a11y + replay signals!
+        {
+            let mut f2 = Frame::with_hit_grid(8, 5, &mut pool);
+            let mut b2 = A11yTreeBuilder::new();
+            f2.set_a11y(&mut b2);
+            f2.buffer.push_opacity(0.5);
+            cached.render(Rect::new(4, 2, 3, 2), &mut f2, &mut state);
+            f2.buffer.pop_opacity();
+            assert_eq!(renders.get(), 1, "translated scroll render must hit cache");
+            assert_eq!(f2.buffer.get(4, 2).copied(), direct_cell);
+            assert_eq!(
+                f2.hit_test(4, 2),
+                Some((HitId::new(11), HitRegion::Button, 7))
+            );
+            assert_eq!(f2.widget_signals().len(), 1);
+            assert_eq!(f2.remeasure_requests().len(), 1);
+            f2.finish_a11y();
+            let tree = b2.build();
+            assert_eq!(tree.node(500).unwrap().bounds, Rect::new(4, 2, 2, 1));
+        }
+
+        // Change opacity to 1.0 -> MUST invalidate cache!
+        let mut f3 = Frame::with_hit_grid(8, 5, &mut pool);
+        let mut b3 = A11yTreeBuilder::new();
+        f3.set_a11y(&mut b3);
+        cached.render(Rect::new(4, 2, 3, 2), &mut f3, &mut state);
+        assert_eq!(renders.get(), 2, "opacity change must invalidate cache");
+        assert_eq!(
+            f3.buffer.get(4, 2).unwrap().fg,
+            PackedRgba::rgb(200, 100, 50)
+        );
     }
 }

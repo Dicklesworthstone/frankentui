@@ -390,7 +390,12 @@ impl<W: Widget> Widget for Panel<'_, W> {
             Style::default()
         };
 
-        // Skeleton+: clear decorative output, but still give essential child
+        // SkipFrame: leave buffer completely untouched.
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
+
+        // Skeleton: clear decorative output, but still give essential child
         // content a chance to render into the panel body.
         if !deg.render_content() {
             frame.buffer.fill(area, Cell::default());

@@ -1049,7 +1049,52 @@ impl DoomEngine {
     }
 
     /// Render the current frame to a Painter.
-    pub fn render(&mut self, painter: &mut Painter, _pw: u16, _ph: u16, stride: usize) {
+    pub fn render(&mut self, painter: &mut Painter, pw: u16, ph: u16, stride: usize) {
+        self.render_inner(painter, pw, ph, stride, true, true);
+    }
+
+    /// Render the current frame respecting the active [`ftui_render::budget::DegradationLevel`].
+    ///
+    /// - `Full`: full resolution with dynamic lighting and screen tints.
+    /// - `SimpleBorders`: halves raster density (`stride * 2`) while preserving shading.
+    /// - `NoStyling`: halves raster density and skips dynamic lighting and screen tints.
+    /// - `EssentialOnly` / `Skeleton` / `SkipFrame`: skips 3D rasterization completely.
+    pub fn render_with_degradation(
+        &mut self,
+        painter: &mut Painter,
+        pw: u16,
+        ph: u16,
+        stride: usize,
+        degradation: ftui_render::budget::DegradationLevel,
+    ) {
+        if !degradation.render_decorative() {
+            return;
+        }
+        let effective_stride = if degradation.use_unicode_borders() {
+            stride.max(1)
+        } else {
+            stride.max(1).saturating_mul(2)
+        };
+        let allow_styling = degradation.apply_styling();
+        self.render_inner(
+            painter,
+            pw,
+            ph,
+            effective_stride,
+            allow_styling,
+            allow_styling,
+        );
+    }
+
+    fn render_inner(
+        &mut self,
+        painter: &mut Painter,
+        _pw: u16,
+        _ph: u16,
+        stride: usize,
+        allow_lights: bool,
+        allow_tints: bool,
+    ) {
         // Ensure framebuffer matches desired resolution
         if self.framebuffer.width != self.fb_width || self.framebuffer.height != self.fb_height {
             self.framebuffer.resize(self.fb_width, self.fb_height);
@@ -1063,7 +1108,7 @@ impl DoomEngine {
 
             for ent in &self.entities {
                 // Submit dynamic point lights for lamps and active barrel explosions
-                if ent.alive && matches!(ent.kind, SpriteKind::TechLamp) {
+                if allow_lights && ent.alive && matches!(ent.kind, SpriteKind::TechLamp) {
                     self.light_buf.push(DynamicLight {
                         x: ent.x,
                         y: ent.y,
@@ -1073,7 +1118,7 @@ impl DoomEngine {
                         radius: 220.0,
                     });
                 }
-                if ent.explosion > 0.0 {
+                if allow_lights && ent.explosion > 0.0 {
                     let s = (1.0 - ent.explosion) * 1.1;
                     self.light_buf.push(DynamicLight {
                         x: ent.x,
@@ -1122,14 +1167,16 @@ impl DoomEngine {
                     anim_phase: 0.0,
                     attacking: false,
                 });
-                self.light_buf.push(DynamicLight {
-                    x: p.x,
-                    y: p.y,
-                    r: 0.80,
-                    g: 0.36,
-                    b: 0.08,
-                    radius: 190.0,
-                });
+                if allow_lights {
+                    self.light_buf.push(DynamicLight {
+                        x: p.x,
+                        y: p.y,
+                        r: 0.80,
+                        g: 0.36,
+                        b: 0.08,
+                        radius: 190.0,
+                    });
+                }
             }
 
             // Submit brief bullet impact sparks
@@ -1154,7 +1201,7 @@ impl DoomEngine {
                 &self.player,
                 &self.palette,
                 self.time as f32,
-                self.fire_flash,
+                if allow_lights { self.fire_flash } else { 0.0 },
                 &self.sprite_buf,
                 &self.light_buf,
             );
@@ -1174,7 +1221,9 @@ impl DoomEngine {
         }
 
         // Classic Doom full-screen feedback tints (pain red, pickup gold, nukage green)
-        self.apply_screen_tints();
+        if allow_tints {
+            self.apply_screen_tints();
+        }
 
         if self.show_crosshair {
             self.draw_crosshair();

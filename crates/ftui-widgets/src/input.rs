@@ -1667,6 +1667,9 @@ impl Widget for TextInput {
         }
 
         let deg = frame.buffer.degradation;
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
 
         // TextInput is essential — always render content, but skip styling
         // at NoStyling+. At Skeleton, still render the raw text value.

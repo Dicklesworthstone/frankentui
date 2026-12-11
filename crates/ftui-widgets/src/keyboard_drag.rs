@@ -753,13 +753,20 @@ impl KeyboardDragManager {
             &self.config.invalid_target_style
         };
 
+        let deg = frame.buffer.degradation;
+        if !deg.render_decorative() {
+            return;
+        }
+
         let bounds = target.bounds;
         if bounds.is_empty() {
             return;
         }
 
         // Apply background tint if configured
-        if let Some(bg) = style.background {
+        if deg.apply_styling()
+            && let Some(bg) = style.background
+        {
             // Calculate effective alpha based on pulse
             let alpha = if style.animate_pulse {
                 let base_alpha = (bg.0 & 0xFF) as f32 / 255.0;
@@ -771,14 +778,10 @@ impl KeyboardDragManager {
 
             let effective_bg = PackedRgba((bg.0 & 0xFFFF_FF00) | alpha as u32);
 
-            // Fill background
-            for y in bounds.y..bounds.y.saturating_add(bounds.height) {
-                for x in bounds.x..bounds.x.saturating_add(bounds.width) {
-                    if let Some(cell) = frame.buffer.get_mut(x, y) {
-                        cell.bg = effective_bg;
-                    }
-                }
-            }
+            // Fill background (respecting active scissor region)
+            frame.buffer.mutate_rect_clipped(bounds, |_, _, cell| {
+                cell.bg = effective_bg;
+            });
         }
 
         // Draw highlight border

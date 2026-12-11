@@ -924,6 +924,57 @@ pub struct MarkdownTheme {
     pub admonition_caution: Style,
 }
 
+impl MarkdownTheme {
+    /// Unstyled plain theme for [`ftui_render::budget::DegradationLevel::NoStyling`] and above.
+    #[must_use]
+    pub fn plain() -> Self {
+        let plain_table = TableTheme {
+            border: Style::default(),
+            header: Style::default(),
+            row: Style::default(),
+            row_alt: Style::default(),
+            row_selected: Style::default(),
+            row_hover: Style::default(),
+            divider: Style::default(),
+            padding: 1,
+            column_gap: 1,
+            row_height: 1,
+            effects: Vec::new(),
+            preset_id: None,
+            stripe_period: 2,
+        };
+        Self {
+            h1: Style::default(),
+            h2: Style::default(),
+            h3: Style::default(),
+            h4: Style::default(),
+            h5: Style::default(),
+            h6: Style::default(),
+            code_inline: Style::default(),
+            code_block: Style::default(),
+            blockquote: Style::default(),
+            link: Style::default(),
+            emphasis: Style::default(),
+            strong: Style::default(),
+            strikethrough: Style::default(),
+            list_bullet: Style::default(),
+            horizontal_rule: Style::default(),
+            table_theme: plain_table,
+            task_done: Style::default(),
+            task_todo: Style::default(),
+            math_inline: Style::default(),
+            math_block: Style::default(),
+            footnote_ref: Style::default(),
+            footnote_def: Style::default(),
+            admonition_note: Style::default(),
+            admonition_tip: Style::default(),
+            admonition_important: Style::default(),
+            admonition_warning: Style::default(),
+            admonition_caution: Style::default(),
+        }
+    }
+}
+
 impl Default for MarkdownTheme {
     fn default() -> Self {
         let table_theme = default_markdown_table_theme();
@@ -1084,6 +1135,37 @@ impl MarkdownRenderer {
     /// tables, strikethrough, task lists, math, footnotes, and admonitions.
     #[must_use]
     pub fn render(&self, markdown: &str) -> Text {
+        self.render_with_degradation(markdown, ftui_render::budget::DegradationLevel::Full)
+    }
+
+    /// Render a Markdown string honoring [`ftui_render::budget::DegradationLevel`].
+    ///
+    /// - `Full`: full styled GFM, Unicode table/rule borders, syntax highlighting, and diagrams.
+    /// - `SimpleBorders`: ASCII table/rule/blockquote borders (`-`, `|`, `+`, `>`).
+    /// - `NoStyling`: strips theme colors, table effects, and syntax highlighting; ASCII borders.
+    /// - `EssentialOnly`: unstyled ASCII text; skips horizontal rules and embedded diagrams.
+    /// - `Skeleton`: fast unstyled plain-text lines without full Markdown/math/diagram expansion.
+    /// - `SkipFrame`: returns empty [`Text`].
+    #[must_use]
+    pub fn render_with_degradation(
+        &self,
+        markdown: &str,
+        degradation: ftui_render::budget::DegradationLevel,
+    ) -> Text {
+        use ftui_render::budget::DegradationLevel;
+
+        match degradation {
+            DegradationLevel::SkipFrame => return Text::default(),
+            DegradationLevel::Skeleton => {
+                let lines: Vec<Line> = markdown
+                    .lines()
+                    .map(|line| Line::raw(line.to_owned()))
+                    .collect();
+                return Text::from_lines(lines);
+            }
+            _ => {}
+        }
+
         let options = Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TABLES
             | Options::ENABLE_HEADING_ATTRIBUTES
@@ -1093,15 +1175,30 @@ impl MarkdownRenderer {
             | Options::ENABLE_GFM;
         let parser = Parser::new_ext(markdown, options);
 
+        let plain_theme;
+        let active_theme = if degradation.apply_styling() {
+            &self.theme
+        } else {
+            plain_theme = MarkdownTheme::plain();
+            &plain_theme
+        };
+
         let mut builder = RenderState::new(
-            &self.theme,
+            active_theme,
             self.rule_width,
             self.table_max_width,
-            self.table_effect_phase,
+            if degradation.apply_styling() {
+                self.table_effect_phase
+            } else {
+                None
+            },
             self.math_cache.as_ref(),
         );
+        builder.use_unicode = degradation.use_unicode_borders();
+        builder.apply_styling = degradation.apply_styling();
+        builder.allow_decorations = degradation.render_decorative();
         #[cfg(feature = "syntax")]
-        {
+        if degradation.apply_styling() {
             builder.syntax_highlighter = self.syntax_highlighter.as_deref();
         }
         builder.process(parser);
@@ -1308,6 +1405,9 @@ struct RenderState<'t> {
     kbd_buffer: String,
     in_sub: bool,
     in_sup: bool,
+    use_unicode: bool,
+    apply_styling: bool,
+    allow_decorations: bool,
 }
 
 #[cfg(feature = "diagram")]
@@ -1353,6 +1453,9 @@ impl<'t> RenderState<'t> {
             kbd_buffer: String::new(),
             in_sub: false,
             in_sup: false,
+            use_unicode: true,
+            apply_styling: true,
+            allow_decorations: true,
         }
     }
 
@@ -1672,13 +1775,19 @@ impl<'t> RenderState<'t> {
             .current_admonition
             .map(|adm| self.admonition_style(adm))
             .unwrap_or(self.theme.blockquote);
-        let prefix = if self.current_admonition.is_some() {
+        let prefix = if !self.use_unicode {
+            "> ".repeat(self.blockquote_depth as usize)
+        } else if self.current_admonition.is_some() {
             "┃ ".repeat(self.blockquote_depth as usize)
         } else {
             "│ ".repeat(self.blockquote_depth as usize)
         };
-        self.current_spans
-            .push(Span::styled(prefix, bar_style.dim()));
+        let eff_style = if self.apply_styling {
+            bar_style.dim()
+        } else {
+            Style::default()
+        };
+        self.current_spans.push(Span::styled(prefix, eff_style));
     }
 
     fn inline_code(&mut self, code: &str) {
@@ -1715,8 +1824,12 @@ impl<'t> RenderState<'t> {
     }
 
     fn horizontal_rule(&mut self) {
+        if !self.allow_decorations {
+            return;
+        }
         self.flush_blank();
-        let rule = "─".repeat(self.rule_width as usize);
+        let ch = if self.use_unicode { "─" } else { "-" };
+        let rule = ch.repeat(self.rule_width as usize);
         self.lines
             .push(Line::styled(rule, self.theme.horizontal_rule));
         self.needs_blank = true;
@@ -2188,10 +2301,15 @@ impl<'t> RenderState<'t> {
         style: Style,
     ) -> Line {
         let pad_both = usize::from(self.theme.table_theme.padding).saturating_mul(2);
+        let (left, mid, right, horiz) = if self.use_unicode {
+            (left, mid, right, "─")
+        } else {
+            ('+', '+', '+', "-")
+        };
         let mut line = String::new();
         line.push(left);
         for (idx, width) in widths.iter().enumerate() {
-            line.push_str(&"─".repeat(width.saturating_add(pad_both)));
+            line.push_str(&horiz.repeat(width.saturating_add(pad_both)));
             if idx + 1 < widths.len() {
                 line.push(mid);
             }
@@ -2202,8 +2320,9 @@ impl<'t> RenderState<'t> {
 
     fn table_row_line(&self, row: &TableRow, context: &TableRowContext<'_>) -> Line {
         let pad = usize::from(self.theme.table_theme.padding);
+        let v_bar = if self.use_unicode { "│" } else { "|" };
         let mut spans = Vec::new();
-        spans.push(Span::styled("│", context.border_style));
+        spans.push(Span::styled(v_bar, context.border_style));
 
         for (idx, width) in context.widths.iter().enumerate() {
             let cell_spans = row.cells.get(idx).map(Vec::as_slice).unwrap_or(&[]);
@@ -2236,7 +2355,7 @@ impl<'t> RenderState<'t> {
             spans.push(Span::styled(" ".repeat(left_pad), cell_style));
             spans.extend(cell_spans);
             spans.push(Span::styled(" ".repeat(right_pad), cell_style));
-            spans.push(Span::styled("│", context.border_style));
+            spans.push(Span::styled(v_bar, context.border_style));
         }
 
         Line::from_spans(spans)
@@ -2383,7 +2502,7 @@ impl<'t> RenderState<'t> {
             let lang_lower = lang_lower.as_deref().unwrap_or("");
 
             // Mermaid diagrams - render via Mermaid pipeline when enabled.
-            if lang_lower == "mermaid" {
+            if lang_lower == "mermaid" && self.allow_decorations {
                 #[cfg(feature = "diagram")]
                 {
                     if self.render_mermaid_block(&code) {
@@ -2442,10 +2561,17 @@ impl<'t> RenderState<'t> {
                 "md",
             ];
             if common_langs.contains(&lang_lower) {
-                self.lines.push(Line::styled(
-                    format!("─── {lang_str} ───"),
-                    self.theme.code_inline.dim(),
-                ));
+                let header = if self.use_unicode {
+                    format!("─── {lang_str} ───")
+                } else {
+                    format!("--- {lang_str} ---")
+                };
+                let header_style = if self.apply_styling {
+                    self.theme.code_inline.dim()
+                } else {
+                    Style::default()
+                };
+                self.lines.push(Line::styled(header, header_style));
             }
 
             #[cfg(feature = "syntax")]

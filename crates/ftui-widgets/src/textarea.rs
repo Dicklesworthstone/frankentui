@@ -2249,6 +2249,9 @@ impl Widget for TextArea {
         }
 
         let deg = frame.buffer.degradation;
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
         let base_style = if deg.apply_styling() {
             self.style
         } else {
@@ -2256,7 +2259,13 @@ impl Widget for TextArea {
         };
         clear_text_area(frame, area, base_style);
 
-        let gutter_w = self.gutter_width();
+        // TextArea is essential (consistent with TextInput): keep text visible
+        // at EssentialOnly/Skeleton, but shed decorative gutter & styling.
+        let gutter_w = if deg.render_decorative() {
+            self.gutter_width()
+        } else {
+            0
+        };
         let text_area_w = area.width.saturating_sub(gutter_w) as usize;
         let (text_area_x, text_area_right, gutter_x, gutter_right) = if rtl {
             let right = area.x.saturating_add(text_area_w as u16);

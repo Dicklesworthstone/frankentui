@@ -445,6 +445,9 @@ impl StatefulWidget for Tabs<'_> {
         }
 
         let deg = frame.buffer.degradation;
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
         let base_style = if deg.apply_styling() {
             self.style
         } else {

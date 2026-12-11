@@ -1263,7 +1263,11 @@ impl ftui_a11y::Accessible for Help {
 
 impl Widget for Help {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if area.is_empty() || area.width == 0 || area.height == 0 {
+        if area.is_empty()
+            || area.width == 0
+            || area.height == 0
+            || !frame.buffer.degradation.render_decorative()
+        {
             return;
         }
 
@@ -1286,7 +1290,11 @@ impl StatefulWidget for Help {
     type State = HelpRenderState;
 
     fn render(&self, area: Rect, frame: &mut Frame, state: &mut HelpRenderState) {
-        if area.is_empty() || area.width == 0 || area.height == 0 {
+        if area.is_empty()
+            || area.width == 0
+            || area.height == 0
+            || !frame.buffer.degradation.render_decorative()
+        {
             state.cache = None;
             state.dirty_rects.clear();
             state.dirty_indices.clear();
@@ -1939,7 +1947,11 @@ impl ftui_a11y::Accessible for KeybindingHints {
 
 impl Widget for KeybindingHints {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if area.is_empty() || area.width == 0 || area.height == 0 {
+        if area.is_empty()
+            || area.width == 0
+            || area.height == 0
+            || !frame.buffer.degradation.render_decorative()
+        {
             return;
         }
 

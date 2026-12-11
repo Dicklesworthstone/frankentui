@@ -737,15 +737,11 @@ impl Dialog {
 
         // Dialog content owns the inner pane. Clear it before redraw while preserving the
         // backdrop-tinted background already applied by `Modal`.
-        for y in inner.y..inner.bottom() {
-            for x in inner.x..inner.right() {
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    let bg = cell.bg;
-                    *cell = Cell::from_char(' ');
-                    cell.bg = bg;
-                }
-            }
-        }
+        frame.buffer.mutate_rect_clipped(inner, |_, _, cell| {
+            let bg = cell.bg;
+            *cell = Cell::from_char(' ');
+            cell.bg = bg;
+        });
 
         let mut y = inner.y;
 

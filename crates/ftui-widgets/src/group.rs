@@ -77,7 +77,7 @@ impl Default for Group<'_> {
 
 impl Widget for Group<'_> {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if area.is_empty() {
+        if area.is_empty() || !frame.buffer.degradation.allows_widget(self.is_essential()) {
             return;
         }
 

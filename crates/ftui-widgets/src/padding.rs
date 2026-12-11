@@ -88,21 +88,16 @@ impl<W: Widget> Widget for Padding<W> {
         )
         .entered();
 
-        if area.is_empty() {
+        if area.is_empty() || !frame.buffer.degradation.allows_widget(self.is_essential()) {
             return;
         }
 
         // Padding owns the full wrapper rect. Clear stale child glyphs before
         // rendering the current inner area while preserving any parent-applied
         // styling already present in the buffer and respecting the active scissor.
-        let clear = area.intersection(&frame.buffer.current_scissor());
-        for y in clear.y..clear.bottom() {
-            for x in clear.x..clear.right() {
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    cell.content = ftui_render::cell::CellContent::EMPTY;
-                }
-            }
-        }
+        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
+            cell.content = ftui_render::cell::CellContent::EMPTY;
+        });
 
         let inner = self.inner_area(area);
         if inner.is_empty() {
@@ -133,18 +128,15 @@ impl<W: StatefulWidget> StatefulWidget for Padding<W> {
         )
         .entered();
 
-        if area.is_empty() {
+        if area.is_empty()
+            || frame.buffer.degradation == ftui_render::budget::DegradationLevel::SkipFrame
+        {
             return;
         }
 
-        let clear = area.intersection(&frame.buffer.current_scissor());
-        for y in clear.y..clear.bottom() {
-            for x in clear.x..clear.right() {
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    cell.content = ftui_render::cell::CellContent::EMPTY;
-                }
-            }
-        }
+        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
+            cell.content = ftui_render::cell::CellContent::EMPTY;
+        });
 
         let inner = self.inner_area(area);
         if inner.is_empty() {

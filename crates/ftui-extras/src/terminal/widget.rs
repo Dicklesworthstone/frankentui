@@ -173,8 +173,9 @@ impl TerminalEmulator {
             return;
         }
 
-        if let Some(cell) = frame.buffer.get_mut(x, y) {
-            match cursor.shape {
+        frame
+            .buffer
+            .mutate_cell_clipped(x, y, |cell| match cursor.shape {
                 CursorShape::Block | CursorShape::Bar => {
                     // Invert colors for block/bar cursor
                     let new_attrs = cell
@@ -189,8 +190,7 @@ impl TerminalEmulator {
                         .with_flags(cell.attrs.flags() | StyleFlags::UNDERLINE);
                     cell.attrs = new_attrs;
                 }
-            }
-        }
+            });
     }
 }
 

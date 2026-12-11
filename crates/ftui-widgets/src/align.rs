@@ -128,20 +128,16 @@ impl<W> Align<W> {
 
 impl<W: Widget> Widget for Align<W> {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if area.is_empty() {
+        if area.is_empty() || !frame.buffer.degradation.allows_widget(self.is_essential()) {
             return;
         }
 
         // Align owns the full wrapper rect. Clear stale child glyphs before
         // rendering the current aligned child while preserving any existing
         // parent-applied styling already present in the buffer.
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    cell.content = ftui_render::cell::CellContent::EMPTY;
-                }
-            }
-        }
+        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
+            cell.content = ftui_render::cell::CellContent::EMPTY;
+        });
 
         let child_area = self.aligned_area(area);
         if child_area.is_empty() {
@@ -160,18 +156,16 @@ impl<W: StatefulWidget> StatefulWidget for Align<W> {
     type State = W::State;
 
     fn render(&self, area: Rect, frame: &mut Frame, state: &mut Self::State) {
-        if area.is_empty() {
+        if area.is_empty()
+            || frame.buffer.degradation == ftui_render::budget::DegradationLevel::SkipFrame
+        {
             return;
         }
 
         // Align owns the full wrapper rect for stateful children too.
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    cell.content = ftui_render::cell::CellContent::EMPTY;
-                }
-            }
-        }
+        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
+            cell.content = ftui_render::cell::CellContent::EMPTY;
+        });
 
         let child_area = self.aligned_area(area);
         if child_area.is_empty() {

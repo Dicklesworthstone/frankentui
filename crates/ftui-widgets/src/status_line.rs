@@ -411,7 +411,10 @@ impl Widget for StatusLine<'_> {
         )
         .entered();
 
-        if area.is_empty() || area.height < 1 {
+        if area.is_empty()
+            || area.height < 1
+            || frame.buffer.degradation == ftui_render::budget::DegradationLevel::SkipFrame
+        {
             return;
         }
 

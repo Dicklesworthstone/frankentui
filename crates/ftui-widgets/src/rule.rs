@@ -158,7 +158,9 @@ impl Widget for Rule<'_> {
         )
         .entered();
 
-        if area.is_empty() {
+        if area.is_empty()
+            || frame.buffer.degradation == ftui_render::budget::DegradationLevel::SkipFrame
+        {
             return;
         }
 

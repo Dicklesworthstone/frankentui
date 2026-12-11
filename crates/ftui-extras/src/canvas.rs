@@ -736,6 +736,13 @@ impl Painter {
 
     /// Render this painter's pixels into a cell grid.
     pub(crate) fn render_to_buffer(&self, area: Rect, buf: &mut Buffer, style: Style) {
+        let deg = buf.degradation;
+        if !deg.render_decorative() {
+            return;
+        }
+        let use_unicode = deg.use_unicode_borders();
+        let apply_styling = deg.apply_styling();
+
         let cols = self.mode.cols_per_cell() as i32;
         let rows = self.mode.rows_per_cell() as i32;
 
@@ -761,19 +768,22 @@ impl Painter {
                     continue;
                 }
 
+                let ch = if use_unicode { ch } else { '#' };
                 let mut cell = Cell::from_char(ch);
-                if let Some(fg) = style.fg {
-                    cell.fg = fg;
-                }
-                if let Some(bg) = style.bg {
-                    cell.bg = bg;
-                }
-                // Per-pixel color overrides base style
-                if let Some(c) = fg_color {
-                    cell.fg = c;
-                }
-                if let Some(c) = bg_color {
-                    cell.bg = c;
+                if apply_styling {
+                    if let Some(fg) = style.fg {
+                        cell.fg = fg;
+                    }
+                    if let Some(bg) = style.bg {
+                        cell.bg = bg;
+                    }
+                    // Per-pixel color overrides base style
+                    if let Some(c) = fg_color {
+                        cell.fg = c;
+                    }
+                    if let Some(c) = bg_color {
+                        cell.bg = c;
+                    }
                 }
 
                 buf.set_fast(
@@ -793,6 +803,10 @@ impl Painter {
         style: Style,
         exclude: Rect,
     ) {
+        let deg = buf.degradation;
+        if !deg.render_decorative() {
+            return;
+        }
         let Some(exclude) = exclude.intersection_opt(&area) else {
             self.render_to_buffer(area, buf, style);
             return;
@@ -807,6 +821,9 @@ impl Painter {
             exclude.width,
             exclude.height,
         );
+
+        let use_unicode = deg.use_unicode_borders();
+        let apply_styling = deg.apply_styling();
 
         let cols = self.mode.cols_per_cell() as i32;
         let rows = self.mode.rows_per_cell() as i32;
@@ -837,18 +854,21 @@ impl Painter {
                     continue;
                 }
 
+                let ch = if use_unicode { ch } else { '#' };
                 let mut cell = Cell::from_char(ch);
-                if let Some(fg) = style.fg {
-                    cell.fg = fg;
-                }
-                if let Some(bg) = style.bg {
-                    cell.bg = bg;
-                }
-                if let Some(c) = fg_color {
-                    cell.fg = c;
-                }
-                if let Some(c) = bg_color {
-                    cell.bg = c;
+                if apply_styling {
+                    if let Some(fg) = style.fg {
+                        cell.fg = fg;
+                    }
+                    if let Some(bg) = style.bg {
+                        cell.bg = bg;
+                    }
+                    if let Some(c) = fg_color {
+                        cell.fg = c;
+                    }
+                    if let Some(c) = bg_color {
+                        cell.bg = c;
+                    }
                 }
 
                 buf.set_fast(
@@ -1277,7 +1297,7 @@ impl<'a> CanvasRef<'a> {
 
     /// Render while skipping an absolute terminal-cell rectangle.
     pub fn render_excluding(&self, area: Rect, frame: &mut Frame, exclude: Rect) {
-        if area.is_empty() {
+        if area.is_empty() || !frame.buffer.degradation.render_decorative() {
             return;
         }
         self.painter
@@ -1311,23 +1331,31 @@ fn push_canvas_a11y(aria_label: Option<&str>, area: Rect, frame: &mut Frame) {
 
 impl Widget for Canvas {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if area.is_empty() {
+        if area.is_empty() || !frame.buffer.degradation.render_decorative() {
             return;
         }
         self.painter
             .render_to_buffer(area, &mut frame.buffer, self.style);
         push_canvas_a11y(self.aria_label.as_deref(), area, frame);
     }
+
+    fn is_essential(&self) -> bool {
+        false
+    }
 }
 
 impl Widget for CanvasRef<'_> {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if area.is_empty() {
+        if area.is_empty() || !frame.buffer.degradation.render_decorative() {
             return;
         }
         self.painter
             .render_to_buffer(area, &mut frame.buffer, self.style);
         push_canvas_a11y(self.aria_label, area, frame);
+    }
+
+    fn is_essential(&self) -> bool {
+        false
     }
 }
 

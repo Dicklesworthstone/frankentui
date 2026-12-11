@@ -625,10 +625,16 @@ impl Tree {
             Style::default()
         };
 
+        let effective_guides = if deg.use_unicode_borders() {
+            self.guides
+        } else {
+            TreeGuides::Ascii
+        };
+
         if frame.text_direction.is_rtl() {
             // RTL layout: anchor guides on the right edge and flow icon + label leftward.
             let mut right_edge = max_x;
-            let seg_w = self.guides.width() as u16;
+            let seg_w = effective_guides.width() as u16;
             if depth > 0 {
                 for d in 0..depth {
                     if right_edge <= area.x {
@@ -638,14 +644,14 @@ impl Tree {
                     let (guide, g_style) = if deg.apply_styling() {
                         let g = if d == depth - 1 {
                             if is_last_at_depth {
-                                self.guides.rtl_last()
+                                effective_guides.rtl_last()
                             } else {
-                                self.guides.rtl_branch()
+                                effective_guides.rtl_branch()
                             }
                         } else if is_last_at_depth {
-                            self.guides.space()
+                            effective_guides.space()
                         } else {
-                            self.guides.rtl_vertical()
+                            effective_guides.rtl_vertical()
                         };
                         (g, self.guide_style)
                     } else {
@@ -704,16 +710,16 @@ impl Tree {
                     let guide = if d == depth - 1 {
                         // This is the immediate parent level
                         if is_last_at_depth {
-                            self.guides.last()
+                            effective_guides.last()
                         } else {
-                            self.guides.branch()
+                            effective_guides.branch()
                         }
                     } else {
                         // Ancestor level: show vertical line or blank
                         if is_last_at_depth {
-                            self.guides.space()
+                            effective_guides.space()
                         } else {
-                            self.guides.vertical()
+                            effective_guides.vertical()
                         }
                     };
 
@@ -960,6 +966,9 @@ impl Widget for Tree {
         let _render_guard = render_span.enter();
 
         let deg = frame.buffer.degradation;
+        if !deg.render_content() {
+            return;
+        }
         let base_style = if deg.apply_styling() {
             self.label_style
         } else {

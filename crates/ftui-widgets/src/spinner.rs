@@ -126,8 +126,11 @@ impl<'a> StatefulWidget for Spinner<'a> {
         }
 
         let deg = frame.buffer.degradation;
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
 
-        // Skeleton+: skip entirely (spinner is decorative)
+        // Skeleton: skip entirely (spinner is decorative)
         if !deg.render_content() {
             clear_text_area(frame, area, Style::default());
             return;

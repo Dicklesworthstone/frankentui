@@ -157,20 +157,16 @@ impl<'a> Layout<'a> {
 
 impl Widget for Layout<'_> {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if area.is_empty() {
+        if area.is_empty() || !frame.buffer.degradation.allows_widget(self.is_essential()) {
             return;
         }
 
         // Layout owns the full grid rect. Clear stale child glyphs before
         // rendering the current child set while preserving parent-applied
         // styling already present in the buffer.
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                if let Some(cell) = frame.buffer.get_mut(x, y) {
-                    cell.content = ftui_render::cell::CellContent::EMPTY;
-                }
-            }
-        }
+        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
+            cell.content = ftui_render::cell::CellContent::EMPTY;
+        });
 
         if self.children.is_empty() {
             return;

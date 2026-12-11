@@ -426,6 +426,9 @@ impl Widget for Block<'_> {
         }
 
         let deg = frame.buffer.degradation;
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
         let border_style = if deg.apply_styling() {
             self.border_style
         } else {

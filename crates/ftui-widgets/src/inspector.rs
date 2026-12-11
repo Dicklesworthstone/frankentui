@@ -982,33 +982,34 @@ impl<'a> InspectorOverlay<'a> {
         let hover_pos = self.state.hover_pos;
         let selected = self.state.selected;
 
-        // Iterate over visible cells and apply overlay colors
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                if let Some(cell) = hit_grid.get(x, y) {
-                    if cell.is_empty() {
-                        continue;
-                    }
-
-                    let is_hovered = hover_pos == Some((x, y));
-                    let is_selected = selected == cell.widget_id;
-
-                    // Determine overlay color
-                    let overlay = if is_selected {
-                        style.selected_highlight
-                    } else if is_hovered {
-                        style.hit_hover
-                    } else {
-                        style.region_color(cell.region)
-                    };
-
-                    // Apply overlay to buffer cell
-                    if let Some(buf_cell) = frame.buffer.get_mut(x, y) {
-                        buf_cell.bg = overlay.over(buf_cell.bg);
-                    }
-                }
-            }
+        let clip = area.intersection(&frame.buffer.current_scissor());
+        if clip.is_empty() || !frame.buffer.degradation.apply_styling() {
+            return;
         }
+
+        // Iterate over visible clipped cells and apply overlay colors in a single
+        // scissor-clipped pass (one dirty span per row, zero per-cell scissor checks).
+        frame.buffer.mutate_rect_clipped(clip, |x, y, buf_cell| {
+            if let Some(cell) = hit_grid.get(x, y) {
+                if cell.is_empty() {
+                    return;
+                }
+
+                let is_hovered = hover_pos == Some((x, y));
+                let is_selected = selected == cell.widget_id;
+
+                // Determine overlay color
+                let overlay = if is_selected {
+                    style.selected_highlight
+                } else if is_hovered {
+                    style.hit_hover
+                } else {
+                    style.region_color(cell.region)
+                };
+
+                buf_cell.bg = overlay.over(buf_cell.bg);
+            }
+        });
     }
 
     /// Render widget bounds from collected WidgetInfo.
@@ -1020,7 +1021,7 @@ impl<'a> InspectorOverlay<'a> {
         )
         .entered();
 
-        let clip = area.intersection(&frame.buffer.bounds());
+        let clip = area.intersection(&frame.buffer.current_scissor());
         if clip.is_empty() {
             return;
         }
@@ -1062,6 +1063,7 @@ impl<'a> InspectorOverlay<'a> {
             return;
         }
 
+        let clip = clip.intersection(&frame.buffer.current_scissor());
         let x = rect.x;
         let y = rect.y;
         let right = rect.right().saturating_sub(1);
@@ -1103,18 +1105,18 @@ impl<'a> InspectorOverlay<'a> {
         // Left edge
         if x >= clip.x && x < clip.right() {
             for cy in y0..y1 {
-                if let Some(cell) = frame.buffer.get_mut(x, cy) {
+                frame.buffer.mutate_cell_clipped(x, cy, |cell| {
                     cell.fg = color;
-                }
+                });
             }
         }
 
         // Right edge
         if right > x && right >= clip.x && right < clip.right() {
             for cy in y0..y1 {
-                if let Some(cell) = frame.buffer.get_mut(right, cy) {
+                frame.buffer.mutate_cell_clipped(right, cy, |cell| {
                     cell.fg = color;
-                }
+                });
             }
         }
     }
@@ -1164,7 +1166,7 @@ impl<'a> InspectorOverlay<'a> {
         let warning_style = Style::new()
             .fg(PackedRgba::rgb(255, 200, 0))
             .bg(style.label_bg);
-        let clip = area.intersection(&frame.buffer.bounds());
+        let clip = area.intersection(&frame.buffer.current_scissor());
         if clip.is_empty() {
             return;
         }
@@ -1190,7 +1192,7 @@ impl<'a> InspectorOverlay<'a> {
     /// Render the detail panel showing selected widget info.
     fn render_detail_panel(&self, area: Rect, frame: &mut Frame) {
         let style = &self.state.style;
-        let clip = area.intersection(&frame.buffer.bounds());
+        let clip = area.intersection(&frame.buffer.current_scissor());
         if clip.is_empty() {
             return;
         }
@@ -1531,7 +1533,10 @@ impl Widget for InspectorOverlay<'_> {
         #[cfg(feature = "tracing")]
         let _span = info_span!("inspector_overlay", ?area).entered();
 
-        if !self.state.is_active() {
+        if !self.state.is_active()
+            || area.is_empty()
+            || !frame.buffer.degradation.render_decorative()
+        {
             return;
         }
 

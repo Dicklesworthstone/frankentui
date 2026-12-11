@@ -8859,6 +8859,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         {
             return Duration::ZERO;
         }
+        #[cfg_attr(not(feature = "stdio-capture"), allow(unused_mut))]
         let mut timeout = self.tick_or_poll_timeout();
         #[cfg(feature = "stdio-capture")]
         if self.stdio_capture.is_some() {

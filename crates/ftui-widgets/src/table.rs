@@ -852,7 +852,9 @@ impl<'a> StatefulWidget for Table<'a> {
         )
         .entered();
 
-        if area.is_empty() {
+        if area.is_empty()
+            || frame.buffer.degradation == ftui_render::budget::DegradationLevel::SkipFrame
+        {
             return;
         }
 
@@ -911,7 +913,7 @@ impl<'a> StatefulWidget for Table<'a> {
             None => area,
         };
 
-        if table_area.is_empty() {
+        if table_area.is_empty() || !frame.buffer.degradation.render_content() {
             return;
         }
 
@@ -1172,7 +1174,10 @@ impl<'a> StatefulWidget for Table<'a> {
 
         let mut y = table_area.y;
         let max_y = table_area.bottom();
-        let divider_char = divider_char(self.block.as_ref());
+        let divider_char = divider_char(
+            self.block.as_ref(),
+            frame.buffer.degradation.use_unicode_borders(),
+        );
 
         // Render header
         if let Some(header) = &self.header {
@@ -1784,7 +1789,10 @@ fn theme_has_column_effects(theme: &TableTheme) -> bool {
     })
 }
 
-fn divider_char(block: Option<&Block<'_>>) -> char {
+fn divider_char(block: Option<&Block<'_>>, use_unicode_borders: bool) -> char {
+    if !use_unicode_borders {
+        return crate::borders::BorderSet::ASCII.vertical;
+    }
     block
         .map(|b| b.border_set().vertical)
         .unwrap_or(crate::borders::BorderSet::SQUARE.vertical)

@@ -128,10 +128,22 @@ impl<'a> ConstraintOverlay<'a> {
             self.style.normal_color
         };
 
+        let deg = buf.degradation;
+        let apply_styling = deg.apply_styling();
+        let border_chars = if deg.use_unicode_borders() {
+            self.style.border_chars
+        } else {
+            BorderChars::ASCII
+        };
+
         // Draw received area border
         if self.style.show_borders {
-            let border_cell = Cell::from_char('+').with_fg(border_color);
-            buf.draw_border(clipped, self.style.border_chars, border_cell);
+            let border_cell = if apply_styling {
+                Cell::from_char('+').with_fg(border_color)
+            } else {
+                Cell::from_char('+')
+            };
+            buf.draw_border(clipped, border_chars, border_cell);
         }
 
         // Draw requested area outline if different from received
@@ -142,7 +154,11 @@ impl<'a> ConstraintOverlay<'a> {
                 && !req_clipped.is_empty()
             {
                 // Draw dashed corners to indicate requested size
-                let req_cell = Cell::from_char('.').with_fg(self.style.requested_color);
+                let req_cell = if apply_styling {
+                    Cell::from_char('.').with_fg(self.style.requested_color)
+                } else {
+                    Cell::from_char('.')
+                };
                 self.draw_requested_outline(req_clipped, buf, req_cell);
             }
         }
@@ -155,9 +171,13 @@ impl<'a> ConstraintOverlay<'a> {
             let max_x = clipped.right();
 
             if label_x < max_x {
-                let label_cell = Cell::from_char(' ')
-                    .with_fg(self.style.label_fg)
-                    .with_bg(self.style.label_bg);
+                let label_cell = if apply_styling {
+                    Cell::from_char(' ')
+                        .with_fg(self.style.label_fg)
+                        .with_bg(self.style.label_bg)
+                } else {
+                    Cell::from_char(' ')
+                };
                 let _ = buf.print_text_clipped(label_x, label_y, &label, label_cell, max_x);
             }
         }
@@ -239,13 +259,20 @@ impl<'a> ConstraintOverlay<'a> {
 
 impl Widget for ConstraintOverlay<'_> {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if !self.debugger.enabled() {
+        if !self.debugger.enabled()
+            || area.is_empty()
+            || !frame.buffer.degradation.render_decorative()
+        {
             return;
         }
 
         for record in self.debugger.records() {
             self.render_record(record, area, &mut frame.buffer);
         }
+    }
+
+    fn is_essential(&self) -> bool {
+        false
     }
 }
 

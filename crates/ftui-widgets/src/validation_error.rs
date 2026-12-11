@@ -405,6 +405,9 @@ impl StatefulWidget for ValidationErrorDisplay {
         }
 
         let deg = frame.buffer.degradation;
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
 
         // Calculate effective opacity for styling
         let effective_opacity = (state.opacity * 255.0) as u8;
@@ -430,12 +433,17 @@ impl StatefulWidget for ValidationErrorDisplay {
 
         clear_text_row(frame, row_area, Style::default());
 
-        // Draw icon
+        // Draw icon (downgrade non-ASCII icons at SimpleBorders+)
         let y = area.y;
         let mut x = area.x;
         let max_x = area.right();
 
-        x = draw_text_span(frame, x, y, &self.icon, icon_style, max_x);
+        let icon = if !deg.use_unicode_borders() && !self.icon.is_ascii() {
+            "!"
+        } else {
+            self.icon.as_str()
+        };
+        x = draw_text_span(frame, x, y, icon, icon_style, max_x);
 
         // Draw space separator
         if x < max_x && self.show_message && !self.message.is_empty() {

@@ -992,7 +992,52 @@ impl QuakeEngine {
     }
 
     /// Render the current frame to a Painter.
-    pub fn render(&mut self, painter: &mut Painter, _pw: u16, _ph: u16, stride: usize) {
+    pub fn render(&mut self, painter: &mut Painter, pw: u16, ph: u16, stride: usize) {
+        self.render_inner(painter, pw, ph, stride, true, true);
+    }
+
+    /// Render the current frame respecting the active [`ftui_render::budget::DegradationLevel`].
+    ///
+    /// - `Full`: full resolution with dynamic lighting and screen tints.
+    /// - `SimpleBorders`: halves raster density (`stride * 2`) while preserving shading.
+    /// - `NoStyling`: halves raster density and skips dynamic lighting and screen tints.
+    /// - `EssentialOnly` / `Skeleton` / `SkipFrame`: skips 3D rasterization completely.
+    pub fn render_with_degradation(
+        &mut self,
+        painter: &mut Painter,
+        pw: u16,
+        ph: u16,
+        stride: usize,
+        degradation: ftui_render::budget::DegradationLevel,
+    ) {
+        if !degradation.render_decorative() {
+            return;
+        }
+        let effective_stride = if degradation.use_unicode_borders() {
+            stride.max(1)
+        } else {
+            stride.max(1).saturating_mul(2)
+        };
+        let allow_styling = degradation.apply_styling();
+        self.render_inner(
+            painter,
+            pw,
+            ph,
+            effective_stride,
+            allow_styling,
+            allow_styling,
+        );
+    }
+
+    fn render_inner(
+        &mut self,
+        painter: &mut Painter,
+        _pw: u16,
+        _ph: u16,
+        stride: usize,
+        allow_lights: bool,
+        allow_tints: bool,
+    ) {
         let (painter_width, painter_height) = painter.size();
         let (target_width, target_height) =
             self.target_framebuffer_dims(painter_width, painter_height, stride);
@@ -1005,7 +1050,7 @@ impl QuakeEngine {
 
         // Render the scene
         let time = self.time as f32;
-        let extra_light = self.fire_flash;
+        let extra_light = if allow_lights { self.fire_flash } else { 0.0 };
         if let Some(map) = self.map.take() {
             self.sprite_buf.clear();
             self.light_buf.clear();
@@ -1025,7 +1070,7 @@ impl QuakeEngine {
                     anim_phase: 0.0,
                     attacking: false,
                 });
-                if matches!(fx.kind, QuakeSpriteKind::Explosion) {
+                if allow_lights && matches!(fx.kind, QuakeSpriteKind::Explosion) {
                     let s = (1.0 - fx.progress) * 1.25;
                     self.light_buf.push(QuakeLight {
                         x: fx.x,
@@ -1052,7 +1097,7 @@ impl QuakeEngine {
                     anim_phase: 0.0,
                     attacking: false,
                 });
-                if matches!(p.kind, QuakeSpriteKind::Rocket) {
+                if allow_lights && matches!(p.kind, QuakeSpriteKind::Rocket) {
                     self.light_buf.push(QuakeLight {
                         x: p.x,
                         y: p.y,
@@ -1066,19 +1111,21 @@ impl QuakeEngine {
             }
 
             // Lava chamber fiery molten under-glow lights
-            let lava_pulse = 0.88 + 0.14 * (time * 3.1).sin();
-            self.light_buf.push(QuakeLight {
-                x: 1184.0,
-                y: -32.0,
-                z: -16.0,
-                r: 0.85 * lava_pulse,
-                g: 0.30 * lava_pulse,
-                b: 0.06,
-                radius: 340.0,
-            });
+            if allow_lights {
+                let lava_pulse = 0.88 + 0.14 * (time * 3.1).sin();
+                self.light_buf.push(QuakeLight {
+                    x: 1184.0,
+                    y: -32.0,
+                    z: -16.0,
+                    r: 0.85 * lava_pulse,
+                    g: 0.30 * lava_pulse,
+                    b: 0.06,
+                    radius: 340.0,
+                });
+            }
 
             for (i, ent) in self.entities.iter().enumerate() {
-                if ent.alive {
+                if allow_lights && ent.alive {
                     match ent.kind {
                         QuakeSpriteKind::Torch => {
                             let flick = 0.86 + 0.18 * (time * 11.5 + i as f32 * 2.3).sin();
@@ -1157,7 +1204,9 @@ impl QuakeEngine {
                 self.draw_muzzle_flash();
             }
         }
-        self.apply_screen_tints();
+        if allow_tints {
+            self.apply_screen_tints();
+        }
         if self.show_crosshair {
             self.draw_crosshair();
         }

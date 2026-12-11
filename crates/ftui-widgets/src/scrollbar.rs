@@ -408,6 +408,11 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
         )
         .entered();
 
+        if frame.buffer.degradation == ftui_render::budget::DegradationLevel::SkipFrame {
+            state.track_layout = None;
+            return;
+        }
+
         // Scrollbar is decorative — skip at EssentialOnly+
         if !frame.should_render_widget(false) {
             state.track_layout = None;
@@ -467,21 +472,42 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
                 other => other,
             }
         };
-        let track_char = self
-            .track_symbol
-            .unwrap_or(if is_vertical { "│" } else { "─" });
-        let thumb_char = self.thumb_symbol.unwrap_or("█");
-        let begin_char = if rtl_horizontal {
-            self.begin_symbol.map(mirror_rtl_arrow).unwrap_or("►")
+        let use_unicode = frame.buffer.degradation.use_unicode_borders();
+        let track_char = self.track_symbol.unwrap_or(if is_vertical {
+            if use_unicode { "│" } else { "|" }
+        } else if use_unicode {
+            "─"
         } else {
+            "-"
+        });
+        let thumb_char = self
+            .thumb_symbol
+            .unwrap_or(if use_unicode { "█" } else { "#" });
+        let begin_char = if rtl_horizontal {
             self.begin_symbol
-                .unwrap_or(if is_vertical { "▲" } else { "◄" })
+                .map(mirror_rtl_arrow)
+                .unwrap_or(if use_unicode { "►" } else { ">" })
+        } else {
+            self.begin_symbol.unwrap_or(if is_vertical {
+                if use_unicode { "▲" } else { "^" }
+            } else if use_unicode {
+                "◄"
+            } else {
+                "<"
+            })
         };
         let end_char = if rtl_horizontal {
-            self.end_symbol.map(mirror_rtl_arrow).unwrap_or("◄")
-        } else {
             self.end_symbol
-                .unwrap_or(if is_vertical { "▼" } else { "►" })
+                .map(mirror_rtl_arrow)
+                .unwrap_or(if use_unicode { "◄" } else { "<" })
+        } else {
+            self.end_symbol.unwrap_or(if is_vertical {
+                if use_unicode { "▼" } else { "v" }
+            } else if use_unicode {
+                "►"
+            } else {
+                ">"
+            })
         };
 
         // Update track layout for mouse interaction fallback
@@ -620,6 +646,10 @@ impl<'a> Widget for Scrollbar<'a> {
     fn render(&self, area: Rect, frame: &mut Frame) {
         let mut state = ScrollbarState::default();
         StatefulWidget::render(self, area, frame, &mut state);
+    }
+
+    fn is_essential(&self) -> bool {
+        false
     }
 }
 

@@ -247,7 +247,7 @@ impl Widget for DebugOverlay {
         }
 
         let deg = frame.buffer.degradation;
-        if !deg.render_content() {
+        if !deg.render_decorative() {
             return;
         }
 
@@ -317,6 +317,10 @@ impl Widget for DebugOverlay {
                 }
             }
         }
+    }
+
+    fn is_essential(&self) -> bool {
+        false
     }
 }
 
@@ -394,7 +398,12 @@ impl<W: StatefulWidget> StatefulWidget for DebugOverlayStateful<W> {
         )
         .entered();
 
-        if !self.state.enabled() {
+        let deg = frame.buffer.degradation;
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
+
+        if !self.state.enabled() || !deg.render_decorative() {
             self.inner.render(area, frame, &mut state.inner);
             return;
         }
@@ -419,7 +428,12 @@ impl<W: StatefulWidget> StatefulWidget for DebugOverlayStateful<W> {
 
 impl<W: Widget> Widget for DebugOverlayStateful<W> {
     fn render(&self, area: Rect, frame: &mut Frame) {
-        if !self.state.enabled() {
+        let deg = frame.buffer.degradation;
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame {
+            return;
+        }
+
+        if !self.state.enabled() || !deg.render_decorative() {
             self.inner.render(area, frame);
             return;
         }
@@ -439,6 +453,10 @@ impl<W: Widget> Widget for DebugOverlayStateful<W> {
         info.render_time = render_time;
         info.hit_areas = self.hit_areas.clone();
         self.state.record(info);
+    }
+
+    fn is_essential(&self) -> bool {
+        self.inner.is_essential()
     }
 }
 
