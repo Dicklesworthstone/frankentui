@@ -1,8 +1,8 @@
 {
-  "_comment": "Performance baseline for FrankenTUI CI regression gate (bd-3fc.4).",
-  "_format": "Criterion entries map a logical benchmark to a criterion name, with p50/p95/p99/p999 budgets in nanoseconds and an slo_metric for slo.yaml validation.",
-  "_threshold": "Regression alert if observed mean exceeds baseline p99 by threshold_pct.",
-  "_updated": "2026-07-20",
+  "_comment": "Performance baseline for FrankenTUI CI regression gate (bd-3fc.4, recalibrated bd-hv1k5.7).",
+  "_format": "Criterion entries map a logical benchmark to a unique criterion_name with two-tier budgets: absolute SLO p99_ns ceiling plus calibrated opt-level=3 baseline_mean_ns * max_regression_ratio relative envelope.",
+  "_threshold": "Regression alert if observed mean exceeds p99_ns + threshold_pct OR exceeds baseline_mean_ns * max_regression_ratio (with bootstrap CI floor).",
+  "_updated": "2026-12-11",
   "_presenter_color_depth": "truecolor",
 
   "frame_render": {
@@ -97,15 +97,15 @@
   },
 
   "ansi_emit": {
-    "description": "ANSI emission (Presenter::present, 80x24 @ 5% change)",
-    "criterion_name": "present/truecolor/sparse_5pct/present/80x24",
+    "description": "Dense multi-style ANSI emission (Presenter::present, 80x24 @ 50% change)",
+    "criterion_name": "present/truecolor/heavy_50pct/present/80x24",
     "bench_file": "presenter_bench",
     "crate": "ftui-render",
     "slo_metric": "ansi_present_p99_us",
-    "p50_ns": 100000,
-    "p95_ns": 200000,
-    "p99_ns": 400000,
-    "p999_ns": 1000000,
+    "p50_ns": 150000,
+    "p95_ns": 300000,
+    "p99_ns": 600000,
+    "p999_ns": 1200000,
     "threshold_pct": 10
   },
 
@@ -237,12 +237,40 @@
     "criterion_name": "runtime/render_frame_headless_80x24/conformal_on",
     "bench_file": "render_frame_bench",
     "crate": "ftui-runtime",
+    "features": "render-thread",
     "slo_metric": "render_frame_p99_us",
     "p50_ns": 38000,
     "p95_ns": 55000,
     "p99_ns": 65000,
     "p999_ns": 100000,
     "threshold_pct": 10
+  },
+
+  "runtime_render_mode_b_80x24": {
+    "description": "Mode B RenderThreadPresenter frame enqueue/recycle at 80x24 @ 5% change (paired with Mode A in same invocation)",
+    "criterion_name": "runtime/render_mode_paired_80x24/mode_b_render_thread",
+    "bench_file": "render_frame_bench",
+    "crate": "ftui-runtime",
+    "features": "render-thread",
+    "slo_metric": "render_frame_p99_us",
+    "p50_ns": 40000,
+    "p95_ns": 80000,
+    "p99_ns": 150000,
+    "p999_ns": 300000,
+    "threshold_pct": 10
+  },
+
+  "widget_cached_hit_replay": {
+    "description": "CachedWidget steady-state hit replay (cells + hit grid + a11y + links) at 80x24 (paired with uncached Table)",
+    "criterion_name": "widget/cached_widget_80x24/cached_hit_replay",
+    "bench_file": "widget_bench",
+    "crate": "ftui-widgets",
+    "slo_metric": "widget_render_p99_us",
+    "p50_ns": 15000,
+    "p95_ns": 30000,
+    "p99_ns": 60000,
+    "p999_ns": 120000,
+    "threshold_pct": 15
   },
 
   "virtualized_scroll_to_100k": {
@@ -337,10 +365,20 @@
   },
 
   "bytes_emitted_sparse_5pct": {
-    "description": "ANSI bytes emitted on 80x24 @ 5% change (<= 8 * cells_changed + 64)",
+    "description": "ANSI bytes emitted on 80x24 @ 5% contiguous uniform runs (<= 8 * cells_changed + 64)",
     "kind": "bytes",
     "scene": "present/bytes/sparse_5pct/80x24",
     "budget_expr": "8*cells_changed+64",
+    "bench_file": "presenter_bench",
+    "crate": "ftui-render",
+    "slo_metric": "bytes_emitted"
+  },
+
+  "bytes_emitted_styled_sparse_5pct": {
+    "description": "ANSI bytes emitted on 80x24 @ 5% scattered 5-style TrueColor cells (same fixture as frame_render & present_80x24_sparse)",
+    "kind": "bytes",
+    "scene": "present/bytes/styled_sparse_5pct/80x24",
+    "budget_expr": "expected_max_bytes(cells_changed,runs)",
     "bench_file": "presenter_bench",
     "crate": "ftui-render",
     "slo_metric": "bytes_emitted"

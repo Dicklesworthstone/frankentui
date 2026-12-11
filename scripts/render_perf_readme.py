@@ -78,9 +78,16 @@ def render_readme_block(
     def budget_cell(cat: str) -> str:
         r = by_cat[cat]
         if "bytes" in r:
+            if cat == "bytes_emitted_styled_sparse_5pct":
+                return f"`{r['budget']} B` (`expected_max_bytes`)"
             return f"`{r['budget']} B` (`8*cells+64`)"
         if "allocs" in r:
             return f"`{r['budget']} allocs/frame`"
+        if "relative_limit_ns" in r and "baseline_mean_ns" in r:
+            return (
+                f"`<= {fmt_ns(r['relative_limit_ns'])}` "
+                f"(`{r['max_regression_ratio']:.2f}×` base; SLO `{fmt_ns(r['baseline_p99_ns'])}`)"
+            )
         return f"`{fmt_ns(r['baseline_p99_ns'])}` (+{r['effective_threshold_pct']}%)"
 
     ascii_arena = next(
@@ -103,44 +110,64 @@ def render_readme_block(
     total_rows = len(rows)
     lines = [
         "```bash",
-        f"# Run the full {total_rows}-threshold SLO + Criterion + byte-budget + allocation gate",
+        f"# Run the full {total_rows}-threshold two-tier SLO + calibrated opt-level=3 + byte-budget + allocation gate",
         "./scripts/perf_regression_gate.sh --quick --json",
         "python3 -B scripts/render_perf_readme.py --check",
         "",
-        "# Paired certified vs dirty vs full-scan diff benchmarks (120×40, opt-level = 3):",
-        "cargo bench -p ftui-render --bench diff_bench",
+        "# Paired incumbent benchmarks (same invocation, opt-level = 3):",
         "cargo bench -p ftui-render --bench diff_paths_paired",
-        "# diff_paths_paired (certified, spinner_tick 120x40)      p50: [69.4 ns]   throughput: [69.2 Gcells/s]",
-        "# diff_paths_paired (certified, overmarked_chrome 120x40) p50: [201.7 ns]  throughput: [23.8 Gcells/s]",
-        "# diff_paths_paired (certified, scattered_5pct 120x40)    p50: [950.8 ns]  throughput: [5.05 Gcells/s]",
-        "# diff/sparse_5pct/compute/120x40  (full scan)            p50: [2.24 µs]   throughput: [2.14 Gcells/s]",
-        "# diff/heavy_50pct/compute/120x40  (full scan)            p50: [3.32 µs]   throughput: [1.45 Gcells/s]",
-        "# diff/full_100pct/compute/120x40  (full scan)            p50: [5.29 µs]   throughput: [907 Mcells/s]",
+        "cargo bench -p ftui-runtime --bench render_frame_bench -- render_mode_paired_80x24",
+        "cargo bench -p ftui-widgets --bench widget_bench -- cached_widget_80x24",
         "```",
         "",
         "| Operation / Metric | Criterion / Scene ID | Observed (Mean, 95% CI) | Enforced Budget |",
         "|---|---|---|---|",
-        f"| Full frame pipeline (80×24 @ 5%) | `{by_cat['frame_render']['criterion_name']}` | {obs_cell('frame_render')} | {budget_cell('frame_render')} |",
+        f"| Full frame pipeline (80×24 @ 5% styled) | `{by_cat['frame_render']['criterion_name']}` | {obs_cell('frame_render')} | {budget_cell('frame_render')} |",
         f"| Diff compute (80×24 @ 5% full scan) | `{by_cat['diff_strategy']['criterion_name']}` | {obs_cell('diff_strategy')} | {budget_cell('diff_strategy')} |",
         f"| Diff compute (200×60 @ 5% dirty rows) | `{by_cat['diff_200x60_sparse']['criterion_name']}` | {obs_cell('diff_200x60_sparse')} | {budget_cell('diff_200x60_sparse')} |",
-        f"| Presenter ANSI emit (80×24 @ 5%) | `{by_cat['present_80x24_sparse']['criterion_name']}` | {obs_cell('present_80x24_sparse')} | {budget_cell('present_80x24_sparse')} |",
-        f"| Presenter ANSI emit (120×40 @ 5%) | `{by_cat['present_120x40_sparse']['criterion_name']}` | {obs_cell('present_120x40_sparse')} | {budget_cell('present_120x40_sparse')} |",
-        f"| Presenter ANSI emit (200×60 @ 5%) | `{by_cat['present_200x60_sparse']['criterion_name']}` | {obs_cell('present_200x60_sparse')} | {budget_cell('present_200x60_sparse')} |",
-        f"| ANSI bytes emitted (80×24 @ 5%, 96 cells) | `{by_cat['bytes_emitted_sparse_5pct']['criterion_name']}` | {obs_cell('bytes_emitted_sparse_5pct')} | {budget_cell('bytes_emitted_sparse_5pct')} |",
-        f"| Input parse + dispatch (per event) | `{by_cat['input_parse_dispatch_event']['criterion_name']}` | {obs_cell('input_parse_dispatch_event')} | {budget_cell('input_parse_dispatch_event')} |",
-        f"| Word wrap (200 lines @ 80 cols) | `{by_cat['wrap_200_lines']['criterion_name']}` | {obs_cell('wrap_200_lines')} | {budget_cell('wrap_200_lines')} |",
-        f"| Grapheme width lookup (S3-FIFO cached) | `{by_cat['text_width_non_ascii']['criterion_name']}` | {obs_cell('text_width_non_ascii')} | {budget_cell('text_width_non_ascii')} |",
-        f"| Flex layout solver (10 constraints) | `{by_cat['layout_computation']['criterion_name']}` | {obs_cell('layout_computation')} | {budget_cell('layout_computation')} |",
-        f"| Virtualized Fenwick scroll (100k items) | `{by_cat['virtualized_scroll_to_100k']['criterion_name']}` | {obs_cell('virtualized_scroll_to_100k')} | {budget_cell('virtualized_scroll_to_100k')} |",
-        f"| Command palette scan (1,000 items) | `{by_cat['palette_corpus_1000_scan']['criterion_name']}` | {obs_cell('palette_corpus_1000_scan')} | {budget_cell('palette_corpus_1000_scan')} |",
-        f"| Runtime first frame (`80×24` headless) | `{by_cat['runtime_first_frame']['criterion_name']}` | {obs_cell('runtime_first_frame')} | {budget_cell('runtime_first_frame')} |",
-        f"| Runtime `Cmd::msg` roundtrip | `{by_cat['runtime_command_roundtrip']['criterion_name']}` | {obs_cell('runtime_command_roundtrip')} | {budget_cell('runtime_command_roundtrip')} |",
-        f"| Runtime shutdown latency | `{by_cat['runtime_shutdown_latency']['criterion_name']}` | {obs_cell('runtime_shutdown_latency')} | {budget_cell('runtime_shutdown_latency')} |",
-        f"| Steady-state heap allocs (ASCII 80×24) | `{by_cat['frame_allocations_ascii_scene']['criterion_name']}` | `{ascii_arena['allocs_per_frame']} allocs` (`0 B`, down from `{ascii_heap['allocs_per_frame']}` / `{ascii_heap['bytes_per_frame']:,} B`) | {budget_cell('frame_allocations_ascii_scene')} |",
-        f"| Steady-state heap allocs (Unicode 80×24) | `{by_cat['frame_allocations_unicode_scene']['criterion_name']}` | `{uni_arena['allocs_per_frame']} allocs` (`{uni_arena['bytes_per_frame']} B`, down from `{uni_heap['allocs_per_frame']}` / `{uni_heap['bytes_per_frame']:,} B`) | {budget_cell('frame_allocations_unicode_scene')} |",
-        "",
-        f"Full {total_rows}-metric table, confidence intervals, byte-efficiency breakdown, and `FrameArena` allocation report: [`docs/perf/baseline_2026-10-19.md`](docs/perf/baseline_2026-10-19.md) (generated from [`docs/perf/regression_report_2026-10-19.jsonl`](docs/perf/regression_report_2026-10-19.jsonl)).",
+        f"| Presenter ANSI emit (80×24 @ 5% styled) | `{by_cat['present_80x24_sparse']['criterion_name']}` | {obs_cell('present_80x24_sparse')} | {budget_cell('present_80x24_sparse')} |",
+        f"| Presenter ANSI emit (80×24 @ 50% multi-style) | `{by_cat['ansi_emit']['criterion_name']}` | {obs_cell('ansi_emit')} | {budget_cell('ansi_emit')} |",
+        f"| Presenter ANSI emit (120×40 @ 5% styled) | `{by_cat['present_120x40_sparse']['criterion_name']}` | {obs_cell('present_120x40_sparse')} | {budget_cell('present_120x40_sparse')} |",
+        f"| Presenter ANSI emit (200×60 @ 5% styled) | `{by_cat['present_200x60_sparse']['criterion_name']}` | {obs_cell('present_200x60_sparse')} | {budget_cell('present_200x60_sparse')} |",
+        f"| ANSI bytes emitted (80×24 @ 5% contiguous runs) | `{by_cat['bytes_emitted_sparse_5pct']['criterion_name']}` | {obs_cell('bytes_emitted_sparse_5pct')} | {budget_cell('bytes_emitted_sparse_5pct')} |",
     ]
+    if "bytes_emitted_styled_sparse_5pct" in by_cat:
+        lines.append(
+            f"| ANSI bytes emitted (80×24 @ 5% scattered 5-style) | `{by_cat['bytes_emitted_styled_sparse_5pct']['criterion_name']}` | {obs_cell('bytes_emitted_styled_sparse_5pct')} | {budget_cell('bytes_emitted_styled_sparse_5pct')} |"
+        )
+    lines.extend(
+        [
+            f"| Input parse + dispatch (per event) | `{by_cat['input_parse_dispatch_event']['criterion_name']}` | {obs_cell('input_parse_dispatch_event')} | {budget_cell('input_parse_dispatch_event')} |",
+            f"| Word wrap (200 lines @ 80 cols) | `{by_cat['wrap_200_lines']['criterion_name']}` | {obs_cell('wrap_200_lines')} | {budget_cell('wrap_200_lines')} |",
+            f"| Grapheme width lookup (S3-FIFO cached) | `{by_cat['text_width_non_ascii']['criterion_name']}` | {obs_cell('text_width_non_ascii')} | {budget_cell('text_width_non_ascii')} |",
+            f"| Flex layout solver (10 constraints) | `{by_cat['layout_computation']['criterion_name']}` | {obs_cell('layout_computation')} | {budget_cell('layout_computation')} |",
+            f"| Virtualized FenwickTree64 scroll (100k items) | `{by_cat['virtualized_scroll_to_100k']['criterion_name']}` | {obs_cell('virtualized_scroll_to_100k')} | {budget_cell('virtualized_scroll_to_100k')} |",
+        ]
+    )
+    if "widget_cached_hit_replay" in by_cat:
+        lines.append(
+            f"| `CachedWidget` hit replay (cells+hit+a11y, 80×24) | `{by_cat['widget_cached_hit_replay']['criterion_name']}` | {obs_cell('widget_cached_hit_replay')} | {budget_cell('widget_cached_hit_replay')} |"
+        )
+    lines.extend(
+        [
+            f"| Command palette scan (1,000 items) | `{by_cat['palette_corpus_1000_scan']['criterion_name']}` | {obs_cell('palette_corpus_1000_scan')} | {budget_cell('palette_corpus_1000_scan')} |",
+            f"| Runtime first frame (`80×24` headless) | `{by_cat['runtime_first_frame']['criterion_name']}` | {obs_cell('runtime_first_frame')} | {budget_cell('runtime_first_frame')} |",
+        ]
+    )
+    if "runtime_render_mode_b_80x24" in by_cat:
+        lines.append(
+            f"| Runtime Mode B `RenderThreadPresenter` (`80×24` @ 5%) | `{by_cat['runtime_render_mode_b_80x24']['criterion_name']}` | {obs_cell('runtime_render_mode_b_80x24')} | {budget_cell('runtime_render_mode_b_80x24')} |"
+        )
+    lines.extend(
+        [
+            f"| Runtime `Cmd::msg` roundtrip | `{by_cat['runtime_command_roundtrip']['criterion_name']}` | {obs_cell('runtime_command_roundtrip')} | {budget_cell('runtime_command_roundtrip')} |",
+            f"| Runtime shutdown latency | `{by_cat['runtime_shutdown_latency']['criterion_name']}` | {obs_cell('runtime_shutdown_latency')} | {budget_cell('runtime_shutdown_latency')} |",
+            f"| Steady-state heap allocs (ASCII 80×24) | `{by_cat['frame_allocations_ascii_scene']['criterion_name']}` | `{ascii_arena['allocs_per_frame']} allocs` (`{ascii_arena['bytes_per_frame']:,} B`, down from `{ascii_heap['allocs_per_frame']}` / `{ascii_heap['bytes_per_frame']:,} B`) | {budget_cell('frame_allocations_ascii_scene')} |",
+            f"| Steady-state heap allocs (Unicode 80×24) | `{by_cat['frame_allocations_unicode_scene']['criterion_name']}` | `{uni_arena['allocs_per_frame']} allocs` (`{uni_arena['bytes_per_frame']:,} B`, down from `{uni_heap['allocs_per_frame']}` / `{uni_heap['bytes_per_frame']:,} B`) | {budget_cell('frame_allocations_unicode_scene')} |",
+            "",
+            f"Full {total_rows}-metric table, confidence intervals, byte-efficiency breakdown, and `FrameArena` allocation report: [`docs/perf/baseline_2026-10-19.md`](docs/perf/baseline_2026-10-19.md) (generated from [`docs/perf/regression_report_2026-10-19.jsonl`](docs/perf/regression_report_2026-10-19.jsonl)).",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -153,8 +180,18 @@ def render_baseline_md(
 ) -> str:
     total_rows = summary_ev.get("total", len(rows))
     passed_rows = summary_ev.get("passed", len(rows))
+    ts_str = str(start_ev.get("ts", "unknown"))
+    date_tag = ts_str[:10] if len(ts_str) >= 10 else "unknown"
+    platform = start_ev.get("platform", "unknown")
+    rustc_ver = start_ev.get("rustc_version", "unknown")
+    toolchain_pin = start_ev.get("toolchain_pin", "unknown")
+    git_sha = start_ev.get("git_sha", "unknown")
+    profile = start_ev.get(
+        "profile",
+        'Workspace release (opt-level = 3, lto = true, codegen-units = 1, panic = "abort")',
+    )
     lines = [
-        "# FrankenTUI Performance Baseline & SLO Gate Report (Refreshed 2026-11-27, opt-level = 3)",
+        f"# FrankenTUI Performance Baseline & SLO Gate Report (Refreshed {date_tag}, opt-level = 3)",
         "",
         "> Generated deterministically by `python3 -B scripts/render_perf_readme.py` from",
         "> [`docs/perf/regression_report_2026-10-19.jsonl`](regression_report_2026-10-19.jsonl),",
@@ -164,15 +201,16 @@ def render_baseline_md(
         "## Provenance & Measurement Environment",
         "",
         f"- **Run ID:** `{start_ev.get('run_id', 'unknown')}`",
-        f"- **Timestamp:** `{start_ev.get('ts', 'unknown')}`",
-        "- **Platform:** Linux `x86_64` (AMD EPYC-Genoa)",
-        "- **Toolchain:** `rustc 1.100.0-nightly (908501772 2026-08-30)` (`rust-toolchain.toml`: `nightly-2026-08-31`)",
-        "- **Profile:** Workspace `release` (`opt-level = 3`, `lto = true`, `codegen-units = 1`, `panic = \"abort\"`)",
+        f"- **Timestamp:** `{ts_str}`",
+        f"- **Git SHA:** `{git_sha}`",
+        f"- **Platform:** `{platform}`",
+        f"- **Toolchain:** `{rustc_ver}` (`rust-toolchain.toml`: `{toolchain_pin}`)",
+        f"- **Profile:** {profile}",
         f"- **Summary:** `total={total_rows} passed={passed_rows} failed={summary_ev.get('failed', 0)} skipped={summary_ev.get('skipped', 0)} incomplete={summary_ev.get('incomplete', 0)}`",
         "",
         f"## Enforced Baseline Thresholds ({passed_rows} / {total_rows} Passing)",
         "",
-        "| Category | Criterion / Scene ID | SLO Metric | Observed | 95% CI | Budget / Ceiling | Delta % | Status |",
+        "| Category | Criterion / Scene ID | SLO Metric | Observed | 95% CI | Budget / Envelope | Delta % | Status |",
         "|---|---|---|---|---|---|---|---|",
     ]
 
@@ -194,7 +232,14 @@ def render_baseline_md(
         else:
             obs = f"`{fmt_ns(r['observed_mean_ns'])}`"
             ci = f"`[{fmt_ns(r['ci_low_ns'])}, {fmt_ns(r['ci_high_ns'])}]`"
-            budget = f"`{fmt_ns(r['baseline_p99_ns'])}` (+{r['effective_threshold_pct']}%)"
+            if "relative_limit_ns" in r and "baseline_mean_ns" in r:
+                budget = (
+                    f"`<= {fmt_ns(r['relative_limit_ns'])}` "
+                    f"(`{r['max_regression_ratio']:.2f}×` of `{fmt_ns(r['baseline_mean_ns'])}`; "
+                    f"SLO `{fmt_ns(r['baseline_p99_ns'])}`)"
+                )
+            else:
+                budget = f"`{fmt_ns(r['baseline_p99_ns'])}` (+{r['effective_threshold_pct']}%)"
             delta = f"`{r['delta_pct']:.2f}%`"
         lines.append(
             f"| `{cat}` | `{crit}` | `{slo}` | {obs} | {ci} | {budget} | {delta} | **{status}** |"
@@ -205,9 +250,9 @@ def render_baseline_md(
             "",
             "## Presenter Byte-Efficiency Audit (`CountingWriter`)",
             "",
-            "Measured in `crates/ftui-render/benches/presenter_bench.rs` (`present_bytes` group) against the plan budget `bytes_emitted <= 8 * cells_changed + 64`:",
+            "Measured in `crates/ftui-render/benches/presenter_bench.rs` (`write_bytes_report`) on both contiguous sparse runs (`make_sparse_runs_pair`, plan budget `8 * cells_changed + 64`) and the scattered 5-style TrueColor fixture (`make_styled_pair`, same workload as `frame_render` and `present_80x24_sparse`, budget `expected_max_bytes(cells_changed, runs)`):",
             "",
-            "| Scene | Grid | Cells Changed | Change Runs | Bytes Emitted | Plan Budget (`8*cells+64`) | Bytes / Changed Cell | Within Budget |",
+            "| Scene | Grid | Cells Changed | Change Runs | Bytes Emitted | Budget | Bytes / Changed Cell | Within Budget |",
             "|---|---|---|---|---|---|---|---|",
         ]
     )
@@ -222,7 +267,7 @@ def render_baseline_md(
             "",
             "## Steady-State Frame Allocation Audit (`FrameArena` vs Heap)",
             "",
-            "Measured in `crates/ftui-render/benches/alloc_count_bench.rs` (`--features alloc-count`) using a custom `#[global_allocator]` counting wrapper after 5 warm-up frames:",
+            "Measured in `crates/ftui-render/benches/alloc_count_bench.rs` (`--features alloc-count`) using a custom `#[global_allocator]` counting wrapper after warm-up frames:",
             "",
             "| Scene | Mode | Heap Allocs / Frame | Heap Bytes / Frame | Arena Bump Bytes / Frame | Reduction |",
             "|---|---|---|---|---|---|",
@@ -251,10 +296,26 @@ def render_baseline_md(
     lines.extend(
         [
             "",
-            "### Residual Allocation Attribution (`unicode_dashboard_80x24`)",
+            "### Measured Allocation Summary (Generated from `alloc_report`)",
             "",
-            "- **`ascii_dashboard_80x24` (`arena: true`)**: **0 heap allocations / 0 bytes per frame** (down from 1,397 allocations / 142,688 bytes per frame without `FrameArena` — **100.0% elimination**).",
-            "- **`unicode_dashboard_80x24` (`arena: true`)**: **3 heap allocations / 42 bytes per frame** (down from 661 allocations / 79,962 bytes per frame without `FrameArena` — **99.5% reduction**). The 3 residual allocations (14 bytes each = 42 bytes total) originate in `GraphemePool::intern` when interning newly composed multi-codepoint graphemes into the pool's `String` slot storage.",
+        ]
+    )
+    for scene, modes in by_scene.items():
+        ar = modes[True]
+        hp = modes[False]
+        pct = (
+            100.0 * (1.0 - (ar["allocs_per_frame"] / hp["allocs_per_frame"]))
+            if hp["allocs_per_frame"] > 0
+            else 100.0
+        )
+        lines.append(
+            f"- **`{scene}` (`arena: true`)**: **{ar['allocs_per_frame']} heap allocs / {ar['bytes_per_frame']:,} bytes per frame** "
+            f"(down from {hp['allocs_per_frame']:,} allocs / {hp['bytes_per_frame']:,} bytes without `FrameArena` — **{pct:.1f}% reduction**, "
+            f"using {ar['arena_bytes']:,} B bump arena)."
+        )
+
+    lines.extend(
+        [
             "",
             "## Reproduction Commands",
             "",

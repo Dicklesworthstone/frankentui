@@ -5,6 +5,7 @@
 use criterion::{
     BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
+use ftui_a11y::tree::A11yTreeBuilder;
 use ftui_core::geometry::{Rect, Size};
 use ftui_layout::Constraint;
 use ftui_render::cell::PackedRgba;
@@ -18,6 +19,7 @@ use ftui_widgets::StatefulWidget;
 use ftui_widgets::Widget;
 use ftui_widgets::block::Block;
 use ftui_widgets::borders::Borders;
+use ftui_widgets::cached::{CachedWidget, CachedWidgetState};
 use ftui_widgets::command_palette::{BayesianScorer, IncrementalScorer};
 use ftui_widgets::log_ring::LogRing;
 use ftui_widgets::log_viewer::{LogViewer, LogViewerState};
@@ -681,6 +683,69 @@ fn bench_scorer_incremental_corpus_sizes(c: &mut Criterion) {
     group.finish();
 }
 
+/// Paired uncached vs `CachedWidget` hit-path replay (replaying cells, hit grid,
+/// accessibility nodes, and hyperlink registry) in the same invocation.
+fn bench_cached_widget_replay(c: &mut Criterion) {
+    let mut group = c.benchmark_group("widget/cached_widget_80x24");
+    let area = Rect::new(0, 0, 80, 24);
+    let widths = [
+        Constraint::Fixed(18),
+        Constraint::Fixed(24),
+        Constraint::Min(20),
+    ];
+    let rows: Vec<Row> = (0..18usize)
+        .map(|i| {
+            Row::new([
+                format!("service-{i:02}"),
+                if i % 2 == 0 { "healthy" } else { "degraded" }.to_string(),
+                format!("p99={}us qps={}", 120 + i * 17, 1000 + i * 31),
+            ])
+        })
+        .collect();
+    let table = Table::new(rows, widths)
+        .header(Row::new(["Service", "Status", "Metrics"]).style(Style::new().bold()))
+        .block(Block::bordered().title("Cached Service Table"));
+
+    group.bench_function("uncached_table_a11y", |b| {
+        let mut pool = GraphemePool::new();
+        b.iter(|| {
+            let mut builder = A11yTreeBuilder::new();
+            let mut frame = Frame::new(80, 24, &mut pool);
+            frame.enable_hit_testing();
+            frame.set_a11y(&mut builder);
+            Widget::render(&table, area, &mut frame);
+            frame.finish_a11y();
+            black_box(builder.len());
+        });
+    });
+
+    let cached = CachedWidget::with_key(table, |_| 42u64);
+    group.bench_function("cached_hit_replay", |b| {
+        let mut state = CachedWidgetState::new();
+        let mut pool = GraphemePool::new();
+        // Warm cache once (miss -> populate cells + hit grid + a11y + links).
+        {
+            let mut builder = A11yTreeBuilder::new();
+            let mut frame = Frame::new(80, 24, &mut pool);
+            frame.enable_hit_testing();
+            frame.set_a11y(&mut builder);
+            StatefulWidget::render(&cached, area, &mut frame, &mut state);
+            frame.finish_a11y();
+        }
+        b.iter(|| {
+            let mut builder = A11yTreeBuilder::new();
+            let mut frame = Frame::new(80, 24, &mut pool);
+            frame.enable_hit_testing();
+            frame.set_a11y(&mut builder);
+            StatefulWidget::render(&cached, area, &mut frame, &mut state);
+            frame.finish_a11y();
+            black_box(builder.len());
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_block_render,
@@ -688,6 +753,7 @@ criterion_group!(
     bench_paragraph_wrapped,
     bench_paragraph_cache,
     bench_table_render,
+    bench_cached_widget_replay,
     bench_log_ring_push,
     bench_log_ring_push_at_capacity,
     bench_virtualized_scroll,

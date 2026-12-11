@@ -210,7 +210,6 @@ fn render_dashboard_frame(
     curr_buffer: &mut Option<Buffer>,
     diff: &mut BufferDiff,
     presenter: &mut Presenter<Vec<u8>>,
-    is_unicode: bool,
 ) {
     let mut buf = curr_buffer.take().expect("curr_buffer present");
     buf.clear();
@@ -235,13 +234,6 @@ fn render_dashboard_frame(
     StatefulWidget::render(&scene.table, chunks[1], &mut frame, table_state);
     Widget::render(&scene.status, chunks[2], &mut frame);
 
-    if is_unicode && !warmup {
-        // Explicit per-frame unicode status formatting on the heap to model
-        // dynamic multi-codepoint grapheme cluster assembly.
-        let badge = format!("🙂 frame-status-{}", chunks.len());
-        black_box(badge);
-    }
-
     let rendered = frame.buffer;
     diff.compute_dirty_into(prev_buffer, &rendered);
     presenter.writer_mut().clear();
@@ -259,7 +251,6 @@ fn measure_empty_baseline_frame() -> usize {
 }
 
 fn measure_scene(scene_name: &str, scene: &DashboardScene, use_arena: bool) -> AllocReportEntry {
-    let is_unicode = scene_name.starts_with("unicode");
     let caps = TerminalCapabilities::builder()
         .color_depth(ColorDepth::TrueColor)
         .build();
@@ -293,7 +284,6 @@ fn measure_scene(scene_name: &str, scene: &DashboardScene, use_arena: bool) -> A
         &mut curr_buffer,
         &mut diff,
         &mut presenter,
-        is_unicode,
     );
     std::mem::swap(&mut prev_buffer, curr_buffer.as_mut().unwrap());
     if use_arena {
@@ -312,7 +302,6 @@ fn measure_scene(scene_name: &str, scene: &DashboardScene, use_arena: bool) -> A
         &mut curr_buffer,
         &mut diff,
         &mut presenter,
-        is_unicode,
     );
     std::mem::swap(&mut prev_buffer, curr_buffer.as_mut().unwrap());
     if use_arena {
@@ -330,7 +319,6 @@ fn measure_scene(scene_name: &str, scene: &DashboardScene, use_arena: bool) -> A
             &mut curr_buffer,
             &mut diff,
             &mut presenter,
-            is_unicode,
         );
     });
 
@@ -351,15 +339,9 @@ fn measure_scene(scene_name: &str, scene: &DashboardScene, use_arena: bool) -> A
         bytes_per_frame: delta.bytes_allocated,
         arena_bytes,
     };
-    eprintln!(
-        r#"{{"scene":"{}","arena":{},"allocs_per_frame":{},"raw_allocs_per_frame":{},"bytes_per_frame":{},"arena_bytes":{}}}"#,
-        entry.scene,
-        entry.arena,
-        entry.allocs_per_frame,
-        entry.raw_allocs_per_frame,
-        entry.bytes_per_frame,
-        entry.arena_bytes
-    );
+    if let Ok(line) = serde_json::to_string(&entry) {
+        eprintln!("ALLOC_REPORT_ENTRY:{line}");
+    }
     entry
 }
 
@@ -444,7 +426,6 @@ fn bench_alloc_scenes(c: &mut Criterion) {
                 &mut curr_buffer,
                 &mut diff,
                 &mut presenter,
-                false,
             );
             black_box(presenter.writer_mut().len())
         });
@@ -473,7 +454,6 @@ fn bench_alloc_scenes(c: &mut Criterion) {
                 &mut curr_buffer,
                 &mut diff,
                 &mut presenter,
-                true,
             );
             black_box(presenter.writer_mut().len())
         });

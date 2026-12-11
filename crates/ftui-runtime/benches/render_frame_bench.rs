@@ -2,7 +2,7 @@
 //! frame-time risk gating off vs. on (default).
 //!
 //! Run with:
-//! `cargo bench -p ftui-runtime --bench render_frame_bench`
+//! `cargo bench -p ftui-runtime --features render-thread --bench render_frame_bench`
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use ftui_backend::BackendFeatures;
@@ -10,6 +10,8 @@ use ftui_core::event::Event;
 use ftui_core::terminal_capabilities::TerminalCapabilities;
 use ftui_render::cell::Cell;
 use ftui_render::frame::Frame;
+#[cfg(feature = "render-thread")]
+use ftui_runtime::RenderThreadPresenter;
 use ftui_runtime::{
     Cmd, HeadlessEventSource, Model, Program, ProgramConfig, TerminalPresenter, TerminalWriter,
 };
@@ -101,6 +103,39 @@ fn build_headless_80x24(
     program
 }
 
+#[cfg(feature = "render-thread")]
+fn build_headless_mode_b_80x24(
+    config: ProgramConfig,
+) -> Program<BenchModel, HeadlessEventSource, RenderThreadPresenter> {
+    let config = config
+        .with_forced_size(80, 24)
+        .with_signal_interception(false);
+    let writer = TerminalWriter::with_diff_config(
+        SinkWriter(0),
+        config.screen_mode,
+        config.ui_anchor,
+        TerminalCapabilities::basic(),
+        config.diff_config.clone(),
+    );
+    let presenter = RenderThreadPresenter::start(writer).expect("start RenderThreadPresenter");
+    let events = HeadlessEventSource::new(80, 24, BackendFeatures::default());
+    let mut program = Program::with_event_source(
+        BenchModel {
+            tick: StdCell::new(0),
+        },
+        events,
+        BackendFeatures::default(),
+        presenter,
+        config,
+    )
+    .expect("construct headless Mode B benchmark program");
+
+    for _ in 0..300 {
+        program.step_headless_frame().expect("warmup Mode B frame");
+    }
+    program
+}
+
 fn bench_render_frame_headless_80x24(c: &mut Criterion) {
     let mut group = c.benchmark_group("runtime/render_frame_headless_80x24");
 
@@ -123,5 +158,35 @@ fn bench_render_frame_headless_80x24(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_render_frame_headless_80x24);
+/// Paired Mode A (synchronous `TerminalPresenter`) vs Mode B
+/// (`RenderThreadPresenter` frame enqueue + recycled buffer pool) benchmark in
+/// the same invocation on the identical 80x24 @ 5% change workload.
+fn bench_render_mode_paired_80x24(c: &mut Criterion) {
+    let mut group = c.benchmark_group("runtime/render_mode_paired_80x24");
+
+    group.bench_function("mode_a_sync", |b| {
+        let mut program = build_headless_80x24(ProgramConfig::fullscreen());
+        b.iter(|| {
+            program.step_headless_frame().expect("mode_a step");
+            black_box(())
+        });
+    });
+
+    #[cfg(feature = "render-thread")]
+    group.bench_function("mode_b_render_thread", |b| {
+        let mut program = build_headless_mode_b_80x24(ProgramConfig::fullscreen());
+        b.iter(|| {
+            program.step_headless_frame().expect("mode_b step");
+            black_box(())
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_render_frame_headless_80x24,
+    bench_render_mode_paired_80x24
+);
 criterion_main!(benches);

@@ -236,7 +236,7 @@ fn report_output_dir() -> PathBuf {
 
 fn write_bytes_report() {
     let caps = benchmark_capabilities();
-    let mut entries = Vec::with_capacity(3);
+    let mut entries = Vec::with_capacity(4);
 
     for (w, h) in [(80, 24), (120, 40), (200, 60)] {
         let (old, new) = make_sparse_runs_pair(w, h, 5);
@@ -269,10 +269,7 @@ fn write_bytes_report() {
         );
 
         let scene = format!("present/bytes/sparse_5pct/{w}x{h}");
-        eprintln!(
-            r#"{{"bench":"presenter_bench","id":"{scene}","cells_changed":{cells_changed},"runs":{runs},"bytes":{bytes},"budget":{budget},"within_budget":{within_budget}}}"#
-        );
-        entries.push(BytesReportEntry {
+        let entry = BytesReportEntry {
             scene,
             cols: w,
             rows: h,
@@ -283,7 +280,59 @@ fn write_bytes_report() {
             expected_max_bytes: max_bytes,
             within_budget,
             within_expected_max_bytes: within_expected,
-        });
+        };
+        if let Ok(line) = serde_json::to_string(&entry) {
+            eprintln!("BYTES_REPORT_ENTRY:{line}");
+        }
+        entries.push(entry);
+    }
+
+    // Paired scattered multi-style 5% fixture (exact same `make_styled_pair(80, 24, 5)`
+    // used by `pipeline/truecolor/diff_and_present/full/80x24@5%` and
+    // `present/truecolor/sparse_5pct/present/80x24`) so latency and emitted bytes
+    // are always paired on the exact same workload.
+    {
+        let (w, h) = (80u16, 24u16);
+        let (old, new) = make_styled_pair(w, h, 5);
+        let diff = BufferDiff::compute(&old, &new);
+        let runs = diff.runs().len();
+        let cells_changed = diff.len();
+
+        let mut raw_buf = Vec::with_capacity(16384);
+        let mut counting = CountingWriter::new(&mut raw_buf);
+        let collector = StatsCollector::start(cells_changed, runs);
+        {
+            let mut presenter = Presenter::new(&mut counting, caps);
+            presenter
+                .present(&new, &diff)
+                .expect("present styled sparse 5% frame through CountingWriter");
+        }
+        let bytes = counting.bytes_written();
+        let stats = collector.finish(bytes);
+        let max_bytes = expected_max_bytes(cells_changed, runs);
+        let within_expected = stats.within_budget();
+        assert!(
+            within_expected,
+            "PresentStats::within_budget failed for styled 80x24@5%: bytes={bytes} > expected_max={max_bytes}"
+        );
+
+        let scene = "present/bytes/styled_sparse_5pct/80x24".to_string();
+        let entry = BytesReportEntry {
+            scene,
+            cols: w,
+            rows: h,
+            cells_changed,
+            runs,
+            bytes,
+            budget: max_bytes,
+            expected_max_bytes: max_bytes,
+            within_budget: within_expected,
+            within_expected_max_bytes: within_expected,
+        };
+        if let Ok(line) = serde_json::to_string(&entry) {
+            eprintln!("BYTES_REPORT_ENTRY:{line}");
+        }
+        entries.push(entry);
     }
 
     let out_dir = report_output_dir();

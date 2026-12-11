@@ -247,6 +247,52 @@ JSON
 printf 'metrics:\n' > "${pending_dir}/slo.yaml"
 expect "pending_bead_skips_cleanly" "$EXIT_OK" "$pending_dir"
 
+# 14. Two-tier relative envelope passes when within baseline_mean_ns * max_regression_ratio.
+rel_pass_dir="${RUN_ROOT}/relative_envelope_pass"
+mkdir -p "${rel_pass_dir}/results"
+cat > "${rel_pass_dir}/baseline.json" <<JSON
+{
+  "rel_row": {
+    "description": "calibrated opt-level=3 relative fixture",
+    "criterion_name": "fixture/group/compute/80x24",
+    "bench_file": "fixture_bench",
+    "crate": "ftui-render",
+    "slo_metric": "fixture_metric",
+    "p50_ns": 500000,
+    "p95_ns": 1000000,
+    "p99_ns": 2000000,
+    "p999_ns": 5000000,
+    "baseline_mean_ns": 8000,
+    "max_regression_ratio": 1.5,
+    "threshold_pct": 10
+  }
+}
+JSON
+cat > "${rel_pass_dir}/slo.yaml" <<YAML
+metrics:
+  fixture_metric:
+    metric_type: latency
+    max_value: 2000.0
+    max_ratio: 1.30
+    safe_mode_trigger: false
+YAML
+{
+    printf 'fixture/group/compute/80x24\n'
+    printf '                        time:   [9800 ns 10000 ns 10200 ns]\n'
+} > "${rel_pass_dir}/results/fixture_bench.txt"
+expect "relative_envelope_pass" "$EXIT_OK" "$rel_pass_dir"
+
+# 15. Two-tier relative envelope catches 2x slowdown (16000 > 8000*1.5) even when 125x below p99_ns=2000000.
+rel_fail_dir="${RUN_ROOT}/relative_envelope_fail_2x"
+mkdir -p "${rel_fail_dir}/results"
+cp "${rel_pass_dir}/baseline.json" "${rel_fail_dir}/baseline.json"
+cp "${rel_pass_dir}/slo.yaml" "${rel_fail_dir}/slo.yaml"
+{
+    printf 'fixture/group/compute/80x24\n'
+    printf '                        time:   [15500 ns 16000 ns 16500 ns]\n'
+} > "${rel_fail_dir}/results/fixture_bench.txt"
+expect "relative_envelope_fail_2x" "$EXIT_REGRESSION" "$rel_fail_dir"
+
 echo
 printf '{"kind":"summary","tool":"check_perf_gate_decisions_e2e","passed":%d,"failed":%d,"run_root":"%s"}\n' \
     "$PASSED" "$FAILED" "$RUN_ROOT"

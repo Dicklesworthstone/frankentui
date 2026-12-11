@@ -173,6 +173,8 @@ try:
         if not text:
             continue
         if pending:
+            if text.startswith("Benchmarking ") or text.startswith("Gnuplot "):
+                continue
             if not line[:1].isspace() or not text.startswith("time:"):
                 raise ValueError("header has no adjacent timing record")
             records.append(text)
@@ -233,7 +235,7 @@ run_benchmarks() {
         criterion_args=(-- --noplot --warm-up-time 0.5 --measurement-time 1 --sample-size 20)
     fi
 
-    while IFS=: read -r pkg bench features; do
+    while IFS=: read -u 3 -r pkg bench features; do
         [[ -n "$pkg" && -n "$bench" ]] || continue
         log "  ${BOLD}${pkg}/${bench}${features:+ (features: ${features})}${NC} ..."
 
@@ -272,11 +274,44 @@ PY
         fi
 
         if ! FTUI_PERF_REPORT_DIR="$RESULTS_DIR" "${CARGO[@]}" bench -p "$pkg" --bench "$bench" "${feature_args[@]}" "${bench_criterion_args[@]}" \
-                2>"$stderr_file" | tee "$output_file"; then
+                </dev/null 2>"$stderr_file" | tee "$output_file"; then
             log "${RED}  FAILED:${NC} ${pkg}/${bench}"
             log "  See: ${stderr_file}"
             tail -n 20 "$stderr_file" 2>/dev/null || true
             return 1
+        fi
+
+        # When cargo offloads through RCH, Criterion stdout and report markers
+        # stream via stderr while local $output_file stays empty; extract them
+        # cleanly so local parsing and --check-only see exact fresh measurements.
+        if [[ ! -s "$output_file" ]] && [[ -s "$stderr_file" ]]; then
+            cp "$stderr_file" "$output_file"
+        fi
+        if [[ "$bench" == "presenter_bench" ]] && grep -q '^BYTES_REPORT_ENTRY:' "$stderr_file" 2>/dev/null; then
+            python3 - "$stderr_file" "${RESULTS_DIR}/bytes_report.json" <<'PY'
+import json, pathlib, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+entries = [
+    json.loads(line.split("BYTES_REPORT_ENTRY:", 1)[1])
+    for line in src.read_text(encoding="utf-8", errors="replace").splitlines()
+    if line.startswith("BYTES_REPORT_ENTRY:")
+]
+if entries:
+    dst.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
+PY
+        fi
+        if [[ "$bench" == "alloc_count_bench" ]] && grep -q '^ALLOC_REPORT_ENTRY:' "$stderr_file" 2>/dev/null; then
+            python3 - "$stderr_file" "${RESULTS_DIR}/alloc_report.json" <<'PY'
+import json, pathlib, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+entries = [
+    json.loads(line.split("ALLOC_REPORT_ENTRY:", 1)[1])
+    for line in src.read_text(encoding="utf-8", errors="replace").splitlines()
+    if line.startswith("ALLOC_REPORT_ENTRY:")
+]
+if entries:
+    dst.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
+PY
         fi
 
         # Optional flamegraph generation.
@@ -284,12 +319,12 @@ PY
             log "  Generating flamegraph for ${bench}..."
             if ! "${CARGO[@]}" flamegraph --bench "$bench" -p "$pkg" "${feature_args[@]}" \
                 -o "${RESULTS_DIR}/${bench}.svg" -- --bench \
-                2>"${RESULTS_DIR}/${bench}.flamegraph.stderr.txt"; then
+                </dev/null 2>"${RESULTS_DIR}/${bench}.flamegraph.stderr.txt"; then
                 echo "ERROR: flamegraph failed; stderr retained at ${RESULTS_DIR}/${bench}.flamegraph.stderr.txt" >&2
                 return 1
             fi
         fi
-    done <<< "$targets"
+    done 3<<< "$targets"
 }
 
 # =============================================================================
@@ -348,7 +383,9 @@ PY
                     (.value.p99_ns | type == "number") and
                     .value.p99_ns > 0 and .value.p99_ns <= 9007199254740991 and
                     (.value.threshold_pct == null or (.value.threshold_pct | type == "number")) and
-                    (.value.threshold_pct // 0) >= 0 and (.value.threshold_pct // 0) <= 100
+                    (.value.threshold_pct // 0) >= 0 and (.value.threshold_pct // 0) <= 100 and
+                    (.value.baseline_mean_ns == null or ((.value.baseline_mean_ns | type == "number") and .value.baseline_mean_ns > 0 and .value.baseline_mean_ns <= 9007199254740991)) and
+                    (.value.max_regression_ratio == null or ((.value.max_regression_ratio | type == "number") and .value.max_regression_ratio > 1 and .value.max_regression_ratio <= 10))
                 ) or
                 (
                     .value.kind == "bytes" and
@@ -384,10 +421,20 @@ PY
     local total=0
     local incomplete=0
 
+    # Capture host, toolchain, and git provenance dynamically for downstream report generators.
+    local host_arch cpu_model platform_desc rustc_ver toolchain_pin git_sha profile_desc
+    host_arch=$(uname -m 2>/dev/null || echo "unknown")
+    cpu_model=$(awk -F: '/^model name[[:space:]]*:/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' /proc/cpuinfo 2>/dev/null || echo "unknown")
+    platform_desc="$(uname -s 2>/dev/null || echo Linux) ${host_arch} (${cpu_model})"
+    rustc_ver=$(rustc --version 2>/dev/null || echo "unknown")
+    toolchain_pin=$(awk -F'"' '/channel[[:space:]]*=/ { print $2; exit }' "${PROJECT_ROOT}/rust-toolchain.toml" 2>/dev/null || echo "unknown")
+    git_sha=$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+    profile_desc='Workspace release (opt-level = 3, lto = true, codegen-units = 1, panic = "abort")'
+
     # Initialize JSONL report.
     if [[ "$JSON_OUTPUT" == "true" ]]; then
         : > "$REPORT_FILE"
-        echo "{\"run_id\":\"$RUN_ID\",\"ts\":\"$(date -Iseconds)\",\"event\":\"start\",\"baseline_file\":\"$(json_escape "$BASELINE_FILE")\",\"slo_file\":\"$(json_escape "$SLO_FILE")\",\"slo_threshold_pct\":$slo_threshold_json}" >> "$REPORT_FILE"
+        echo "{\"run_id\":\"$RUN_ID\",\"ts\":\"$(date -Iseconds)\",\"event\":\"start\",\"baseline_file\":\"$(json_escape "$BASELINE_FILE")\",\"slo_file\":\"$(json_escape "$SLO_FILE")\",\"slo_threshold_pct\":$slo_threshold_json,\"platform\":\"$(json_escape "$platform_desc")\",\"rustc_version\":\"$(json_escape "$rustc_ver")\",\"toolchain_pin\":\"$(json_escape "$toolchain_pin")\",\"git_sha\":\"$(json_escape "$git_sha")\",\"profile\":\"$(json_escape "$profile_desc")\"}" >> "$REPORT_FILE"
     fi
 
     # Table header.
@@ -409,7 +456,7 @@ PY
     while IFS= read -r key; do
         ((total++))
 
-        local kind pending_bead criterion_name bench_file p99_ns threshold_pct description slo_metric
+        local kind pending_bead criterion_name bench_file p99_ns threshold_pct description slo_metric baseline_mean_ns max_regression_ratio
         kind=$(jq -r --arg key "$key" '.[$key].kind // "criterion"' "$BASELINE_FILE")
         pending_bead=$(jq -r --arg key "$key" '.[$key]._pending // ""' "$BASELINE_FILE")
         criterion_name=$(jq -r --arg key "$key" '.[$key].criterion_name // ""' "$BASELINE_FILE")
@@ -418,6 +465,8 @@ PY
         threshold_pct=$(jq -r --arg key "$key" '.[$key].threshold_pct // 0' "$BASELINE_FILE")
         description=$(jq -r --arg key "$key" '.[$key].description // ""' "$BASELINE_FILE")
         slo_metric=$(jq -r --arg key "$key" '.[$key].slo_metric // ""' "$BASELINE_FILE")
+        baseline_mean_ns=$(jq -r --arg key "$key" '.[$key].baseline_mean_ns // 0' "$BASELINE_FILE")
+        max_regression_ratio=$(jq -r --arg key "$key" '.[$key].max_regression_ratio // 0' "$BASELINE_FILE")
 
         if [[ -n "$pending_bead" ]]; then
             printf "%-25s %-40s %12s %12s %8s %8s ${YELLOW}%10s${NC}\n" \
@@ -588,20 +637,48 @@ PY
         fi
         read -r mean_ns ci_low_ns ci_high_ns <<< "$stats"
 
-        # Compare the observed central estimate without rounding away sub-ns
-        # regressions. The configured field name does not make this a tail SLO.
-        local comparison max_allowed_ns delta_pct status status_color
-        if ! comparison=$(awk -v actual="$mean_ns" -v budget="$p99_ns" -v tolerance="$effective_threshold_pct" '
+        # Two-tier statistical regression comparison (bd-hv1k5.7):
+        #   Tier 1: Absolute SLO ceiling (p99_ns * (1 + effective_threshold_pct / 100))
+        #   Tier 2: Calibrated opt-level=3 relative envelope (baseline_mean_ns * max_regression_ratio),
+        #           requiring both observed mean > rel_limit and bootstrap 95% CI lower bound
+        #           above baseline_mean_ns * (1 + (max_regression_ratio - 1) * 0.5) so real
+        #           40-50%+ regressions fail immediately without hiding behind 100x-7800x SLO slack.
+        local comparison max_allowed_ns delta_pct status fail_reason rel_limit_ns rel_ratio status_color
+        if ! comparison=$(awk \
+            -v actual="$mean_ns" \
+            -v ci_low="$ci_low_ns" \
+            -v budget="$p99_ns" \
+            -v tolerance="$effective_threshold_pct" \
+            -v base_mean="$baseline_mean_ns" \
+            -v max_ratio="$max_regression_ratio" '
             BEGIN {
-                limit = budget * (1 + tolerance / 100)
-                status = actual > limit ? "REGRESS" : actual > budget ? "WARN" : "PASS"
-                printf "%s %.17g %.17g\n", status, limit, (actual - budget) * 100 / budget
+                slo_limit = budget * (1 + tolerance / 100)
+                has_rel = (base_mean > 0 && max_ratio > 1)
+                rel_limit = has_rel ? base_mean * max_ratio : 0
+                ci_floor = has_rel ? base_mean * (1 + (max_ratio - 1) * 0.5) : 0
+                rel_ratio = has_rel ? (actual / base_mean) : 0
+                effective_limit = (has_rel && rel_limit < slo_limit) ? rel_limit : slo_limit
+                reason = "ok"
+                if (actual > slo_limit) {
+                    status = "REGRESS"
+                    reason = "exceeded_threshold"
+                } else if (has_rel && actual > rel_limit && ci_low > ci_floor) {
+                    status = "REGRESS"
+                    reason = "exceeded_relative_baseline"
+                } else if (actual > budget || (has_rel && actual > rel_limit)) {
+                    status = "WARN"
+                    reason = "warn"
+                } else {
+                    status = "PASS"
+                }
+                delta = has_rel ? (actual - base_mean) * 100 / base_mean : (actual - budget) * 100 / budget
+                printf "%s %s %.17g %.17g %.17g %.17g\n", status, reason, effective_limit, delta, rel_limit, rel_ratio
             }
         '); then
             echo "ERROR: regression comparison failed for $key" >&2
             return 3
         fi
-        read -r status max_allowed_ns delta_pct <<< "$comparison"
+        read -r status fail_reason max_allowed_ns delta_pct rel_limit_ns rel_ratio <<< "$comparison"
 
         if [[ "$status" == "REGRESS" ]]; then
             status_color="$RED"
@@ -618,26 +695,32 @@ PY
             return 3
         fi
 
+        local display_ceiling
+        display_ceiling=$(format_ns "$max_allowed_ns")
         printf "%-25s %-40s %12s %12s %8s %8s ${status_color}%10s${NC}\n" \
             "$key" "$criterion_name" \
-            "$(format_ns "$mean_ns")" "$(format_ns "$p99_ns")" \
+            "$(format_ns "$mean_ns")" "$display_ceiling" \
             "${delta_pct}%" "${effective_threshold_pct}%" "$status"
 
         if [[ "$JSON_OUTPUT" == "true" ]]; then
             local json_status="pass"
             local json_reason_field=""
+            local json_rel_fields=""
             if [[ "$status" == "REGRESS" ]]; then
                 json_status="fail"
-                json_reason_field=",\"reason\":\"exceeded_threshold\""
+                json_reason_field=",\"reason\":\"${fail_reason}\""
             elif [[ "$status" == "WARN" ]]; then
                 json_status="warn"
             fi
-            echo "{\"run_id\":\"$RUN_ID\",\"ts\":\"$(date -Iseconds)\",\"event\":\"row\",\"category\":\"$key\",\"criterion_name\":\"$criterion_name\",\"slo_metric\":\"$(json_escape "$slo_metric")\",\"status\":\"$json_status\"$json_reason_field,\"observed_ns\":$mean_ns,\"observed_mean_ns\":$mean_ns,\"ci_low_ns\":$ci_low_ns,\"ci_high_ns\":$ci_high_ns,\"p99_baseline_ns\":$p99_ns,\"baseline_p99_ns\":$p99_ns,\"max_allowed_ns\":$max_allowed_ns,\"delta_pct\":$delta_pct,\"threshold_pct\":$threshold_pct,\"effective_threshold_pct\":$effective_threshold_pct,\"slo_threshold_pct\":$slo_threshold_json,\"description\":\"$(json_escape "$description")\"}" >> "$REPORT_FILE"
+            if awk -v b="$baseline_mean_ns" -v r="$max_regression_ratio" 'BEGIN { exit !(b > 0 && r > 1) }'; then
+                json_rel_fields=",\"baseline_mean_ns\":$baseline_mean_ns,\"max_regression_ratio\":$max_regression_ratio,\"relative_limit_ns\":$rel_limit_ns,\"relative_ratio\":$rel_ratio"
+            fi
+            echo "{\"run_id\":\"$RUN_ID\",\"ts\":\"$(date -Iseconds)\",\"event\":\"row\",\"category\":\"$key\",\"criterion_name\":\"$criterion_name\",\"slo_metric\":\"$(json_escape "$slo_metric")\",\"status\":\"$json_status\"$json_reason_field,\"observed_ns\":$mean_ns,\"observed_mean_ns\":$mean_ns,\"ci_low_ns\":$ci_low_ns,\"ci_high_ns\":$ci_high_ns,\"p99_baseline_ns\":$p99_ns,\"baseline_p99_ns\":$p99_ns$json_rel_fields,\"max_allowed_ns\":$max_allowed_ns,\"delta_pct\":$delta_pct,\"threshold_pct\":$threshold_pct,\"effective_threshold_pct\":$effective_threshold_pct,\"slo_threshold_pct\":$slo_threshold_json,\"description\":\"$(json_escape "$description")\"}" >> "$REPORT_FILE"
         fi
 
         # Log WARN for regression (per bead spec).
         if [[ "$status" == "REGRESS" ]]; then
-            log "  ${RED}WARN:${NC} Regression detected in ${key}: observed $(format_ns "$mean_ns") exceeds p99 $(format_ns "$p99_ns") + ${effective_threshold_pct}% tolerance (SLO metric: ${slo_metric})"
+            log "  ${RED}WARN:${NC} Regression detected in ${key} (${fail_reason}): observed $(format_ns "$mean_ns") exceeds limit $(format_ns "$max_allowed_ns") (SLO p99 ceiling $(format_ns "$p99_ns"), metric: ${slo_metric})"
         fi
     done <<< "$keys"
 

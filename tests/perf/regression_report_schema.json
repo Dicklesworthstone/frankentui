@@ -24,7 +24,12 @@
         "slo_threshold_pct": [
           "number",
           "null"
-        ]
+        ],
+        "platform": "string",
+        "rustc_version": "string",
+        "toolchain_pin": "string",
+        "git_sha": "string",
+        "profile": "string"
       }
     },
     "row": {
@@ -50,6 +55,10 @@
         "ci_high_ns": "number",
         "p99_baseline_ns": "number",
         "baseline_p99_ns": "number",
+        "baseline_mean_ns": "number",
+        "max_regression_ratio": "number",
+        "relative_limit_ns": "number",
+        "relative_ratio": "number",
         "max_allowed_ns": "number",
         "delta_pct": "number",
         "threshold_pct": "number",
@@ -86,7 +95,12 @@
         "slo_threshold_pct": [
           "number",
           "null"
-        ]
+        ],
+        "platform": "string",
+        "rustc_version": "string",
+        "toolchain_pin": "string",
+        "git_sha": "string",
+        "profile": "string"
       }
     }
   }

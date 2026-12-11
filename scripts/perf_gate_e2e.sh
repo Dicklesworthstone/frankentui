@@ -153,7 +153,85 @@ log_test_pass "perf_gate_injected_regression" "$DURATION_MS"
 record_result "perf_gate_injected_regression" "passed" "$DURATION_MS" "$PHASE2_STDOUT"
 
 # ---------------------------------------------------------------------------
-# Phase 3: README & baseline markdown provenance + synthetic decision matrix
+# Phase 2b: Injected 2x slowdown negative control across EVERY Criterion row
+# ---------------------------------------------------------------------------
+START_MS="$(e2e_now_ms)"
+log_test_start "perf_gate_2x_slowdown_all_rows"
+
+SLOW_RESULTS_DIR="$WORK_DIR/results_2x"
+mkdir -p "$SLOW_RESULTS_DIR"
+cp "$PROJECT_ROOT/target/regression-gate/"*.json "$SLOW_RESULTS_DIR/" 2>/dev/null || true
+
+python3 - "$PROJECT_ROOT/target/regression-gate" "$SLOW_RESULTS_DIR" <<'PY'
+import pathlib, re, sys
+src_dir, dst_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+num = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+unit = r"(?:ps|ns|us|µs|μs|ms|s)"
+val = rf"({num})(\s+{unit})"
+times_re = re.compile(rf"(time:\s*\[\s*){val}(\s+){val}(\s+){val}(\s*\])")
+
+def scale_2x(m):
+    v1 = float(m.group(2)) * 2.0
+    v2 = float(m.group(5)) * 2.0
+    v3 = float(m.group(8)) * 2.0
+    return f"{m.group(1)}{v1:.6g}{m.group(3)}{m.group(4)}{v2:.6g}{m.group(6)}{m.group(7)}{v3:.6g}{m.group(9)}{m.group(10)}"
+
+for txt in sorted(src_dir.glob("*.txt")):
+    if txt.name.endswith(".stderr.txt"):
+        continue
+    scaled = times_re.sub(scale_2x, txt.read_text(encoding="utf-8"))
+    (dst_dir / txt.name).write_text(scaled, encoding="utf-8")
+PY
+
+PHASE2B_STDOUT="$WORK_DIR/phase2b_stdout.log"
+PHASE2B_STDERR="$WORK_DIR/phase2b_stderr.log"
+
+set +e
+(cd "$PROJECT_ROOT" && PERF_GATE_RESULTS_DIR="$SLOW_RESULTS_DIR" ./scripts/perf_regression_gate.sh --check-only --json) \
+    >"$PHASE2B_STDOUT" 2>"$PHASE2B_STDERR"
+PHASE2B_RC=$?
+set -e
+
+if [[ "$PHASE2B_RC" -ne 1 ]]; then
+    DURATION_MS=$(( $(e2e_now_ms) - START_MS ))
+    log_test_fail "perf_gate_2x_slowdown_all_rows" "expected exit 1 on 2x slowdown sweep, got $PHASE2B_RC" "$DURATION_MS"
+    record_result "perf_gate_2x_slowdown_all_rows" "failed" "$DURATION_MS" "$PHASE2B_STDOUT" "exit $PHASE2B_RC"
+    cat "$PHASE2B_STDOUT" "$PHASE2B_STDERR" >&2
+    exit 1
+fi
+
+python3 "$PROJECT_ROOT/tests/e2e/lib/validate_jsonl.py" \
+    "$SLOW_RESULTS_DIR/regression_report.jsonl" \
+    --schema "$SCHEMA_FILE"
+
+python3 - "$BASELINE_JSON" "$SLOW_RESULTS_DIR/regression_report.jsonl" <<'PY'
+import json, pathlib, sys
+baseline = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+rows = {}
+for line in pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines():
+    obj = json.loads(line)
+    if obj.get("event") == "row":
+        rows[obj["category"]] = obj
+
+calibrated = [
+    k for k, v in baseline.items()
+    if not k.startswith("_") and isinstance(v, dict)
+    and (v.get("kind", "criterion") == "criterion")
+    and v.get("baseline_mean_ns") is not None
+]
+assert calibrated, "expected calibrated baseline_mean_ns rows in tests/baseline.json"
+missed = [k for k in calibrated if rows.get(k, {}).get("status") != "fail"]
+if missed:
+    raise SystemExit(f"2x slowdown slipped past gate on rows: {missed}")
+print(json.dumps({"event": "negative_control_2x", "calibrated_rows": len(calibrated), "all_caught": True}))
+PY
+
+DURATION_MS=$(( $(e2e_now_ms) - START_MS ))
+log_test_pass "perf_gate_2x_slowdown_all_rows" "$DURATION_MS"
+record_result "perf_gate_2x_slowdown_all_rows" "passed" "$DURATION_MS" "$PHASE2B_STDOUT"
+
+# ---------------------------------------------------------------------------
+# Phase 3: README & baseline markdown provenance + duplicate check + decisions
 # ---------------------------------------------------------------------------
 START_MS="$(e2e_now_ms)"
 log_test_start "perf_gate_readme_provenance_and_decisions"
@@ -161,6 +239,8 @@ log_test_start "perf_gate_readme_provenance_and_decisions"
 PHASE3_LOG="$WORK_DIR/phase3.log"
 (
     cd "$PROJECT_ROOT"
+    python3 -B scripts/check_baseline_benches.py --self-test
+    python3 -B scripts/check_baseline_benches.py
     python3 -B scripts/render_perf_readme.py --self-test
     python3 -B scripts/render_perf_readme.py --check
     ./scripts/check_perf_gate_decisions_e2e.sh "$WORK_DIR/decisions"

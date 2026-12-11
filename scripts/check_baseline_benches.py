@@ -119,12 +119,27 @@ def load_exceptions(path):
     return entries
 
 
+def find_duplicate_bindings(baseline):
+    """Return list of (criterion_name, [keys]) for any criterion_name shared by >= 2 rows."""
+    by_id = {}
+    for key, row in baseline_rows(baseline):
+        criterion = row.get("criterion_name") or ""
+        if not criterion:
+            continue
+        by_id.setdefault(criterion, []).append(key)
+    return [(cid, keys) for cid, keys in sorted(by_id.items()) if len(keys) > 1]
+
+
 def check(root):
     baseline = json.loads((root / "tests/baseline.json").read_text(encoding="utf-8"))
     groups, functions = declared(root / "crates")
     exceptions = load_exceptions(root / "docs/baseline-bench-exceptions.txt")
 
     records, failures, excepted = [], 0, 0
+    for cid, keys in find_duplicate_bindings(baseline):
+        failures += 1
+        records.append(dict(kind="duplicate", criterion_name=cid, keys=keys,
+                            reason="duplicate_criterion_name", status="failed"))
     for key, row in baseline_rows(baseline):
         criterion = row.get("criterion_name") or ""
         if not criterion:
@@ -179,7 +194,17 @@ def self_test():
     nested_fns = {("x", "b")}
     assert resolve("a/b/c", nested, nested_fns) is None
 
-    print(json.dumps(dict(kind="self-test", status="passed", checks=10)))
+    # Duplicate binding detection: two baseline rows sharing a criterion_name fail.
+    dup_baseline = {
+        "row_a": {"criterion_name": "present/truecolor/sparse_5pct/present/80x24"},
+        "row_b": {"criterion_name": "present/truecolor/sparse_5pct/present/80x24"},
+        "row_c": {"criterion_name": "present/truecolor/heavy_50pct/present/80x24"},
+    }
+    dups = find_duplicate_bindings(dup_baseline)
+    assert dups == [("present/truecolor/sparse_5pct/present/80x24", ["row_a", "row_b"])]
+    assert find_duplicate_bindings({"a": {"criterion_name": "x"}, "b": {"criterion_name": "y"}}) == []
+
+    print(json.dumps(dict(kind="self-test", status="passed", checks=12)))
 
 
 def main():
