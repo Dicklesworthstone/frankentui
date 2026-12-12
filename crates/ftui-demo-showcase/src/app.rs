@@ -6364,8 +6364,8 @@ impl AppModel {
             ScreenId::DragDrop => {
                 self.screens.drag_drop.cancel_active_drags();
                 let changed = match action {
-                    UndoAction::Undo => self.history.can_undo() && self.history.undo().is_ok(),
-                    UndoAction::Redo => self.history.can_redo() && self.history.redo().is_ok(),
+                    UndoAction::Undo => self.history.undo().is_some_and(|r| r.is_ok()),
+                    UndoAction::Redo => self.history.redo().is_some_and(|r| r.is_ok()),
                 };
                 if changed {
                     self.screens.drag_drop.sync_after_history_mutation();
