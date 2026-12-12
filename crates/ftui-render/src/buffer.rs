@@ -1023,7 +1023,6 @@ impl Buffer {
         if clipped.is_empty() {
             return;
         }
-        let empty = Cell::default();
         let row_width = self.width as usize;
         for y in clipped.y..clipped.bottom() {
             if y >= self.height {
@@ -1033,21 +1032,33 @@ impl Buffer {
             if clipped.x >= x_end {
                 continue;
             }
-            // Clean up any wide character whose head sits to the left of
-            // `clipped.x` and extends into the cleared span.
-            if let Some(span) = self.cleanup_overlap(clipped.x, y, &empty) {
-                self.mark_dirty_span(y, span.x0, span.x1);
+            let row_start = y as usize * row_width;
+            // Clean up any wide character strictly to the LEFT of `clipped.x`
+            // whose continuation extends into `clipped.x..x_end`, without
+            // clobbering interior cells' fg/bg/attrs.
+            if clipped.x > 0 && self.cells[row_start + clipped.x as usize].is_continuation() {
+                let limit = clipped.x.saturating_sub(GraphemeId::MAX_WIDTH as u16);
+                let mut back_x = clipped.x;
+                while back_x > limit {
+                    back_x -= 1;
+                    let h_cell = self.cells[row_start + back_x as usize];
+                    if !h_cell.is_continuation() {
+                        let w = h_cell.content.width();
+                        if w > 1 && (back_x as usize + w) > clipped.x as usize {
+                            for cx in back_x..clipped.x {
+                                self.cells[row_start + cx as usize] = Cell::default();
+                            }
+                            self.mark_dirty_span(y, back_x, clipped.x);
+                        }
+                        break;
+                    }
+                }
             }
-            // Clean up any wide character whose head sits at the right edge of
-            // the cleared span and extends past `x_end`.
-            let last_x = x_end.saturating_sub(1);
-            if let Some(span) = self.cleanup_overlap(last_x, y, &empty) {
-                self.mark_dirty_span(y, span.x0, span.x1);
-            }
+            // Clean up any continuation cells strictly to the RIGHT of `x_end`
+            // orphaned by clearing a wide head inside `clipped.x..x_end`.
             self.cleanup_orphaned_tails(x_end, y);
 
             self.mark_dirty_span(y, clipped.x, x_end);
-            let row_start = y as usize * row_width;
             if preserve_style {
                 for x in clipped.x..x_end {
                     self.cells[row_start + x as usize].content = crate::cell::CellContent::EMPTY;
@@ -5394,5 +5405,57 @@ mod tests {
         assert!(adb.resize(0, 0));
         assert_eq!(adb.width(), 1);
         assert_eq!(adb.height(), 1);
+    }
+
+    #[test]
+    fn clear_content_rect_clipped_preserves_interior_style_with_boundary_wide_chars() {
+        let mut buf = Buffer::new(10, 2);
+        let bg = PackedRgba::rgb(10, 20, 30);
+        let fg = PackedRgba::rgb(200, 210, 220);
+
+        // Row 0 (`preserve_style = true`):
+        // - wide char straddling left edge (x=1..3),
+        // - wide char wholly inside touching right edge (x=4..6) inside rect 2..6.
+        let mut styled_wide = Cell::from_char('中').with_fg(fg).with_bg(bg);
+        styled_wide.attrs = crate::cell::CellAttrs::new(crate::cell::StyleFlags::BOLD, 0);
+        buf.set(1, 0, styled_wide);
+        buf.set(4, 0, styled_wide);
+        // Set explicit style on interior continuation cell at x=2 so we verify
+        // clearing the straddling left head does NOT wipe interior x=2's bg/fg.
+        buf.get_mut(2, 0).unwrap().bg = bg;
+        buf.get_mut(2, 0).unwrap().fg = fg;
+        buf.get_mut(5, 0).unwrap().bg = bg;
+        buf.get_mut(5, 0).unwrap().fg = fg;
+
+        buf.clear_content_rect_clipped(Rect::new(2, 0, 4, 1), true);
+        assert!(buf.get(1, 0).unwrap().content.width() <= 1);
+        for x in 2..6 {
+            let cell = buf.get(x, 0).unwrap();
+            assert!(cell.is_empty(), "cell at x={x} should be empty");
+            if x == 2 || x == 4 || x == 5 {
+                assert_eq!(cell.bg, bg, "interior cell bg wiped at x={x}");
+                assert_eq!(cell.fg, fg, "interior cell fg wiped at x={x}");
+            }
+        }
+
+        // Row 1 (`preserve_style = false`, Dialog backdrop semantics):
+        // wide char starting at x=2..4 (left edge) and straddling right edge x=5..7.
+        let backdrop = PackedRgba::rgb(40, 50, 60);
+        for x in 0..10 {
+            buf.get_mut(x, 1).unwrap().bg = backdrop;
+        }
+        buf.set(2, 1, Cell::from_char('文').with_bg(backdrop));
+        buf.set(5, 1, Cell::from_char('字').with_bg(backdrop));
+        buf.get_mut(3, 1).unwrap().bg = backdrop;
+        buf.clear_content_rect_clipped(Rect::new(2, 1, 4, 1), false);
+        assert!(!buf.get(6, 1).unwrap().is_continuation());
+        for x in 2..6 {
+            let cell = buf.get(x, 1).unwrap();
+            assert_eq!(cell.content.as_char(), Some(' '));
+            assert_eq!(
+                cell.bg, backdrop,
+                "Dialog backdrop bg must survive wide char clear at x={x}"
+            );
+        }
     }
 }
