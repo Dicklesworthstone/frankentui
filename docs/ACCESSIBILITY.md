@@ -290,10 +290,10 @@ manual assistive-technology testing and a full semantic control bridge remain.
 | `DragPreview` | Label | active drag payload summary and live bounds during drag/drop |
 | `CachedWidget` | replay container | replays cached subtree accessibility nodes, parent/child hierarchy, and explicit focus translated to the current render origin |
 | `ConstraintOverlay`, `DebugOverlay`, `DebugOverlayStateful`, `InspectorOverlay`, `VoiDebugOverlay` | Group / Label | live diagnostic overlay summary, active inspection target, and sampled VOI/constraint metadata |
-| `ftui-extras::{Canvas, CanvasRef}` | Image | explicit `.aria_label(...)` description and rendered canvas bounds (wired across dashboard, data_viz, quake, and visual_effects) |
-| `ftui-extras::Traceback` | Group + ListItem | exception type/message and structured stack frame entries |
+| `ftui-extras::{Canvas, CanvasRef}` | Label | explicit `.aria_label(...)` description and rendered canvas bounds (wired across dashboard, data_viz, quake, and visual_effects) |
+| `ftui-extras::Traceback` | live Group (assertive) | exception type/message and structured stack frame summary |
 | `ftui-extras::MarkdownRenderer` | Group + Label | rendered markdown heading summary and document structure |
-| `ftui-extras::Mermaid` | Image / Group | diagram type, node/edge counts, and layout diagnostics summary |
+| `ftui-extras::Mermaid` | Group + Label | diagram type, node/edge counts, and layout diagnostics summary |
 | Showcase chrome (`Tab`, `Toolbar`) | Tab / Toolbar + toggle Button | active screen tabs, toolbar toggles, and pressed/selected states |
 
 ### Built-in dialogs
