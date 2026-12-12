@@ -237,6 +237,7 @@ pub struct I18nDemo {
     tick_count: u64,
     bidi_input: TextInput,
     bidi_input_focused: bool,
+    bidi_input_visible: Cell<bool>,
     layout_locale_bar: Cell<Rect>,
     layout_panel: Cell<Rect>,
     layout_bidi_input: Cell<Rect>,
@@ -268,6 +269,7 @@ impl I18nDemo {
             tick_count: 0,
             bidi_input,
             bidi_input_focused: false,
+            bidi_input_visible: Cell::new(true),
             layout_locale_bar: Cell::new(Rect::new(0, 0, 0, 0)),
             layout_panel: Cell::new(Rect::new(0, 0, 0, 0)),
             layout_bidi_input: Cell::new(Rect::new(0, 0, 0, 0)),
@@ -459,13 +461,15 @@ impl I18nDemo {
         self.catalog = catalog;
     }
 
-    fn handle_mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) -> Cmd<()> {
+    fn handle_mouse(&mut self, event: &Event, kind: MouseEventKind, x: u16, y: u16) -> Cmd<()> {
+        let bidi_rect = self.layout_bidi_input.get();
+        let in_bidi = self.panel == 2 && !bidi_rect.is_empty() && bidi_rect.contains(x, y);
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let locale_bar = self.layout_locale_bar.get();
-                let bidi_rect = self.layout_bidi_input.get();
-                if self.panel == 2 && !bidi_rect.is_empty() && bidi_rect.contains(x, y) {
+                if in_bidi {
                     self.set_bidi_input_focused(true);
+                    self.bidi_input.handle_event(event);
                 } else if locale_bar.contains(x, y) {
                     self.set_bidi_input_focused(false);
                     let rel_x = x.saturating_sub(locale_bar.x) as usize;
@@ -477,6 +481,11 @@ impl I18nDemo {
                     }
                 } else if self.bidi_input_focused {
                     self.set_bidi_input_focused(false);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                if self.panel == 2 && self.bidi_input_focused && self.bidi_input_visible.get() {
+                    self.bidi_input.handle_event(event);
                 }
             }
             MouseEventKind::ScrollUp => {
@@ -499,7 +508,11 @@ impl I18nDemo {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if in_bidi && self.bidi_input_focused {
+                    self.bidi_input.handle_event(event);
+                }
+            }
         }
         Cmd::None
     }
@@ -786,6 +799,7 @@ impl I18nDemo {
     fn render_rtl_panel(&self, frame: &mut Frame, area: Rect) {
         if area.is_empty() {
             self.layout_bidi_input.set(Rect::default());
+            self.bidi_input_visible.set(false);
             return;
         }
         if area.height >= 12 {
@@ -827,6 +841,7 @@ impl I18nDemo {
             let input_inner = input_block.inner(rows[1]);
             input_block.render(rows[1], frame);
             self.layout_bidi_input.set(rows[1]);
+            self.bidi_input_visible.set(!input_inner.is_empty());
             if !input_inner.is_empty() {
                 Widget::render(&self.bidi_input, input_inner, frame);
             }
@@ -835,6 +850,7 @@ impl I18nDemo {
             self.render_direction_sample(frame, rows[3], FlowDirection::Rtl);
         } else {
             self.layout_bidi_input.set(Rect::default());
+            self.bidi_input_visible.set(false);
             let rows = Flex::vertical()
                 .constraints([Constraint::Fixed(3), Constraint::Fill, Constraint::Fill])
                 .gap(0)
@@ -1167,7 +1183,7 @@ impl Screen for I18nDemo {
     type Message = ();
     fn update(&mut self, event: &Event) -> Cmd<Self::Message> {
         if let Event::Mouse(mouse) = event {
-            return self.handle_mouse(mouse.kind, mouse.x, mouse.y);
+            return self.handle_mouse(event, mouse.kind, mouse.x, mouse.y);
         }
         if self.panel == 2 && self.bidi_input_focused {
             if let Event::Key(KeyEvent {
@@ -1179,7 +1195,7 @@ impl Screen for I18nDemo {
                 self.set_bidi_input_focused(false);
                 return Cmd::None;
             }
-            if matches!(event, Event::Key(_) | Event::Paste(_)) {
+            if self.bidi_input_visible.get() && matches!(event, Event::Key(_) | Event::Paste(_)) {
                 self.bidi_input.handle_event(event);
                 return Cmd::None;
             }
@@ -1193,7 +1209,9 @@ impl Screen for I18nDemo {
         {
             let shift = modifiers.contains(Modifiers::SHIFT);
             match code {
-                KeyCode::Char('i') | KeyCode::Char('I') if self.panel == 2 => {
+                KeyCode::Char('i') | KeyCode::Char('I')
+                    if self.panel == 2 && self.bidi_input_visible.get() =>
+                {
                     self.set_bidi_input_focused(true);
                 }
                 KeyCode::Right if !shift => self.next_locale(),
@@ -1241,6 +1259,10 @@ impl Screen for I18nDemo {
     }
     fn view(&self, frame: &mut Frame, area: Rect) {
         if area.is_empty() {
+            self.layout_locale_bar.set(Rect::default());
+            self.layout_panel.set(Rect::default());
+            self.layout_bidi_input.set(Rect::default());
+            self.bidi_input_visible.set(false);
             return;
         }
         frame.text_direction = self.locale_ctx.direction().into();
@@ -1249,6 +1271,9 @@ impl Screen for I18nDemo {
             .split(area);
         self.layout_locale_bar.set(rows[0]);
         self.layout_panel.set(rows[1]);
+        if self.panel != 2 {
+            self.layout_bidi_input.set(Rect::default());
+        }
         self.render_locale_bar(frame, rows[0]);
         match self.panel {
             0 => self.render_overview_panel(frame, rows[1]),
@@ -1307,8 +1332,12 @@ impl Screen for I18nDemo {
             },
         ]
     }
+    fn consumes_text_input(&self) -> bool {
+        self.panel == 2 && self.bidi_input_focused && self.bidi_input_visible.get()
+    }
+
     fn consumes_key(&self, key: char) -> bool {
-        if self.panel == 2 && self.bidi_input_focused {
+        if self.consumes_text_input() {
             return true;
         }
         matches!(key, '1'..='4' | 'l' | 'L' | 'i' | 'I')
