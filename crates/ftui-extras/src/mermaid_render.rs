@@ -1138,18 +1138,32 @@ impl MermaidRenderer {
             return;
         }
         if !deg.apply_styling() {
-            let area = plan.diagram_area;
-            let mut tmp = Buffer::new(area.width, area.height);
+            let union_area = plan
+                .legend_area
+                .filter(|la| !la.is_empty())
+                .map_or(plan.diagram_area, |la| plan.diagram_area.union(&la));
+            if union_area.is_empty() {
+                return;
+            }
+            let mut tmp = Buffer::new(union_area.width, union_area.height);
             tmp.degradation = DegradationLevel::SimpleBorders;
             let mut local_plan = plan.clone();
-            local_plan.diagram_area = Rect::from_size(area.width, area.height);
-            local_plan.legend_area = plan.legend_area.and_then(|la| {
-                let lx = la.x.checked_sub(area.x)?;
-                let ly = la.y.checked_sub(area.y)?;
-                Some(Rect::new(lx, ly, la.width, la.height))
+            local_plan.diagram_area = Rect::new(
+                plan.diagram_area.x.saturating_sub(union_area.x),
+                plan.diagram_area.y.saturating_sub(union_area.y),
+                plan.diagram_area.width,
+                plan.diagram_area.height,
+            );
+            local_plan.legend_area = plan.legend_area.filter(|la| !la.is_empty()).map(|la| {
+                Rect::new(
+                    la.x.saturating_sub(union_area.x),
+                    la.y.saturating_sub(union_area.y),
+                    la.width,
+                    la.height,
+                )
             });
             self.render_with_plan_inner(layout, ir, &local_plan, &mut tmp);
-            copy_buffer_unstyled(&tmp, area, buf);
+            copy_buffer_unstyled(&tmp, union_area, buf);
             return;
         }
         self.render_with_plan_inner(layout, ir, plan, buf);
@@ -5077,20 +5091,30 @@ pub fn push_mermaid_a11y_nodes(
     area: Rect,
     frame: &mut ftui_render::frame::Frame,
 ) {
-    if !frame.a11y_enabled() {
+    if !frame.a11y_enabled()
+        || frame.buffer.degradation == DegradationLevel::SkipFrame
+        || area.is_empty()
+    {
         return;
     }
     let bounds = area.intersection(&frame.buffer.current_scissor());
     if bounds.is_empty() {
         return;
     }
-    let nodes = mermaid_a11y_nodes(ir, bounds);
+    // Derive stable IDs from unclipped `area` so viewport scissor changes do
+    // not churn a11y node IDs, while clamping reported bounds to `bounds`.
+    let nodes = mermaid_a11y_nodes(ir, area);
     if let Some((root, children)) = nodes.split_first() {
         let mut root_node = root.clone();
+        root_node.bounds = bounds;
         root_node.children.clear();
         frame.with_a11y_scope(root_node, |frame| {
             for child in children {
                 let mut child_node = child.clone();
+                child_node.bounds = child.bounds.intersection(&bounds);
+                if child_node.bounds.is_empty() {
+                    child_node.bounds = bounds;
+                }
                 child_node.parent = None;
                 frame.push_a11y(child_node);
             }
@@ -5382,32 +5406,55 @@ fn render_debug_overlay(
     let py = area.y + 1;
 
     let panel_rect = Rect::new(px, py, panel_w, panel_h);
+    let use_unicode = buf.degradation.use_unicode_borders();
+    let apply_styling = buf.degradation.apply_styling();
+    let border_chars = if use_unicode {
+        BorderChars::SQUARE
+    } else {
+        BorderChars::ASCII
+    };
 
     // Draw panel background.
-    let bg_cell = Cell::from_char(' ').with_bg(OVERLAY_PANEL_BG);
+    let bg_cell = if apply_styling {
+        Cell::from_char(' ').with_bg(OVERLAY_PANEL_BG)
+    } else {
+        Cell::from_char(' ')
+    };
     buf.draw_rect_filled(panel_rect, bg_cell);
 
     // Draw panel border.
-    let border_cell = Cell::from_char(' ')
-        .with_fg(OVERLAY_LABEL_FG)
-        .with_bg(OVERLAY_PANEL_BG);
-    buf.draw_border(panel_rect, BorderChars::SQUARE, border_cell);
+    let border_cell = if apply_styling {
+        Cell::from_char(' ')
+            .with_fg(OVERLAY_LABEL_FG)
+            .with_bg(OVERLAY_PANEL_BG)
+    } else {
+        Cell::from_char(' ')
+    };
+    buf.draw_border(panel_rect, border_chars, border_cell);
 
     // Render each stat line.
     let content_x = px + 1;
     for (cy, (label, value)) in (py + 1..).zip(lines.iter()) {
-        let fg = if label.contains('!') {
-            OVERLAY_WARN_FG
+        let label_cell = if apply_styling {
+            let fg = if label.contains('!') {
+                OVERLAY_WARN_FG
+            } else {
+                OVERLAY_LABEL_FG
+            };
+            Cell::from_char(' ').with_fg(fg).with_bg(OVERLAY_PANEL_BG)
         } else {
-            OVERLAY_LABEL_FG
+            Cell::from_char(' ')
         };
-        let label_cell = Cell::from_char(' ').with_fg(fg).with_bg(OVERLAY_PANEL_BG);
         buf.print_text_clipped(content_x, cy, label, label_cell, px + panel_w - 1);
 
         let val_x = content_x + label.len() as u16;
-        let val_cell = Cell::from_char(' ')
-            .with_fg(OVERLAY_VALUE_FG)
-            .with_bg(OVERLAY_PANEL_BG);
+        let val_cell = if apply_styling {
+            Cell::from_char(' ')
+                .with_fg(OVERLAY_VALUE_FG)
+                .with_bg(OVERLAY_PANEL_BG)
+        } else {
+            Cell::from_char(' ')
+        };
         buf.print_text_clipped(val_x, cy, value, val_cell, px + panel_w - 1);
     }
 
@@ -5461,8 +5508,17 @@ fn render_overlay_bbox(layout: &DiagramLayout, area: Rect, buf: &mut Buffer) {
     }
 
     let bbox_rect = Rect::new(tl.0, tl.1, bbox_w, bbox_h);
-    let cell = Cell::from_char(' ').with_fg(OVERLAY_BBOX_FG);
-    buf.draw_border(bbox_rect, BorderChars::SQUARE, cell);
+    let cell = if buf.degradation.apply_styling() {
+        Cell::from_char(' ').with_fg(OVERLAY_BBOX_FG)
+    } else {
+        Cell::from_char(' ')
+    };
+    let border_chars = if buf.degradation.use_unicode_borders() {
+        BorderChars::SQUARE
+    } else {
+        BorderChars::ASCII
+    };
+    buf.draw_border(bbox_rect, border_chars, cell);
 }
 
 /// Render faint horizontal lines at rank boundaries.
@@ -5491,7 +5547,16 @@ fn render_overlay_ranks(layout: &DiagramLayout, area: Rect, buf: &mut Buffer) {
     }
 
     // Draw faint lines at midpoints between consecutive ranks.
-    let cell = Cell::from_char('┈').with_fg(OVERLAY_RANK_FG);
+    let rank_ch = if buf.degradation.use_unicode_borders() {
+        '┈'
+    } else {
+        '-'
+    };
+    let cell = if buf.degradation.apply_styling() {
+        Cell::from_char(rank_ch).with_fg(OVERLAY_RANK_FG)
+    } else {
+        Cell::from_char(rank_ch)
+    };
     for pair in rank_bounds.windows(2) {
         let gap_y = (pair[0].1 + pair[1].0) / 2.0;
         let (left, cy) = vp.to_cell(layout.bounding_box.x, gap_y);

@@ -151,15 +151,28 @@ impl QuakeFramebuffer {
                 }
             }
         } else {
-            for py in (0..ph).step_by(stride as usize) {
+            // Replicate each sampled pixel across its `stride x stride` block
+            // so degraded/coarse rasterization never leaves vertical stripes or
+            // stale pixels from a prior full-resolution frame.
+            painter.mark_full_coverage();
+            let step = stride as usize;
+            for py in (0..ph).step_by(step) {
                 let fb_y = (py * self.height) / ph;
                 let fb_row_start = fb_y as usize * fb_width;
-                let painter_row_start = py as usize * pw_usize;
-                for px in (0..pw).step_by(stride as usize) {
+                let y_end = (py + stride).min(ph);
+                for px in (0..pw).step_by(step) {
                     let fb_x = ((px * self.width) / pw) as usize;
                     let color = self.pixels[fb_row_start + fb_x];
-                    let painter_idx = painter_row_start + px as usize;
-                    painter.point_colored_at_index_in_bounds(painter_idx, color);
+                    let x_end = (px + stride).min(pw);
+                    for by in py..y_end {
+                        let painter_row_start = by as usize * pw_usize;
+                        for bx in px..x_end {
+                            painter.set_color_at_index_in_bounds(
+                                painter_row_start + bx as usize,
+                                color,
+                            );
+                        }
+                    }
                 }
             }
         }

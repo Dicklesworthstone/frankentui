@@ -1194,6 +1194,7 @@ impl MarkdownRenderer {
             },
             self.math_cache.as_ref(),
         );
+        builder.degradation = degradation;
         builder.use_unicode = degradation.use_unicode_borders();
         builder.apply_styling = degradation.apply_styling();
         builder.allow_decorations = degradation.render_decorative();
@@ -1288,8 +1289,13 @@ impl MarkdownRenderer {
                     in_heading = false;
                     current.clear();
                 }
-                Event::Text(t) | Event::Code(t) if in_heading => {
+                Event::Text(t) | Event::Code(t) | Event::InlineMath(t) if in_heading => {
                     current.push_str(&t);
+                }
+                Event::SoftBreak | Event::HardBreak if in_heading => {
+                    if !current.ends_with(' ') && !current.is_empty() {
+                        current.push(' ');
+                    }
                 }
                 _ => {}
             }
@@ -1335,20 +1341,28 @@ impl MarkdownRenderer {
         area: ftui_core::geometry::Rect,
         frame: &mut ftui_render::frame::Frame,
     ) {
-        if !frame.a11y_enabled() {
+        if !frame.a11y_enabled()
+            || frame.buffer.degradation == ftui_render::budget::DegradationLevel::SkipFrame
+            || area.is_empty()
+        {
             return;
         }
         let bounds = area.intersection(&frame.buffer.current_scissor());
         if bounds.is_empty() {
             return;
         }
-        let nodes = self.accessibility_nodes(markdown, bounds);
+        // Derive stable IDs from unclipped `area` so viewport scissor changes do
+        // not churn a11y node IDs, while clamping reported bounds to `bounds`.
+        let nodes = self.accessibility_nodes(markdown, area);
         if let Some((root, children)) = nodes.split_first() {
             let mut root_node = root.clone();
+            root_node.bounds = bounds;
             root_node.children.clear();
             frame.with_a11y_scope(root_node, |frame| {
                 for child in children {
                     let mut child_node = child.clone();
+                    let clipped = child.bounds.intersection(&bounds);
+                    child_node.bounds = if clipped.is_empty() { bounds } else { clipped };
                     child_node.parent = None;
                     frame.push_a11y(child_node);
                 }
@@ -1418,6 +1432,16 @@ impl AdmonitionKind {
             Self::Important => "❗",
             Self::Warning => "⚠ ",
             Self::Caution => "🔴",
+        }
+    }
+
+    fn ascii_icon(self) -> &'static str {
+        match self {
+            Self::Note => "[i]",
+            Self::Tip => "[*]",
+            Self::Important => "[!]",
+            Self::Warning => "[!]",
+            Self::Caution => "[X]",
         }
     }
 
@@ -1508,6 +1532,7 @@ struct RenderState<'t> {
     kbd_buffer: String,
     in_sub: bool,
     in_sup: bool,
+    degradation: ftui_render::budget::DegradationLevel,
     use_unicode: bool,
     apply_styling: bool,
     allow_decorations: bool,
@@ -1556,6 +1581,7 @@ impl<'t> RenderState<'t> {
             kbd_buffer: String::new(),
             in_sub: false,
             in_sup: false,
+            degradation: ftui_render::budget::DegradationLevel::Full,
             use_unicode: true,
             apply_styling: true,
             allow_decorations: true,
@@ -1629,7 +1655,12 @@ impl<'t> RenderState<'t> {
                     self.current_admonition = Some(adm);
                     // Emit the admonition header
                     let style = self.admonition_style(adm);
-                    let header = format!("{} {}", adm.icon(), adm.label());
+                    let icon = if self.use_unicode {
+                        adm.icon()
+                    } else {
+                        adm.ascii_icon()
+                    };
+                    let header = format!("{icon} {}", adm.label());
                     self.lines.push(Line::styled(header, style));
                 }
 
@@ -1808,10 +1839,11 @@ impl<'t> RenderState<'t> {
             let indent = "  ".repeat(self.list_stack.len().saturating_sub(1));
 
             if let Some(checked) = self.pending_task_marker.take() {
-                let (marker, style) = if checked {
-                    ("✓ ", self.theme.task_done)
-                } else {
-                    ("☐ ", self.theme.task_todo)
+                let (marker, style) = match (checked, self.use_unicode) {
+                    (true, true) => ("✓ ", self.theme.task_done),
+                    (false, true) => ("☐ ", self.theme.task_todo),
+                    (true, false) => ("[x] ", self.theme.task_done),
+                    (false, false) => ("[ ] ", self.theme.task_todo),
                 };
                 self.current_spans
                     .push(Span::styled(format!("{indent}{marker}"), style));
@@ -1824,10 +1856,11 @@ impl<'t> RenderState<'t> {
             }
         } else if let Some(checked) = self.pending_task_marker.take() {
             let indent = "  ".repeat(self.list_stack.len().saturating_sub(1));
-            let (marker, style) = if checked {
-                ("✓ ", self.theme.task_done)
-            } else {
-                ("☐ ", self.theme.task_todo)
+            let (marker, style) = match (checked, self.use_unicode) {
+                (true, true) => ("✓ ", self.theme.task_done),
+                (false, true) => ("☐ ", self.theme.task_todo),
+                (true, false) => ("[x] ", self.theme.task_done),
+                (false, false) => ("[ ] ", self.theme.task_todo),
             };
             self.current_spans
                 .push(Span::styled(format!("{indent}{marker}"), style));
@@ -2210,16 +2243,17 @@ impl<'t> RenderState<'t> {
     }
 
     fn list_prefix(&mut self) -> String {
+        let bullet = if self.use_unicode { "• " } else { "- " };
         if let Some(list) = self.list_stack.last_mut() {
             if list.ordered {
                 let n = list.next_number;
                 list.next_number += 1;
                 format!("{n}. ")
             } else {
-                String::from("• ")
+                String::from(bullet)
             }
         } else {
-            String::from("• ")
+            String::from(bullet)
         }
     }
 
@@ -2723,13 +2757,14 @@ impl<'t> RenderState<'t> {
 
         let (width, height) = self.mermaid_dimensions(source);
         let mut buf = Buffer::new(width, height);
+        buf.degradation = self.degradation;
         let area = Rect::from_size(width, height);
 
         let layout = mermaid_layout::layout_diagram(&ir_parse.ir, &config);
         let _plan =
             mermaid_render::render_diagram_adaptive(&layout, &ir_parse.ir, &config, area, &mut buf);
 
-        if !errors.is_empty() {
+        if !errors.is_empty() && self.allow_decorations {
             let has_content = !ir_parse.ir.nodes.is_empty()
                 || !ir_parse.ir.edges.is_empty()
                 || !ir_parse.ir.labels.is_empty()
@@ -2742,6 +2777,18 @@ impl<'t> RenderState<'t> {
                 mermaid_render::render_mermaid_error_panel(
                     &errors, source, &config, area, &mut buf,
                 );
+            }
+            if !self.apply_styling {
+                let default_cell = ftui_render::cell::Cell::default();
+                for y in 0..buf.height() {
+                    for x in 0..buf.width() {
+                        if let Some(cell) = buf.get_mut(x, y) {
+                            cell.fg = default_cell.fg;
+                            cell.bg = default_cell.bg;
+                            cell.attrs = ftui_render::cell::CellAttrs::NONE;
+                        }
+                    }
+                }
             }
         }
 

@@ -427,3 +427,73 @@ fn quake_engine_degradation_skips_raster_at_essential_only_and_above() {
     engine.render_with_degradation(&mut painter, 64, 40, 1, DegradationLevel::Full);
     assert_eq!(engine.frame, 2);
 }
+
+#[cfg(feature = "markdown")]
+#[test]
+fn markdown_simple_borders_downgrades_bullets_tasks_and_admonitions() {
+    use ftui_extras::markdown::{MarkdownRenderer, MarkdownTheme};
+
+    let md = "# Heading\n\n- item one\n- [x] done\n- [ ] todo\n\n> [!NOTE]\n> body\n";
+    let renderer = MarkdownRenderer::new(MarkdownTheme::default());
+    let text = renderer.render_with_degradation(md, DegradationLevel::SimpleBorders);
+    let plain = text.to_plain_text();
+    assert!(
+        !plain.contains('•') && !plain.contains('✓') && !plain.contains('☐') && !plain.contains('ℹ'),
+        "SimpleBorders must downgrade bullets, tasks, and admonition icons to ASCII: {plain:?}"
+    );
+    assert!(plain.contains("- item one"), "{plain:?}");
+    assert!(plain.contains("[x] done"), "{plain:?}");
+    assert!(plain.contains("[ ] todo"), "{plain:?}");
+    assert!(plain.contains("[i] NOTE"), "{plain:?}");
+}
+
+#[cfg(feature = "diagram")]
+#[test]
+fn mermaid_a11y_ids_stay_stable_under_scissor_and_skip_frame_is_noop() {
+    use ftui_a11y::tree::A11yTreeBuilder;
+    use ftui_extras::mermaid::{
+        MermaidCompatibilityMatrix, MermaidConfig, MermaidFallbackPolicy, normalize_ast_to_ir,
+        parse_with_diagnostics,
+    };
+    use ftui_extras::mermaid_render::push_mermaid_a11y_nodes;
+
+    let config = MermaidConfig::default();
+    let parsed = parse_with_diagnostics("graph LR\n  A[Start] --> B[End]\n");
+    let ir = normalize_ast_to_ir(
+        &parsed.ast,
+        &config,
+        &MermaidCompatibilityMatrix::default(),
+        &MermaidFallbackPolicy::default(),
+    )
+    .ir;
+    let area = Rect::new(0, 0, 40, 12);
+
+    let mut pool = GraphemePool::new();
+    let mut b1 = A11yTreeBuilder::new();
+    let mut f1 = Frame::new(40, 12, &mut pool);
+    f1.set_a11y(&mut b1);
+    push_mermaid_a11y_nodes(&ir, area, &mut f1);
+    f1.finish_a11y();
+    drop(f1);
+    let root1 = b1.build().root();
+
+    let mut b2 = A11yTreeBuilder::new();
+    let mut f2 = Frame::new(40, 12, &mut pool);
+    f2.set_a11y(&mut b2);
+    f2.buffer.push_scissor(Rect::new(4, 2, 20, 6));
+    push_mermaid_a11y_nodes(&ir, area, &mut f2);
+    f2.buffer.pop_scissor();
+    f2.finish_a11y();
+    drop(f2);
+    let root2 = b2.build().root();
+    assert_eq!(root1, root2, "scissor clipping must not churn Mermaid a11y root ID");
+
+    let mut b3 = A11yTreeBuilder::new();
+    let mut f3 = Frame::new(40, 12, &mut pool);
+    f3.set_a11y(&mut b3);
+    f3.set_degradation(DegradationLevel::SkipFrame);
+    push_mermaid_a11y_nodes(&ir, area, &mut f3);
+    f3.finish_a11y();
+    drop(f3);
+    assert!(b3.build().is_empty(), "SkipFrame must not push Mermaid a11y nodes");
+}

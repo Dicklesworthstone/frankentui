@@ -1095,10 +1095,16 @@ impl DoomEngine {
         allow_lights: bool,
         allow_tints: bool,
     ) {
-        // Ensure framebuffer matches desired resolution
-        if self.framebuffer.width != self.fb_width || self.framebuffer.height != self.fb_height {
-            self.framebuffer.resize(self.fb_width, self.fb_height);
-            self.renderer.resize(self.fb_width, self.fb_height);
+        // Ensure framebuffer matches desired resolution (scaled down by stride
+        // under degraded modes so coarse rasterization also reduces raycast work).
+        let stride_u32 = (stride.max(1) as u32).min(4);
+        let target_w = (self.fb_width / stride_u32).max(32).min(self.fb_width.max(1));
+        let target_h = (self.fb_height / stride_u32)
+            .max(24)
+            .min(self.fb_height.max(1));
+        if self.framebuffer.width != target_w || self.framebuffer.height != target_h {
+            self.framebuffer.resize(target_w, target_h);
+            self.renderer.resize(target_w, target_h);
         }
 
         // Render the scene
