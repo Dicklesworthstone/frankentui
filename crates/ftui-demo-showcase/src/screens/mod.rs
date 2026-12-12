@@ -950,19 +950,9 @@ pub fn line_contains_ignore_case(line: &str, query: &str) -> bool {
         return false;
     }
 
-    for i in 0..=line_bytes.len() - query_bytes.len() {
-        let mut match_found = true;
-        for j in 0..query_bytes.len() {
-            if line_bytes[i + j].to_ascii_lowercase() != query_bytes[j].to_ascii_lowercase() {
-                match_found = false;
-                break;
-            }
-        }
-        if match_found {
-            return true;
-        }
-    }
-    false
+    line_bytes
+        .windows(query_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(query_bytes))
 }
 
 #[cfg(test)]
