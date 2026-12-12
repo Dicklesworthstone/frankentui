@@ -95,6 +95,7 @@ const SECTION_NAMES: [&str; SECTION_COUNT] = [
 ];
 
 const VIRTUALIZED_SCROLLBAR_HIT_ID: HitId = HitId::new(0x1777);
+const MODAL_DIALOG_HIT_ID: HitId = HitId::new(9701);
 
 #[derive(Debug, Clone)]
 struct FlakyParagraph {
@@ -169,6 +170,7 @@ pub struct WidgetGallery {
     modal_dialog_state: RefCell<DialogState>,
     modal_last_result: Option<DialogResult>,
     layout_modal: Cell<Rect>,
+    modal_hit_rects: RefCell<Vec<(Rect, HitId, HitRegion, u64)>>,
 }
 
 impl Default for WidgetGallery {
@@ -278,11 +280,26 @@ impl WidgetGallery {
             modal_dialog_state: RefCell::new(DialogState::new()),
             modal_last_result: None,
             layout_modal: Cell::new(Rect::default()),
+            modal_hit_rects: RefCell::new(Vec::new()),
         }
     }
 
     fn demo_dialog() -> Dialog {
-        Dialog::confirm("Delete file?", "This action cannot be undone.").hit_id(HitId::new(9701))
+        Dialog::confirm("Delete file?", "This action cannot be undone.").hit_id(MODAL_DIALOG_HIT_ID)
+    }
+
+    /// Cached modal hit rectangles (for testing mouse button clicks).
+    #[must_use]
+    pub fn modal_button_rect(&self, button_index: usize) -> Option<Rect> {
+        self.modal_hit_rects
+            .borrow()
+            .iter()
+            .find_map(|(rect, id, region, data)| {
+                (*id == MODAL_DIALOG_HIT_ID
+                    && *region == ftui_widgets::modal::DIALOG_HIT_BUTTON
+                    && *data == button_index as u64)
+                    .then_some(*rect)
+            })
     }
 
     /// Switch directly to a gallery section (for testing).
@@ -342,9 +359,30 @@ impl Screen for WidgetGallery {
                 }
             }
 
-            // Wire the virtualized list mouse semantics (including scrollbar drag/click)
-            // in the Advanced section.
+            // Wire the modal dialog and virtualized list mouse semantics in the Advanced section.
             if self.current_section == 7 {
+                let modal_area = self.layout_modal.get();
+                let modal_open = self.modal_dialog_state.borrow().is_open();
+                if modal_open && !modal_area.is_empty() {
+                    let hit = self.modal_hit_rects.borrow().iter().find_map(
+                        |(rect, id, region, data)| {
+                            rect.contains(mouse.x, mouse.y)
+                                .then_some((*id, *region, *data))
+                        },
+                    );
+                    let in_modal = modal_area.contains(mouse.x, mouse.y) || hit.is_some();
+                    if in_modal || matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
+                        let dialog = Self::demo_dialog();
+                        let mut state = self.modal_dialog_state.borrow_mut();
+                        if let Some(result) = dialog.handle_event(event, &mut state, hit) {
+                            self.modal_last_result = Some(result);
+                        }
+                        if in_modal {
+                            return Cmd::None;
+                        }
+                    }
+                }
+
                 let viewport = self.layout_virtualized.get();
                 if !viewport.is_empty() && viewport.contains(mouse.x, mouse.y) {
                     let total_items = self.virtualized_items.len();
@@ -399,17 +437,30 @@ impl Screen for WidgetGallery {
                 match code {
                     KeyCode::Char('m') | KeyCode::Char('M') => {
                         self.modal_dialog_state.borrow_mut().reset();
+                        self.modal_last_result = None;
                         return Cmd::None;
                     }
-                    KeyCode::Tab
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Tab
                     | KeyCode::BackTab
                     | KeyCode::Enter
-                    | KeyCode::Char(' ')
                     | KeyCode::Escape => {
                         let dialog = Self::demo_dialog();
                         let mut state = self.modal_dialog_state.borrow_mut();
                         if state.is_open() {
                             if let Some(result) = dialog.handle_event(event, &mut state, None) {
+                                self.modal_last_result = Some(result);
+                            }
+                            return Cmd::None;
+                        }
+                    }
+                    KeyCode::Char(' ') => {
+                        let dialog = Self::demo_dialog();
+                        let mut state = self.modal_dialog_state.borrow_mut();
+                        if state.is_open() {
+                            let enter = Event::Key(KeyEvent::new(KeyCode::Enter));
+                            if let Some(result) = dialog.handle_event(&enter, &mut state, None) {
                                 self.modal_last_result = Some(result);
                             }
                             return Cmd::None;
@@ -466,11 +517,21 @@ impl Screen for WidgetGallery {
 
     fn view(&self, frame: &mut Frame, area: Rect) {
         if area.height < 5 || area.width < 20 {
+            self.layout_tabs.set(Rect::default());
+            self.layout_virtualized.set(Rect::default());
+            self.layout_modal.set(Rect::default());
+            self.modal_hit_rects.borrow_mut().clear();
             self.pane_workspace_visible.set(false);
             self.pane_workspace.clear_embedded_pane_workspace_bounds();
             let msg = Paragraph::new("Terminal too small").style(theme::muted());
             msg.render(area, frame);
             return;
+        }
+
+        if self.current_section != 7 {
+            self.layout_virtualized.set(Rect::default());
+            self.layout_modal.set(Rect::default());
+            self.modal_hit_rects.borrow_mut().clear();
         }
 
         // Vertical: section tabs (1) + content + paginator (1)
@@ -500,6 +561,10 @@ impl Screen for WidgetGallery {
             self.render_section_content(frame, content);
         }
         self.render_paginator(frame, v_chunks[2]);
+    }
+
+    fn consumes_key(&self, key: char) -> bool {
+        self.current_section == 7 && matches!(key, 'm' | 'M')
     }
 
     fn keybindings(&self) -> Vec<HelpEntry> {
@@ -2199,6 +2264,7 @@ impl WidgetGallery {
         let inner = block.inner(area);
         block.render(area, frame);
         self.layout_modal.set(inner);
+        self.modal_hit_rects.borrow_mut().clear();
 
         if inner.is_empty() {
             return;
@@ -2207,7 +2273,39 @@ impl WidgetGallery {
         let mut state = self.modal_dialog_state.borrow_mut();
         if state.is_open() {
             let dialog = Self::demo_dialog();
+            let had_hit_grid = frame.hit_grid.is_some();
+            if !had_hit_grid {
+                frame.enable_hit_testing();
+            }
             StatefulWidget::render(&dialog, inner, frame, &mut state);
+            let mut hits = self.modal_hit_rects.borrow_mut();
+            for y in inner.y..inner.bottom() {
+                let mut run: Option<(u16, u16, HitId, HitRegion, u64)> = None;
+                for x in inner.x..inner.right() {
+                    let cell_hit = frame
+                        .hit_test(x, y)
+                        .filter(|(id, _, _)| *id == MODAL_DIALOG_HIT_ID);
+                    match (run, cell_hit) {
+                        (Some((rx, rw, rid, rreg, rdata)), Some((id, reg, data)))
+                            if rid == id && rreg == reg && rdata == data =>
+                        {
+                            run = Some((rx, rw + 1, rid, rreg, rdata));
+                        }
+                        (prev, next) => {
+                            if let Some((rx, rw, rid, rreg, rdata)) = prev {
+                                hits.push((Rect::new(rx, y, rw, 1), rid, rreg, rdata));
+                            }
+                            run = next.map(|(id, reg, data)| (x, 1, id, reg, data));
+                        }
+                    }
+                }
+                if let Some((rx, rw, rid, rreg, rdata)) = run {
+                    hits.push((Rect::new(rx, y, rw, 1), rid, rreg, rdata));
+                }
+            }
+            if !had_hit_grid {
+                frame.hit_grid = None;
+            }
         } else {
             let summary = match self.modal_last_result.as_ref() {
                 Some(DialogResult::Ok) => "Result: Confirmed (OK)",
