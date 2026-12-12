@@ -242,8 +242,7 @@ fn headless_program_allows_stdout_evidence_sink_even_on_tty() {
         fn view(&self, _frame: &mut Frame) {}
     }
 
-    let config =
-        ProgramConfig::default().with_evidence_sink(EvidenceSinkConfig::enabled_stdout());
+    let config = ProgramConfig::default().with_evidence_sink(EvidenceSinkConfig::enabled_stdout());
     let program = Program::new_headless(HeadlessSmokeModel, config);
     assert!(
         program.is_ok(),

@@ -134,8 +134,8 @@ impl PluralRule {
         let primary = lang.split(['-', '_']).next().unwrap_or(lang);
 
         match primary.to_ascii_lowercase().as_str() {
-            "en" | "de" | "nl" | "sv" | "da" | "no" | "nb" | "nn" | "el" | "hu" | "fi"
-            | "et" | "he" | "tr" | "bg" => Self::English,
+            "en" | "de" | "nl" | "sv" | "da" | "no" | "nb" | "nn" | "el" | "hu" | "fi" | "et"
+            | "he" | "tr" | "bg" => Self::English,
             // CLDR 45: Spanish and Italian share `one` (n == 1), `many` (exact
             // multiples of 1_000_000), and `other`.
             "es" | "it" => Self::Spanish,

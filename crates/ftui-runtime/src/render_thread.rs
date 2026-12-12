@@ -366,7 +366,9 @@ fn discard_pending_render<W: Write>(
         if pending.seq != 0
             && let Some(shared) = shared
         {
-            shared.presented_seq.fetch_max(pending.seq, Ordering::Release);
+            shared
+                .presented_seq
+                .fetch_max(pending.seq, Ordering::Release);
         }
         recycle_buffer(recycle_tx, pending.buffer);
     }
@@ -437,7 +439,9 @@ fn present_pending_owned<W: Write>(
         if pending.seq != 0
             && let Some(shared) = shared
         {
-            shared.presented_seq.fetch_max(pending.seq, Ordering::Release);
+            shared
+                .presented_seq
+                .fetch_max(pending.seq, Ordering::Release);
         }
         recycle_buffer(recycle_tx, pending.buffer);
         sync_shared_state(writer, shared, false, 0);
@@ -455,7 +459,9 @@ fn present_pending_owned<W: Write>(
                 .last_worker_present_us
                 .store(elapsed_us, Ordering::Release);
             if pending.seq != 0 {
-                shared.presented_seq.fetch_max(pending.seq, Ordering::Release);
+                shared
+                    .presented_seq
+                    .fetch_max(pending.seq, Ordering::Release);
             }
         }
     }
@@ -1258,10 +1264,7 @@ impl RenderThreadPresenter {
 
     fn take_pool_payload(&mut self) -> Option<Box<GraphemePool>> {
         let generation = self.pool.generation();
-        let worker_evicted = self
-            .shared
-            .pool_resync_needed
-            .swap(false, Ordering::AcqRel);
+        let worker_evicted = self.shared.pool_resync_needed.swap(false, Ordering::AcqRel);
         if !worker_evicted && generation == self.synced_pool_gen {
             return None;
         }

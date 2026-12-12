@@ -473,11 +473,20 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
             }
         };
         let use_unicode = frame.buffer.degradation.use_unicode_borders();
-        let sanitize_sym = |custom: Option<&'a str>, ascii_fallback: &'static str, unicode_default: &'static str| -> &'a str {
+        let sanitize_sym = |custom: Option<&'a str>,
+                            ascii_fallback: &'static str,
+                            unicode_default: &'static str|
+         -> &'a str {
             match custom {
                 Some(sym) if use_unicode || sym.is_ascii() => sym,
                 Some(_) => ascii_fallback,
-                None => if use_unicode { unicode_default } else { ascii_fallback },
+                None => {
+                    if use_unicode {
+                        unicode_default
+                    } else {
+                        ascii_fallback
+                    }
+                }
             }
         };
         let track_char = if is_vertical {

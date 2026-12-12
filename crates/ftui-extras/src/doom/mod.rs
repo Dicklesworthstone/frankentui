@@ -1098,7 +1098,9 @@ impl DoomEngine {
         // Ensure framebuffer matches desired resolution (scaled down by stride
         // under degraded modes so coarse rasterization also reduces raycast work).
         let stride_u32 = (stride.max(1) as u32).min(4);
-        let target_w = (self.fb_width / stride_u32).max(32).min(self.fb_width.max(1));
+        let target_w = (self.fb_width / stride_u32)
+            .max(32)
+            .min(self.fb_width.max(1));
         let target_h = (self.fb_height / stride_u32)
             .max(24)
             .min(self.fb_height.max(1));

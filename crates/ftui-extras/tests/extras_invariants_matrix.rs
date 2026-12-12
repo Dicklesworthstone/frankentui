@@ -438,7 +438,10 @@ fn markdown_simple_borders_downgrades_bullets_tasks_and_admonitions() {
     let text = renderer.render_with_degradation(md, DegradationLevel::SimpleBorders);
     let plain = text.to_plain_text();
     assert!(
-        !plain.contains('•') && !plain.contains('✓') && !plain.contains('☐') && !plain.contains('ℹ'),
+        !plain.contains('•')
+            && !plain.contains('✓')
+            && !plain.contains('☐')
+            && !plain.contains('ℹ'),
         "SimpleBorders must downgrade bullets, tasks, and admonition icons to ASCII: {plain:?}"
     );
     assert!(plain.contains("- item one"), "{plain:?}");
@@ -489,7 +492,10 @@ fn mermaid_a11y_ids_stay_stable_under_scissor_and_skip_frame_is_noop() {
     drop(f2);
     let root2 = b2.build().root().map(|n| n.id);
     assert!(root1.is_some());
-    assert_eq!(root1, root2, "scissor clipping must not churn Mermaid a11y root ID");
+    assert_eq!(
+        root1, root2,
+        "scissor clipping must not churn Mermaid a11y root ID"
+    );
 
     let mut b3 = A11yTreeBuilder::new();
     let mut f3 = Frame::new(40, 12, &mut pool);
@@ -498,5 +504,8 @@ fn mermaid_a11y_ids_stay_stable_under_scissor_and_skip_frame_is_noop() {
     push_mermaid_a11y_nodes(&ir, area, &mut f3);
     f3.finish_a11y();
     drop(f3);
-    assert!(b3.build().is_empty(), "SkipFrame must not push Mermaid a11y nodes");
+    assert!(
+        b3.build().is_empty(),
+        "SkipFrame must not push Mermaid a11y nodes"
+    );
 }
