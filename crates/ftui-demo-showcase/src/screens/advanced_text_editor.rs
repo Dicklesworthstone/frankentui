@@ -1133,13 +1133,18 @@ and proper Unicode handling throughout.
         let query = self.search_input.value().to_string();
         let replacement = self.replace_input.value().to_string();
         let text = self.editor.text();
-        if query.is_empty()
-            || result.range.start > result.range.end
-            || result.range.end > text.len()
-            || !text.is_char_boundary(result.range.start)
-            || !text.is_char_boundary(result.range.end)
-            || !text[result.range.start..result.range.end].eq_ignore_ascii_case(&query)
-        {
+        let range_valid = !query.is_empty()
+            && result.range.start <= result.range.end
+            && result.range.end <= text.len()
+            && text.is_char_boundary(result.range.start)
+            && text.is_char_boundary(result.range.end)
+            && {
+                let matched = &text[result.range.start..result.range.end];
+                search_unicode_case_insensitive(matched, &query)
+                    .iter()
+                    .any(|m| m.range.start == 0 && m.range.end == matched.len())
+            };
+        if !range_valid {
             // Cached match offsets are stale relative to the current document;
             // refresh cleanly instead of splicing unrelated text or panicking.
             self.do_search();
@@ -2833,5 +2838,27 @@ mod tests {
         screen.editor.set_text("restored target");
         screen.sync_search_results_after_edit();
         assert_eq!(screen.search_results.len(), 1);
+    }
+
+    #[test]
+    fn replace_current_handles_unicode_nfd_and_case_folding() {
+        let mut screen = AdvancedTextEditor::new();
+        screen.editor.set_text("Decomposed cafe\u{0301} and Übung");
+
+        // NFD text matched by NFC query must replace in place instead of refreshing as stale.
+        screen.search_input.set_value("caf\u{00e9}");
+        screen.replace_input.set_value("coffee");
+        screen.do_search();
+        assert_eq!(screen.search_results.len(), 1);
+        screen.replace_current();
+        assert_eq!(screen.editor.text(), "Decomposed coffee and Übung");
+
+        // Non-ASCII uppercase matched by lowercase query must also replace in place.
+        screen.search_input.set_value("übung");
+        screen.replace_input.set_value("practice");
+        screen.do_search();
+        assert_eq!(screen.search_results.len(), 1);
+        screen.replace_current();
+        assert_eq!(screen.editor.text(), "Decomposed coffee and practice");
     }
 }
