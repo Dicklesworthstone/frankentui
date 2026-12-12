@@ -498,16 +498,20 @@ impl MarkdownLiveEditor {
                 .wrap(WrapMode::None)
                 .scroll((self.preview_scroll, 0))
                 .render(rows[0], frame);
-            self.md_renderer
-                .push_a11y_nodes(&self.editor.text(), rows[0], frame);
+            if frame.a11y_enabled() {
+                self.md_renderer
+                    .push_a11y_nodes(&self.editor.text(), rows[0], frame);
+            }
             self.render_width_diff(frame, rows[1], &wrapped_md);
         } else {
             Paragraph::new(wrapped_md)
                 .wrap(WrapMode::None)
                 .scroll((self.preview_scroll, 0))
                 .render(inner, frame);
-            self.md_renderer
-                .push_a11y_nodes(&self.editor.text(), inner, frame);
+            if frame.a11y_enabled() {
+                self.md_renderer
+                    .push_a11y_nodes(&self.editor.text(), inner, frame);
+            }
         }
     }
 
