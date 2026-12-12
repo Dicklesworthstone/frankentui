@@ -978,6 +978,12 @@ impl Buffer {
     ///
     /// Marks each clipped row span dirty once and never touches cells outside
     /// the active scissor region.
+    ///
+    /// **Wide-character invariant:** Like [`Self::row_cells_mut_span`], callers
+    /// using this method should only mutate style/metadata fields (`fg`, `bg`,
+    /// `attrs`) and must not alter wide-character head/continuation boundaries.
+    /// To clear glyph content safely across wide-character boundaries, use
+    /// [`Self::clear_content_rect_clipped`] or [`Self::fill_rect_clipped`].
     #[inline]
     pub fn mutate_rect_clipped(&mut self, rect: Rect, mut f: impl FnMut(u16, u16, &mut Cell)) {
         let clipped = self.current_scissor().intersection(&rect);
@@ -997,6 +1003,62 @@ impl Buffer {
             let row_start = y as usize * row_width;
             for x in clipped.x..x_end {
                 f(x, y, &mut self.cells[row_start + x as usize]);
+            }
+        }
+    }
+
+    /// Clear cell glyph content across `rect ∩ self.current_scissor()` while
+    /// preserving wide-character head/continuation boundary invariants.
+    ///
+    /// When `preserve_style` is `true`, existing cell `fg`, `bg`, and `attrs`
+    /// inside the cleared region are preserved and content is set to
+    /// [`CellContent::EMPTY`]. When `false`, each cleared cell is reset to a
+    /// space `' '` while preserving only its existing `bg` (for backdrop-tinted
+    /// overlays such as dialogs).
+    ///
+    /// Any multi-column character straddling `clipped.x` or `clipped.right()`
+    /// is cleaned up cleanly so no orphaned head or continuation cells remain.
+    pub fn clear_content_rect_clipped(&mut self, rect: Rect, preserve_style: bool) {
+        let clipped = self.current_scissor().intersection(&rect);
+        if clipped.is_empty() {
+            return;
+        }
+        let empty = Cell::default();
+        let row_width = self.width as usize;
+        for y in clipped.y..clipped.bottom() {
+            if y >= self.height {
+                break;
+            }
+            let x_end = clipped.right().min(self.width);
+            if clipped.x >= x_end {
+                continue;
+            }
+            // Clean up any wide character whose head sits to the left of
+            // `clipped.x` and extends into the cleared span.
+            if let Some(span) = self.cleanup_overlap(clipped.x, y, &empty) {
+                self.mark_dirty_span(y, span.x0, span.x1);
+            }
+            // Clean up any wide character whose head sits at the right edge of
+            // the cleared span and extends past `x_end`.
+            let last_x = x_end.saturating_sub(1);
+            if let Some(span) = self.cleanup_overlap(last_x, y, &empty) {
+                self.mark_dirty_span(y, span.x0, span.x1);
+            }
+            self.cleanup_orphaned_tails(x_end, y);
+
+            self.mark_dirty_span(y, clipped.x, x_end);
+            let row_start = y as usize * row_width;
+            if preserve_style {
+                for x in clipped.x..x_end {
+                    self.cells[row_start + x as usize].content = crate::cell::CellContent::EMPTY;
+                }
+            } else {
+                for x in clipped.x..x_end {
+                    let cell = &mut self.cells[row_start + x as usize];
+                    let bg = cell.bg;
+                    *cell = Cell::from_char(' ');
+                    cell.bg = bg;
+                }
             }
         }
     }
@@ -1968,9 +2030,13 @@ impl Buffer {
         dst_x: u16,
         dst_y: u16,
     ) {
-        let saved = std::mem::replace(&mut self.opacity_stack, vec![1.0]);
-        self.copy_from(src, src_rect, dst_x, dst_y);
-        self.opacity_stack = saved;
+        if self.current_opacity() < 1.0 {
+            self.opacity_stack.push(1.0);
+            self.copy_from(src, src_rect, dst_x, dst_y);
+            self.opacity_stack.pop();
+        } else {
+            self.copy_from(src, src_rect, dst_x, dst_y);
+        }
     }
 
     /// Check if two buffers have identical content.

@@ -164,9 +164,7 @@ impl Widget for Layout<'_> {
         // Layout owns the full grid rect. Clear stale child glyphs before
         // rendering the current child set while preserving parent-applied
         // styling already present in the buffer.
-        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
-            cell.content = ftui_render::cell::CellContent::EMPTY;
-        });
+        frame.buffer.clear_content_rect_clipped(area, true);
 
         if self.children.is_empty() {
             return;

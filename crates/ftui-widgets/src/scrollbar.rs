@@ -473,41 +473,32 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
             }
         };
         let use_unicode = frame.buffer.degradation.use_unicode_borders();
-        let track_char = self.track_symbol.unwrap_or(if is_vertical {
-            if use_unicode { "│" } else { "|" }
-        } else if use_unicode {
-            "─"
+        let sanitize_sym = |custom: Option<&'a str>, ascii_fallback: &'static str, unicode_default: &'static str| -> &'a str {
+            match custom {
+                Some(sym) if use_unicode || sym.is_ascii() => sym,
+                Some(_) => ascii_fallback,
+                None => if use_unicode { unicode_default } else { ascii_fallback },
+            }
+        };
+        let track_char = if is_vertical {
+            sanitize_sym(self.track_symbol, "|", "│")
         } else {
-            "-"
-        });
-        let thumb_char = self
-            .thumb_symbol
-            .unwrap_or(if use_unicode { "█" } else { "#" });
+            sanitize_sym(self.track_symbol, "-", "─")
+        };
+        let thumb_char = sanitize_sym(self.thumb_symbol, "#", "█");
         let begin_char = if rtl_horizontal {
-            self.begin_symbol
-                .map(mirror_rtl_arrow)
-                .unwrap_or(if use_unicode { "►" } else { ">" })
+            sanitize_sym(self.begin_symbol.map(mirror_rtl_arrow), ">", "►")
+        } else if is_vertical {
+            sanitize_sym(self.begin_symbol, "^", "▲")
         } else {
-            self.begin_symbol.unwrap_or(if is_vertical {
-                if use_unicode { "▲" } else { "^" }
-            } else if use_unicode {
-                "◄"
-            } else {
-                "<"
-            })
+            sanitize_sym(self.begin_symbol, "<", "◄")
         };
         let end_char = if rtl_horizontal {
-            self.end_symbol
-                .map(mirror_rtl_arrow)
-                .unwrap_or(if use_unicode { "◄" } else { "<" })
+            sanitize_sym(self.end_symbol.map(mirror_rtl_arrow), "<", "◄")
+        } else if is_vertical {
+            sanitize_sym(self.end_symbol, "v", "▼")
         } else {
-            self.end_symbol.unwrap_or(if is_vertical {
-                if use_unicode { "▼" } else { "v" }
-            } else if use_unicode {
-                "►"
-            } else {
-                ">"
-            })
+            sanitize_sym(self.end_symbol, ">", "►")
         };
 
         // Update track layout for mouse interaction fallback

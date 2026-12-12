@@ -513,6 +513,11 @@ fn run_widget_matrix(mut f: impl FnMut(&str, bool, &mut dyn FnMut(Rect, &mut Fra
         let mut st = CachedWidgetState::new();
         StatefulWidget::render(&cached, area, frame, &mut st);
     });
+    f("VoiDebugOverlay", false, &mut |area, frame| {
+        use ftui_widgets::voi_debug_overlay::{VoiDebugOverlay, VoiOverlayData};
+        let data = VoiOverlayData::default();
+        VoiDebugOverlay::new(&data).render(area, frame);
+    });
 }
 
 #[test]
@@ -572,6 +577,9 @@ fn no_styling_drops_custom_colors_across_degradation_matrix() {
         "Sparkline",
         "Spinner",
         "Badge",
+        "InspectorOverlay",
+        "KeyboardDragHighlight",
+        "VoiDebugOverlay",
     ];
 
     run_widget_matrix(|name, _essential, render_fn| {
@@ -598,6 +606,7 @@ fn simple_borders_downgrades_unicode_chrome_to_ascii() {
         "Rule",
         "Table",
         "ValidationErrorDisplay",
+        "KeyboardDragHighlight",
     ];
 
     run_widget_matrix(|name, _essential, render_fn| {
@@ -795,4 +804,50 @@ fn cached_widget_scroll_translation_matches_direct_render_across_opacities_and_s
             );
         }
     }
+}
+
+#[test]
+fn cached_widget_invalidates_and_propagates_widget_budget() {
+    let mut pool = GraphemePool::new();
+    let cached = CachedWidget::new(Budgeted::new(42, NonEssentialFill('Q')));
+    let mut state = CachedWidgetState::new();
+    let area = Rect::new(0, 0, 4, 2);
+
+    // First frame allows widget 42 -> renders 'Q'.
+    let mut f1 = Frame::new(4, 2, &mut pool);
+    f1.widget_budget = ftui_render::frame::WidgetBudget::allow_only(vec![42]);
+    StatefulWidget::render(&cached, area, &mut f1, &mut state);
+    assert_eq!(f1.buffer.get(0, 0).unwrap().content.as_char(), Some('Q'));
+
+    // Second frame restricts budget to widget 99 -> cache MUST invalidate and skip 'Q'!
+    let mut f2 = Frame::new(4, 2, &mut pool);
+    f2.widget_budget = ftui_render::frame::WidgetBudget::allow_only(vec![99]);
+    StatefulWidget::render(&cached, area, &mut f2, &mut state);
+    assert_ne!(
+        f2.buffer.get(0, 0).unwrap().content.as_char(),
+        Some('Q'),
+        "CachedWidget must propagate and invalidate on frame.widget_budget changes"
+    );
+}
+
+#[test]
+fn clear_content_rect_clipped_cleans_wide_char_boundaries() {
+    let mut buf = ftui_render::buffer::Buffer::new(8, 2);
+    // Place 2-column CJK characters at x=1..3 (straddling left edge x=2) and
+    // x=5..7 (straddling right edge x=6).
+    buf.set(1, 0, Cell::from_char('中'));
+    buf.set(5, 0, Cell::from_char('文'));
+    assert!(buf.get(2, 0).unwrap().is_continuation());
+    assert!(buf.get(6, 0).unwrap().is_continuation());
+
+    buf.clear_content_rect_clipped(Rect::new(2, 0, 4, 1), true);
+
+    assert!(
+        buf.get(1, 0).unwrap().content.width() <= 1,
+        "straddling wide head at x=1 must be cleared when its continuation at x=2 is cleared"
+    );
+    assert!(
+        !buf.get(6, 0).unwrap().is_continuation(),
+        "orphaned continuation tail at x=6 must be cleared when head at x=5 is cleared"
+    );
 }

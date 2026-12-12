@@ -135,9 +135,7 @@ impl<W: Widget> Widget for Align<W> {
         // Align owns the full wrapper rect. Clear stale child glyphs before
         // rendering the current aligned child while preserving any existing
         // parent-applied styling already present in the buffer.
-        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
-            cell.content = ftui_render::cell::CellContent::EMPTY;
-        });
+        frame.buffer.clear_content_rect_clipped(area, true);
 
         let child_area = self.aligned_area(area);
         if child_area.is_empty() {
@@ -163,9 +161,7 @@ impl<W: StatefulWidget> StatefulWidget for Align<W> {
         }
 
         // Align owns the full wrapper rect for stateful children too.
-        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
-            cell.content = ftui_render::cell::CellContent::EMPTY;
-        });
+        frame.buffer.clear_content_rect_clipped(area, true);
 
         let child_area = self.aligned_area(area);
         if child_area.is_empty() {

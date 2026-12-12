@@ -1472,12 +1472,12 @@ impl CommandPalette {
     fn clear_area(&self, area: Rect, frame: &mut Frame) {
         let apply_styling = frame.buffer.degradation.apply_styling();
         let bg = self.palette_background();
-        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
-            *cell = Cell::from_char(' ');
-            if apply_styling {
-                cell.bg = bg;
-            }
-        });
+        let cell = if apply_styling {
+            Cell::from_char(' ').with_bg(bg)
+        } else {
+            Cell::from_char(' ')
+        };
+        frame.buffer.fill_rect_clipped(area, cell);
     }
 
     /// Draw a rounded (or ASCII-degraded) border around the palette.

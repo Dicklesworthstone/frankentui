@@ -95,9 +95,7 @@ impl<W: Widget> Widget for Padding<W> {
         // Padding owns the full wrapper rect. Clear stale child glyphs before
         // rendering the current inner area while preserving any parent-applied
         // styling already present in the buffer and respecting the active scissor.
-        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
-            cell.content = ftui_render::cell::CellContent::EMPTY;
-        });
+        frame.buffer.clear_content_rect_clipped(area, true);
 
         let inner = self.inner_area(area);
         if inner.is_empty() {
@@ -134,9 +132,7 @@ impl<W: StatefulWidget> StatefulWidget for Padding<W> {
             return;
         }
 
-        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
-            cell.content = ftui_render::cell::CellContent::EMPTY;
-        });
+        frame.buffer.clear_content_rect_clipped(area, true);
 
         let inner = self.inner_area(area);
         if inner.is_empty() {

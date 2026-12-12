@@ -194,6 +194,7 @@ pub struct CachedWidgetState {
     last_has_links: Option<bool>,
     last_has_hit_grid: Option<bool>,
     last_has_a11y: Option<bool>,
+    last_widget_budget: Option<ftui_render::frame::WidgetBudget>,
 }
 
 #[cfg(feature = "tracing")]
@@ -317,7 +318,8 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
         )
         .entered();
 
-        if frame.buffer.degradation == DegradationLevel::SkipFrame {
+        let degradation = frame.degradation.max(frame.buffer.degradation);
+        if degradation == DegradationLevel::SkipFrame {
             return;
         }
 
@@ -333,7 +335,6 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
         let key_changed = key != state.last_key;
         let opacity = frame.buffer.current_opacity();
         let opacity_bits = opacity.to_bits();
-        let degradation = frame.buffer.degradation;
         let text_direction = frame.text_direction;
         let has_links = frame.links.is_some();
         let has_hit_grid = frame.hit_grid.is_some();
@@ -343,7 +344,8 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             || state.last_text_direction != Some(text_direction)
             || state.last_has_links != Some(has_links)
             || state.last_has_hit_grid != Some(has_hit_grid)
-            || state.last_has_a11y != Some(has_a11y);
+            || state.last_has_a11y != Some(has_a11y)
+            || state.last_widget_budget.as_ref() != Some(&frame.widget_budget);
         let graphemes_stale = state
             .cache
             .as_ref()
@@ -390,6 +392,7 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
                 let mut cache_frame = Frame::new(area.width, area.height, frame.pool);
                 cache_frame.set_degradation(degradation);
                 cache_frame.set_text_direction(text_direction);
+                cache_frame.widget_budget = frame.widget_budget.clone();
                 if opacity < 1.0 {
                     cache_frame.buffer.push_opacity(opacity);
                 }
@@ -457,6 +460,7 @@ impl<W: Widget, K: CacheKey<W>> StatefulWidget for CachedWidget<W, K> {
             state.last_has_links = Some(has_links);
             state.last_has_hit_grid = Some(has_hit_grid);
             state.last_has_a11y = Some(has_a11y);
+            state.last_widget_budget = Some(frame.widget_budget.clone());
 
             #[cfg(feature = "tracing")]
             debug!(

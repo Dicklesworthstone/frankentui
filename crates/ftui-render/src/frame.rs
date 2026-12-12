@@ -389,7 +389,7 @@ pub struct RemeasureRequest {
 }
 
 /// Widget render budget policy for a single frame.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WidgetBudget {
     allow_list: Option<Vec<u64>>,
 }
@@ -1163,11 +1163,13 @@ impl<'a> Frame<'a> {
         self.register_hit(rect, id, HitRegion::Content, 0)
     }
 
-    /// Return the authoritative focus target set via [`Frame::set_a11y_focused`], if any.
+    /// Return the authoritative focus target set via [`Frame::set_a11y_focused`],
+    /// resolved through any collision re-keying that occurred in this frame.
     #[inline]
     #[must_use]
-    pub const fn a11y_explicit_focus(&self) -> Option<Option<u64>> {
+    pub fn a11y_explicit_focus(&self) -> Option<Option<u64>> {
         self.a11y_explicit_focus
+            .map(|opt| opt.map(|id| self.a11y_rekeyed.get(&id).copied().unwrap_or(id)))
     }
 
     /// Return the active hit owner on top of the [`Frame::with_hit_owner`] stack, if any.

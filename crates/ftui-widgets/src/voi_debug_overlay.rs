@@ -239,45 +239,52 @@ impl Widget for VoiDebugOverlay {
             return;
         }
 
+        let deg = frame.buffer.degradation;
+        // Decorative debug overlay: leave the buffer untouched at SkipFrame or
+        // when decorative chrome is suppressed (EssentialOnly / Skeleton).
+        if deg == ftui_render::budget::DegradationLevel::SkipFrame || !deg.render_decorative() {
+            return;
+        }
+
         if area.width < 20 || area.height < 6 {
             clear_text_area(frame, area, Style::default());
             return;
         }
 
-        let deg = frame.buffer.degradation;
-        if !deg.render_content() {
-            clear_text_area(frame, area, Style::default());
-            return;
-        }
+        let render_body = |frame: &mut Frame, suppress_block_a11y: bool| {
+            if deg.apply_styling()
+                && let Some(bg) = self.style.background
+            {
+                let cell = Cell::default().with_bg(bg);
+                frame.buffer.fill(area, cell);
+            }
 
-        if deg.apply_styling()
-            && let Some(bg) = self.style.background
-        {
-            let cell = Cell::default().with_bg(bg);
-            frame.buffer.fill(area, cell);
-        }
+            let block = Block::new()
+                .borders(Borders::ALL)
+                .border_type(self.style.border_type)
+                .border_style(self.style.border)
+                .title(&self.data.title)
+                .title_alignment(Alignment::Center)
+                .style(self.style.text);
 
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .border_type(self.style.border_type)
-            .border_style(self.style.border)
-            .title(&self.data.title)
-            .title_alignment(Alignment::Center)
-            .style(self.style.text);
+            let inner = block.inner(area);
+            if suppress_block_a11y {
+                crate::render_block_without_a11y(&block, area, frame);
+            } else {
+                block.render(area, frame);
+            }
 
-        let inner = block.inner(area);
-        block.render(area, frame);
+            if inner.is_empty() {
+                return;
+            }
 
-        if inner.is_empty() {
-            return;
-        }
-
-        let line_width = inner.width.saturating_sub(2) as usize;
-        let lines = self.build_lines(line_width.max(1));
-        let text = lines.join("\n");
-        Paragraph::new(text)
-            .style(self.style.text)
-            .render(inner, frame);
+            let line_width = inner.width.saturating_sub(2) as usize;
+            let lines = self.build_lines(line_width.max(1));
+            let text = lines.join("\n");
+            Paragraph::new(text)
+                .style(self.style.text)
+                .render(inner, frame);
+        };
 
         if frame.a11y_enabled() {
             let bounds = area.intersection(&frame.buffer.current_scissor());
@@ -294,17 +301,21 @@ impl Widget for VoiDebugOverlay {
                     self.data.posterior.voi_gain,
                     self.data.ledger.len()
                 );
-                frame.push_a11y(
-                    A11yNodeInfo::new(
-                        A11yNodeInfo::stable_id_for(A11yRole::Group, area),
-                        A11yRole::Group,
-                        bounds,
-                    )
-                    .with_name(title)
-                    .with_description(summary),
-                );
+                let node = A11yNodeInfo::new(
+                    A11yNodeInfo::stable_id_for(A11yRole::Group, area),
+                    A11yRole::Group,
+                    bounds,
+                )
+                .with_name(title)
+                .with_description(summary);
+                frame.with_a11y_scope(node, |frame| {
+                    render_body(frame, true);
+                });
+                return;
             }
         }
+
+        render_body(frame, false);
     }
 }
 

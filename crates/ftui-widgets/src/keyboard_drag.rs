@@ -784,23 +784,30 @@ impl KeyboardDragManager {
             });
         }
 
-        // Draw highlight border
-        let fg_style = Style::new().fg(style.border_fg);
-        let border_char = style.border_char;
+        // Draw highlight border (downgrading Unicode chrome and colors per DegradationLevel)
+        let apply_styling = deg.apply_styling();
+        let border_char = if deg.use_unicode_borders() || style.border_char.is_ascii() {
+            style.border_char
+        } else {
+            '#'
+        };
+        let make_border_cell = || {
+            let mut cell = Cell::from_char(border_char);
+            if apply_styling {
+                cell.fg = style.border_fg;
+            }
+            cell
+        };
 
         // Top and bottom borders
         for x in bounds.x..bounds.x.saturating_add(bounds.width) {
             // Top
-            let mut cell = Cell::from_char(border_char);
-            cell.fg = fg_style.fg.unwrap_or(style.border_fg);
-            frame.buffer.set_fast(x, bounds.y, cell);
+            frame.buffer.set_fast(x, bounds.y, make_border_cell());
 
             // Bottom
             let bottom_y = bounds.y.saturating_add(bounds.height.saturating_sub(1));
             if bounds.height > 1 {
-                let mut cell_b = Cell::from_char(border_char);
-                cell_b.fg = fg_style.fg.unwrap_or(style.border_fg);
-                frame.buffer.set_fast(x, bottom_y, cell_b);
+                frame.buffer.set_fast(x, bottom_y, make_border_cell());
             }
         }
 
@@ -809,16 +816,12 @@ impl KeyboardDragManager {
             bounds.y.saturating_add(1)..bounds.y.saturating_add(bounds.height.saturating_sub(1))
         {
             // Left
-            let mut cell = Cell::from_char(border_char);
-            cell.fg = fg_style.fg.unwrap_or(style.border_fg);
-            frame.buffer.set_fast(bounds.x, y, cell);
+            frame.buffer.set_fast(bounds.x, y, make_border_cell());
 
             // Right
             let right_x = bounds.x.saturating_add(bounds.width.saturating_sub(1));
             if bounds.width > 1 {
-                let mut cell_r = Cell::from_char(border_char);
-                cell_r.fg = fg_style.fg.unwrap_or(style.border_fg);
-                frame.buffer.set_fast(right_x, y, cell_r);
+                frame.buffer.set_fast(right_x, y, make_border_cell());
             }
         }
     }

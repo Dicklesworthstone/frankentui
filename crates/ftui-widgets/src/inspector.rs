@@ -1059,7 +1059,7 @@ impl<'a> InspectorOverlay<'a> {
 
     /// Draw a rectangle outline with the given color.
     fn draw_rect_outline(&self, rect: Rect, clip: Rect, frame: &mut Frame, color: PackedRgba) {
-        if rect.width == 0 || rect.height == 0 {
+        if rect.width == 0 || rect.height == 0 || !frame.buffer.degradation.apply_styling() {
             return;
         }
 
@@ -1145,15 +1145,22 @@ impl<'a> InspectorOverlay<'a> {
         }
 
         // Draw label background
+        let apply_styling = frame.buffer.degradation.apply_styling();
         let label_area = Rect::new(x, y, label_width, 1);
-        set_style_area(
-            &mut frame.buffer,
-            label_area,
-            Style::new().bg(style.label_bg),
-        );
+        if apply_styling {
+            set_style_area(
+                &mut frame.buffer,
+                label_area,
+                Style::new().bg(style.label_bg),
+            );
+        }
 
         // Draw label text
-        let label_style = Style::new().fg(style.label_fg).bg(style.label_bg);
+        let label_style = if apply_styling {
+            Style::new().fg(style.label_fg).bg(style.label_bg)
+        } else {
+            Style::default()
+        };
         let max_x = x.saturating_add(label_width);
         let x = draw_text_span(frame, x, y, "[", label_style, max_x);
         let x = draw_text_span(frame, x, y, name, label_style, max_x);
@@ -1163,9 +1170,14 @@ impl<'a> InspectorOverlay<'a> {
     /// Draw a warning message when something isn't available.
     fn draw_warning(&self, area: Rect, frame: &mut Frame, msg: &str) {
         let style = &self.state.style;
-        let warning_style = Style::new()
-            .fg(PackedRgba::rgb(255, 200, 0))
-            .bg(style.label_bg);
+        let apply_styling = frame.buffer.degradation.apply_styling();
+        let warning_style = if apply_styling {
+            Style::new()
+                .fg(PackedRgba::rgb(255, 200, 0))
+                .bg(style.label_bg)
+        } else {
+            Style::default()
+        };
         let clip = area.intersection(&frame.buffer.current_scissor());
         if clip.is_empty() {
             return;
@@ -1180,11 +1192,13 @@ impl<'a> InspectorOverlay<'a> {
             return;
         }
 
-        set_style_area(
-            &mut frame.buffer,
-            Rect::new(x, y, warning_width, 1),
-            warning_style,
-        );
+        if apply_styling {
+            set_style_area(
+                &mut frame.buffer,
+                Rect::new(x, y, warning_width, 1),
+                warning_style,
+            );
+        }
 
         draw_text_span(frame, x, y, msg, warning_style, clip.right());
     }
@@ -1192,6 +1206,7 @@ impl<'a> InspectorOverlay<'a> {
     /// Render the detail panel showing selected widget info.
     fn render_detail_panel(&self, area: Rect, frame: &mut Frame) {
         let style = &self.state.style;
+        let apply_styling = frame.buffer.degradation.apply_styling();
         let clip = area.intersection(&frame.buffer.current_scissor());
         if clip.is_empty() {
             return;
@@ -1213,11 +1228,13 @@ impl<'a> InspectorOverlay<'a> {
         }
 
         // Draw panel background
-        set_style_area(
-            &mut frame.buffer,
-            panel_area,
-            Style::new().bg(style.label_bg),
-        );
+        if apply_styling {
+            set_style_area(
+                &mut frame.buffer,
+                panel_area,
+                Style::new().bg(style.label_bg),
+            );
+        }
 
         // Draw border
         self.draw_rect_outline(panel_area, clip, frame, style.label_fg);
@@ -1524,7 +1541,12 @@ impl<'a> InspectorOverlay<'a> {
             return;
         }
 
-        draw_text_span(frame, x, y, text, Style::new().fg(fg), content_area.right());
+        let text_style = if frame.buffer.degradation.apply_styling() {
+            Style::new().fg(fg)
+        } else {
+            Style::default()
+        };
+        draw_text_span(frame, x, y, text, text_style, content_area.right());
     }
 }
 

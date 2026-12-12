@@ -133,9 +133,7 @@ impl Widget for Columns<'_> {
         // Columns owns the full layout rect. Clear stale child glyphs before
         // rendering the current column set while preserving any parent-applied
         // styling already present in the buffer.
-        frame.buffer.mutate_rect_clipped(area, |_, _, cell| {
-            cell.content = ftui_render::cell::CellContent::EMPTY;
-        });
+        frame.buffer.clear_content_rect_clipped(area, true);
 
         if self.columns.is_empty() {
             return;
