@@ -104,7 +104,7 @@ What is **not** done:
   `Tabs::render_panel`, `Tree`, and `ftui-extras::Form` contribute scoped
   controls from their render paths.
 - Focus reconciliation is opt-in per view via `FocusManager::sync_to_frame(frame)`
-  (wired in `FormsInput`) or `Frame::set_a11y_focused(id)` (falling back to the
+  (wired in `FormsInput`, `KanbanBoard`, and `DragDropDemo`) or `Frame::set_a11y_focused(id)` (falling back to the
   first `A11yState::focused` node in reading order when not called).
 
 ### Host-driven web runner (`StepProgram`)
