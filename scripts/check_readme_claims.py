@@ -1261,8 +1261,10 @@ def self_test():
     # Two crates, so `ftui-widgets` counts as *known* -- the crate rule only
     # polices a segment that names a crate the index has actually seen, so a
     # one-crate fixture would silently skip the case it means to cover.
-    real = {'alpha': {('ftui-core', 'gesture')},
-            'beta': {('ftui-widgets', 'input')}}
+    real = {'alpha': {('ftui-core', 'gesture', True, False)},
+            'beta': {('ftui-widgets', 'input', True, False)},
+            'helper_only': {('ftui-core', 'gesture', False, False)},
+            'ignored_test': {('ftui-core', 'gesture', True, True)}}
     original = globals()['collect_test_fn_names']
     globals()['collect_test_fn_names'] = lambda _d: real
     try:
@@ -1271,18 +1273,20 @@ def self_test():
               'test:ftui-core::sub::gesture::tests::alpha',
               'test:alpha']
         for proof in ok:
-            assert check_proof_refs([{'id': 'C01', 'proof': proof}],
+            assert check_proof_refs([{'id': 'C01', 'status': 'proven', 'proof': proof}],
                                     fake, Path('.')) == [], proof
         bad = ['test:ftui-core::gesture::missing',      # no such fn
                'test:ftui-widgets::gesture::alpha',     # real crate, not this one
-               'test:ftui-core::hover::tests::alpha']   # no segment names gesture
+               'test:ftui-core::hover::tests::alpha',   # no segment names gesture
+               'test:ftui-core::gesture::helper_only',  # not a #[test]
+               'test:ftui-core::gesture::ignored_test'] # marked #[ignore]
         for proof in bad:
-            assert check_proof_refs([{'id': 'C01', 'proof': proof}],
+            assert check_proof_refs([{'id': 'C01', 'status': 'proven', 'proof': proof}],
                                     fake, Path('.')) != [], proof
     finally:
         globals()['collect_test_fn_names'] = original
 
-    print(json.dumps({'scope': 'schema-self-test', 'passed': len(fixtures) + 22}))
+    print(json.dumps({'scope': 'schema-self-test', 'passed': len(fixtures) + 24}))
 
 
 def main():
