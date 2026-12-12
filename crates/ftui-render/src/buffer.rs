@@ -1609,7 +1609,8 @@ impl Buffer {
     /// without marking those rows dirty-all. When `self` is subsequently
     /// rendered and diffed against `prev`, every cell that was present in
     /// `prev` or newly written in `self` is covered by dirty tracking, so
-    /// [`BufferDiff::compute_dirty`] and [`BufferDiff::compute_dirty_spans`]
+    /// [`crate::diff::BufferDiff::compute_dirty`] and
+    /// [`crate::diff::BufferDiff::compute_dirty_into`]
     /// remain exact without scanning untouched rows.
     pub fn reset_for_frame_against(&mut self, prev: &Buffer) {
         self.reset_for_frame_against_parts(

@@ -915,3 +915,173 @@ fn readme_benchmark_suite_matches_paired_jsonl() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// docs/one-writer-rule.md compiled & verbatim-pinned snippets (bd-hv1k5.10)
+// ---------------------------------------------------------------------------
+
+const ONE_WRITER_RULE: &str = include_str!("../../../docs/one-writer-rule.md");
+
+fn assert_in_one_writer_rule(regions: &[&str]) {
+    let text = regions
+        .iter()
+        .map(|r| snippet(r))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(
+        ONE_WRITER_RULE.contains(&text),
+        "docs/one-writer-rule.md drifted from compiled snippet {regions:?}; expected verbatim:\n\
+         ```rust\n{text}\n```"
+    );
+}
+
+#[test]
+fn one_writer_rule_snippets_compile_and_match_doc() {
+    {
+        // README-SNIPPET: one_writer_cmd_log
+        use ftui::Cmd;
+
+        fn route_model_logs(count: usize) -> Cmd<()> {
+            Cmd::batch(vec![
+                // Safe by default: strips escape sequences and control characters
+                Cmd::log(format!("Loaded {count} items")),
+                // Semi-trusted: keeps bounded SGR colors, strips cursor/OSC escapes
+                Cmd::log_sgr_only("\x1b[32mOK\x1b[0m build succeeded"),
+            ])
+        }
+        // README-SNIPPET-END: one_writer_cmd_log
+        let _cmd = route_model_logs(3);
+    }
+
+    {
+        // README-SNIPPET: one_writer_log_sink
+        use std::io::Write;
+
+        use ftui::runtime::LogSink;
+        use ftui::{ScreenMode, TerminalCapabilities, TerminalWriter, UiAnchor};
+
+        fn write_via_log_sink(count: usize) -> std::io::Result<Vec<u8>> {
+            let mut writer = TerminalWriter::new(
+                Vec::new(),
+                ScreenMode::Inline { ui_height: 4 },
+                UiAnchor::Bottom,
+                TerminalCapabilities::basic(),
+            );
+            {
+                let mut log = LogSink::new(&mut writer);
+                writeln!(log, "Starting process...")?;
+                writeln!(log, "Loaded {count} items")?;
+                log.flush()?;
+            }
+            writer
+                .into_inner()
+                .ok_or_else(|| std::io::Error::other("writer already taken"))
+        }
+        // README-SNIPPET-END: one_writer_log_sink
+        let out = write_via_log_sink(5).expect("write_via_log_sink");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Loaded 5 items"));
+    }
+
+    {
+        // README-SNIPPET: one_writer_process_pty
+        use ftui::runtime::process_subscription::{ProcessEvent, ProcessSubscription};
+        use ftui::{Cmd, Subscription};
+
+        #[derive(Debug)]
+        enum BuildMsg {
+            Process(ProcessEvent),
+        }
+
+        fn build_subscriptions() -> Vec<Box<dyn Subscription<BuildMsg>>> {
+            vec![Box::new(
+                ProcessSubscription::new("cargo", BuildMsg::Process)
+                    .args(["build", "--color=always"])
+                    .pty(true),
+            )]
+        }
+
+        fn handle_build_event(event: ProcessEvent) -> Cmd<BuildMsg> {
+            match event {
+                // Preserve SGR colors from a trusted build tool while stripping cursor/OSC escapes
+                ProcessEvent::Stdout(line) | ProcessEvent::Stderr(line) => Cmd::log_sgr_only(line),
+                ProcessEvent::Exited(code) => Cmd::log(format!("cargo exited with {code}")),
+                _ => Cmd::none(),
+            }
+        }
+        // README-SNIPPET-END: one_writer_process_pty
+        let subs = build_subscriptions();
+        assert_eq!(subs.len(), 1);
+        let BuildMsg::Process(ev) = BuildMsg::Process(ProcessEvent::Exited(0));
+        let _cmd = handle_build_event(ev);
+    }
+
+    {
+        // README-SNIPPET: one_writer_sanitize_modes
+        use ftui::{ScreenMode, TerminalCapabilities, TerminalWriter, UiAnchor};
+
+        fn write_log_modes(
+            untrusted_llm_output: &str,
+            colored_tool_output: &str,
+            trusted_ansi_stream: &str,
+        ) -> std::io::Result<()> {
+            let mut writer = TerminalWriter::new(
+                Vec::new(),
+                ScreenMode::Inline { ui_height: 4 },
+                UiAnchor::Bottom,
+                TerminalCapabilities::basic(),
+            );
+
+            // Safe by default: strips all escape sequences
+            writer.write_log(untrusted_llm_output)?;
+
+            // Semi-trusted: keeps SGR colors, strips cursor/title/OSC escapes, resets each line
+            writer.write_log_sgr_only(colored_tool_output)?;
+
+            // Trusted only: explicit raw passthrough
+            writer.write_log_raw(trusted_ansi_stream)?;
+            Ok(())
+        }
+        // README-SNIPPET-END: one_writer_sanitize_modes
+        write_log_modes("hello\x1b[2J", "\x1b[32mok\x1b[0m", "\x1b[1mraw\x1b[0m")
+            .expect("write_log_modes");
+    }
+
+    assert_in_one_writer_rule(&["one_writer_cmd_log"]);
+    assert_in_one_writer_rule(&["one_writer_log_sink"]);
+    assert_in_one_writer_rule(&["one_writer_process_pty"]);
+    assert_in_one_writer_rule(&["one_writer_sanitize_modes"]);
+
+    // Guard against uncompiled Rust code blocks sneaking into docs/one-writer-rule.md:
+    // 4 blocks above + 1 feature-gated `stdio-capture` block verified below.
+    let rust_blocks = ONE_WRITER_RULE.matches("```rust\n").count();
+    assert_eq!(
+        rust_blocks, 5,
+        "docs/one-writer-rule.md must have exactly 5 compiled Rust code blocks"
+    );
+}
+
+#[cfg(feature = "stdio-capture")]
+#[test]
+fn one_writer_rule_stdio_capture_snippet_compiles_and_matches_doc() {
+    // README-SNIPPET: one_writer_stdio_capture
+    use ftui::runtime::stdio_capture::StdioCapture;
+
+    fn capture_with_macro() -> std::io::Result<String> {
+        let capture = StdioCapture::install().map_err(std::io::Error::other)?;
+
+        // Routed through the bounded global capture channel instead of raw stdout
+        ftui::runtime::ftui_println!("status: ready");
+        ftui::runtime::ftui_eprintln!("warning: low disk");
+
+        let mut sink = Vec::new();
+        capture.drain(&mut sink)?;
+        Ok(String::from_utf8_lossy(&sink).into_owned())
+    }
+    // README-SNIPPET-END: one_writer_stdio_capture
+
+    let captured = capture_with_macro().expect("capture_with_macro");
+    assert!(captured.contains("status: ready"));
+    assert!(captured.contains("warning: low disk"));
+    assert_in_one_writer_rule(&["one_writer_stdio_capture"]);
+}

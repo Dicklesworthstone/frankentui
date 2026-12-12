@@ -259,7 +259,7 @@ User code or libraries writing directly to stdout:
 | One-writer rule | `TerminalSession`/`TerminalWriter` ownership + `terminal_output_lock()` | Implemented | `crates/ftui/tests/one_writer_pty.rs` (`a_recovered_task_panic_is_reported_after_the_teardown_not_over_the_ui`); ledger `V03` |
 | LogSink routing | In-process logs routed through sanitized `LogSink` / `Cmd::log` | Implemented | `crates/ftui-runtime/src/program.rs` (`cmd_log_dispatches_to_writer_modes`); `crates/ftui-runtime/src/log_sink.rs` (`log_sink_sanitizes_multiple_escapes`) |
 | PTY capture | Subprocess output routed through `ProcessSubscription::pty(true)` | Implemented | `crates/ftui-runtime/src/process_subscription.rs` (`pty_child_delivers_carriage_return_progress_and_echo`) |
-| Stdio capture | Best-effort fd redirection (`crates/ftui-runtime/src/stdio_capture.rs`, feature `stdio-capture`) | Experimental | `crates/ftui-runtime/src/stdio_capture.rs` |
+| Stdio capture | Opt-in bounded mutex-backed `mpsc::sync_channel` for `ftui_println!`/`ftui_eprintln!`/`CapturedWriter` (no fd redirection; does not intercept `println!()`; wired into `Program` behind feature `stdio-capture`) | Implemented (opt-in) | `crates/ftui-runtime/tests/mode_b_stdio_lifecycle_e2e.rs` (`stdio_capture_backpressure_and_program_drain_preserve_one_writer`) |
 | Documentation | Explicit one-writer contract and routing patterns | Implemented | `docs/one-writer-rule.md`; `docs/adr/ADR-005-one-writer-rule.md` |
 
 ### Test Suites

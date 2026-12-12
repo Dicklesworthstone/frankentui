@@ -51,7 +51,7 @@
 //! This implementation uses a simplified open-addressing scheme with
 //! (quotient, remainder) pairs stored directly, avoiding the complexity
 //! of the canonical 3-bit metadata approach while preserving the same
-//! API contract and space characteristics.
+//! API contract (at the ~17x per-slot memory cost noted above).
 //!
 //! # References
 //!

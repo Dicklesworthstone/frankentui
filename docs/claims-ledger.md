@@ -95,13 +95,19 @@ README says, not something adjacent. The proven set:
   — and the `c_scan`/`c_emit` cost weights were true but unguarded, so
   `config_default_all_fields` was extended to pin them, same as S14.
 - S27 (degradation cascade): **real, and easy to mis-audit.** The runtime's PID
-  controller sets a level (`program.rs:7048`), pushes it to the frame
-  (`frame.set_degradation`), and **34 of 68 widget modules read
+  controller sets a level (`program.rs`), pushes it to the frame
+  (`frame.set_degradation`), and **64 widget modules (50 in `ftui-widgets` and
+  14 in `ftui-extras`, plus `ftui_widgets::lib.rs`) read
   `frame.buffer.degradation`** and shed work accordingly. Do not confuse it with
   `ftui-runtime::degradation_cascade`, which is quarantined and wired to
   nothing: the cascade that runs lives in `ftui-render::budget` plus
   `program.rs` plus the widgets. Marking this section experimental because of
   the module name would be wrong.
+- V08 (Web/WASM backend): **strictly scoped to host-driven WASM patch
+  emission (`ftui-web` + `ftui-showcase-wasm`) and the in-tree DOM `<pre>` text
+  host (`crates/ftui-showcase-wasm/sdk/showcase-host.js`)**; first-party
+  in-tree WebGPU browser rendering (`frankenterm-web`) remains open under
+  `bd-g00-root-epic-ewths.29.9` and owner decision `bd-g00-root-epic-ewths.49.3`.
 - V58 is the same distinction from the other side, and the two rows must not be
   collapsed: V58 says *"degradation cascade **module**"* and is retracted,
   because `ftui-runtime::degradation_cascade` is quarantined and imported by
@@ -201,7 +207,7 @@ Run `python3 -B scripts/check_readme_claims.py --check` (also wired into
 sync, `test:`/`path:`/`ident:`/`manual:`/`bead:` proof verification, owner bead
 verification against `.beads/issues.jsonl`, `docs/claims-allowlist.txt`
 validation, experimental section enforcement, and the >= 60% `proven` threshold
-(currently 108/166 = 65.1% `proven`).
+(currently 109/167 = 65.3% `proven`).
 
 ## Claims
 
@@ -251,7 +257,7 @@ validation, experimental section enforcement, and the >= 60% `proven` threshold
 | V05 | Composable crates, add only what you need | README.md :: Composable crates, add only what you need | status | CODE | bd-g00-root-epic-ewths.1 | test:ftui::default_backend::default_features_select_a_terminal_backend; test:ftui::readme_snippets::readme_minimal_example_is_the_shipped_example | proven | 2026-10-14 |
 | V06 | 80+ widgets | README.md :: 80+ widgets | status | CODE | bd-g00-root-epic-ewths.23 | cmd:python3 scripts/repo_facts.py --check; count:93 Widget/StatefulWidget impls across crates/*/src >= 80 (70 across 55 widget types in ftui-widgets) | proven | 2026-10-19 |
 | V07 | Pane workspaces with drag/dock/snap/throw/undo | README.md :: Pane workspaces with drag/dock/snap/throw/undo | status | DOC | bd-g00-root-epic-ewths.23 | test:ftui-layout::pane::tests::magnetic_docking_preview_and_reflow_plan_are_generated; test:ftui-layout::pane::tests::pressure_sensitive_snap_prefers_fast_straight_drags; test:ftui-layout::pane::tests::inertial_throw_projects_farther_for_faster_motion; test:ftui-layout::pane::tests::interaction_timeline_supports_undo_redo_and_replay | proven | 2026-10-14 |
-| V08 | Web/WASM backend, runs in browser | README.md :: Web/WASM backend, runs in browser | status | CODE | bd-g00-root-epic-ewths.29 | test:ftui-showcase-wasm::runner_core::screen_selector_reaches_model_and_preserves_invalid_selection; test:ftui-showcase-wasm::lib::tests::exports_match_contract_doc; test:ftui-web::pane_cross_host_parity::pane_cross_host_parity_corpus_reports_zero_unexplained_diffs; cmd:node --test crates/ftui-showcase-wasm/sdk/showcase-host.test.mjs | proven | 2026-10-19 |
+| V08 | Web/WASM host-driven patch backend + DOM text host (in-tree WebGPU browser renderer remains open in `.29.9`) | README.md :: Web/WASM backend, runs in browser | status | CODE | bd-g00-root-epic-ewths.29 | test:ftui-showcase-wasm::runner_core::screen_selector_reaches_model_and_preserves_invalid_selection; test:ftui-showcase-wasm::lib::tests::exports_match_contract_doc; test:ftui-web::pane_cross_host_parity::pane_cross_host_parity_corpus_reports_zero_unexplained_diffs; cmd:node --test crates/ftui-showcase-wasm/sdk/showcase-host.test.mjs | proven | 2026-12-11 |
 | V09 | Bayesian diff strategy | README.md :: Bayesian diff strategy | status | DOC | bd-g00-root-epic-ewths.17 | test:ftui-runtime::terminal_writer::runtime_diff_config_default; test:ftui-render::diff_strategy::config_default_all_fields; test:ftui-render::diff_strategy::tests::diff_regime_classify_thresholds; test:ftui-runtime::terminal_writer::tests::diff_regime_transition_emitted_once_per_change; test:ftui-runtime::terminal_writer::tests::diff_decision_has_regime_field; test:ftui-render::proptest_diff_invariants::certified_diff_matches_full_diff_and_respects_span_bound | proven | 2026-10-16 |
 | V10 | BOCPD resize coalescing | README.md :: BOCPD resize coalescing | status | CODE | bd-g00-root-epic-ewths.16 | test:ftui-runtime::resize_coalescer::config_default_leaves_bocpd_off_with_heuristic_fallback | proven | 2026-09-23 |
 | V11 | VOI sampling for expensive ops | README.md :: VOI sampling for expensive ops | status | CODE | bd-g00-root-epic-ewths.14 | test:ftui::readme_snippets::readme_model_snippets_match; test:ftui-runtime::voi_sampling::tests::exact_fraction_oracle_and_inline_auto_default_bound; test:ftui-runtime::voi_sampling::tests::adaptive_voi_sampling_eprocess_null_and_alternative_power_with_ci; test:ftui-runtime::program::tests::virtualized_list_remeasure_request_emits_voi_sample_evidence; test:ftui-widgets::virtualized::tests::remeasure_policy_samples_when_voi_exceeds_cost; test:ftui-widgets::virtualized::tests::remeasure_policy_respects_min_interval | proven | 2026-10-16 |

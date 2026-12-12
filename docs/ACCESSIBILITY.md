@@ -250,7 +250,7 @@ manual assistive-technology testing and a full semantic control bridge remain.
 | `JsonView` | List + visible ListItem children | line/folded count, per-line text, foldable `expanded` state, cursor selection |
 | `Table` | Table + visible TableRow children | block title, row/column counts, visible row labels and stateful selection |
 | `Tabs` | Group + visible Tab children (+ `render_panel` `TabPanel` scope) | tab titles, per-tab rendered bounds, stateful selected tab, scoped tab-panel container |
-| `ProgressBar` | ProgressBar | ratio, label, value text |
+| `ProgressBar` / `MiniBar` | ProgressBar | ratio, label, value text (`MiniBar` emits compact bar semantics) |
 | `Paragraph` | Label | text content (truncated at 200 chars), block title |
 | `Block` | Group | title text (`render_with_children` scoped container) |
 | `Panel` | Group container | title, subtitle, scoped child hierarchy |
@@ -260,7 +260,7 @@ manual assistive-technology testing and a full semantic control bridge remain.
 | `Paginator` | Label | numeric range (`value_min`/`value_max`/`value_now`) and `"Page X of Y"` `value_text` |
 | `Stopwatch` | Label | label, formatted elapsed `value_text`, running `busy` state |
 | `Timer` | Label (polite live on completion) | label, remaining/finished `value_text`, running `busy` state |
-| `Help` | Group + Label children | enabled shortcut descriptions and key hints (`shortcut`) |
+| `Help` / `KeybindingHints` | Group + Label children | enabled shortcut descriptions and key hints (`shortcut`) |
 | `ErrorBoundary` | live Group (assertive) | panic widget name and captured error message on fallback |
 | `Sparkline` | Label | sample count, min, max, and latest finite sample summary |
 | `HistoryPanel` | List + ListItem children | panel title, undo/redo counts, and visible undo/redo history items |
@@ -287,6 +287,14 @@ manual assistive-technology testing and a full semantic control bridge remain.
 | `ftui-widgets::FilePicker` | List + ListItem | current directory, file/directory kind, selected item, explicit focus ownership |
 | `ftui-extras::FilePicker` | List + ListItem | filtered window, file kind/size, selection, reusable manual-render semantics |
 | `Tree` | List + nested ListItem hierarchy | root/filtered count, canonical tree-path IDs across sibling collapse and search, expanded/selected/focused state |
+| `DragPreview` | Label | active drag payload summary and live bounds during drag/drop |
+| `CachedWidget` | replay container | replays cached subtree accessibility nodes, parent/child hierarchy, and explicit focus translated to the current render origin |
+| `ConstraintOverlay`, `DebugOverlay`, `DebugOverlayStateful`, `InspectorOverlay`, `VoiDebugOverlay` | Group / Label | live diagnostic overlay summary, active inspection target, and sampled VOI/constraint metadata |
+| `ftui-extras::{Canvas, CanvasRef}` | Image | explicit `.aria_label(...)` description and rendered canvas bounds (wired across dashboard, data_viz, quake, and visual_effects) |
+| `ftui-extras::Traceback` | Group + ListItem | exception type/message and structured stack frame entries |
+| `ftui-extras::MarkdownRenderer` | Group + Label | rendered markdown heading summary and document structure |
+| `ftui-extras::Mermaid` | Image / Group | diagram type, node/edge counts, and layout diagnostics summary |
+| Showcase chrome (`Tab`, `Toolbar`) | Tab / Toolbar + toggle Button | active screen tabs, toolbar toggles, and pressed/selected states |
 
 ### Built-in dialogs
 
@@ -433,15 +441,13 @@ Most interactive widgets respond to standard terminal key conventions:
    controls with native actions or a synchronized DOM focus model. Real
    screen-reader interoperability testing remains necessary.
 
-3. **Widget coverage and container scoping are incomplete.** Pane workspaces
-   and custom pixel/VFX canvases (`Canvas`, `VisualFx`) still require
-   auditing. Generic `Modal<C>`, built-in `Dialog`, `Panel`, `Popover`,
-   `Tabs::render_panel`, `StatusLine`, `LogViewer`, `JsonView`, `Paginator`,
-   `Badge`, `Stopwatch`, `Timer`, `Help`, `ErrorBoundary`, `Sparkline`,
-   `HistoryPanel`, `DecisionCard`, `ReceiptVerifierPanel`, `Pretty`,
-   `DriftVisualization`, `Emoji`, `Rule`,
-   `ftui-extras::{Tooltip, Spotlight, charts, TerminalEmulator, StyledText, StyledMultiLine, GlowingText, Form, ConfirmDialog, FilePicker}`,
-   `Tree`, and `TextArea` paths contribute metadata.
+3. **Widget coverage and container scoping.** Core widgets, overlays
+   (`ConstraintOverlay`, `DebugOverlay`, `DebugOverlayStateful`,
+   `InspectorOverlay`, `VoiDebugOverlay`), `CachedWidget` replay, `DragPreview`,
+   `MiniBar`, `KeybindingHints`, pane workspaces, showcase chrome (`Tab`/`Toolbar`),
+   and `ftui-extras::{Canvas, CanvasRef, Traceback, MarkdownRenderer, Mermaid, Tooltip, Spotlight, charts, TerminalEmulator, StyledText, StyledMultiLine, GlowingText, Form, ConfirmDialog, FilePicker}`
+   all emit scoped accessibility metadata. Decorative shader canvases (`VisualFx`)
+   still rely on host container labels.
 
 4. **Focus feedback is not yet delivered to a native screen reader.**
    Tree focus changes produce bounded announcements in the local callback;

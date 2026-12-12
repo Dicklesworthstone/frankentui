@@ -404,7 +404,9 @@ See `docs/telemetry.md` for integration patterns and trace‑parent attachment.
 | `ftui` | `normalization` | Unicode NFC/NFD/NFKC/NFKD normalization and case-folded/policy-aware search via `unicode-normalization` |
 | `ftui` | `markup` | Styled inline markup parser (`[bold red]text[/]`) via `ftui-text/markup` |
 | `ftui` | `shaping` | OpenType/HarfBuzz complex script shaping via `ftui-text/shaping` |
-| `ftui` | `caps-probe` | Runtime terminal capability probing (DA/OSC queries) via `ftui-core/caps-probe` |
+| `ftui` | `caps-probe` | Explicit passthrough for `ftui-core/caps-probe` (note: `ftui-runtime` enables `ftui-core/caps-probe` unconditionally, so default `ftui` builds with `runtime` already include startup probing; set `FTUI_CAPS_PROBE=0` to disable at runtime) |
+| `ftui` | `asupersync-executor` | Structured `asupersync` blocking task executor lane via `ftui-runtime/asupersync-executor` |
+| `ftui` | `sinkhorn-morph` | Optimal-transport Sinkhorn glyph morphing transitions via `ftui-extras/sinkhorn-morph` |
 | `ftui` | `serde` | Keymap (`KeyMap`) and theme (`Theme`) serde serialization via `ftui-core/serde` and `ftui-style/serde` |
 | `ftui` | `simd` | Portable SIMD acceleration paths via `ftui-core/simd` |
 | `ftui` | `regex-search` | Regular-expression search mode in `LogViewer` via `ftui-widgets/regex-search` |
@@ -1021,7 +1023,7 @@ log-odds = Σ log BF_i
 P = 1 / (1 + exp(−log-odds))   →   upgrade when P ≥ 0.8
 ```
 
-In code: `ftui_core::caps_probe::CapabilityLedger` with weights, threshold $P \ge 0.8$, upgrade-only refinement (`refine_from_ledgers`), evidence event `capability_decision` per capability at startup, feature `caps-probe` (enabled by the showcase and forwarded by `ftui`; consumers can enable it on `ftui` or `ftui-core`), and the probe preconditions (currently: native backend, stdin is a TTY, color depth Ansi256 for the truecolor probe; G05 extends to DECRPM 2026 on all non-mux terminals).
+In code: `ftui_core::caps_probe::CapabilityLedger` with weights, threshold $P \ge 0.8$, upgrade-only refinement (`refine_from_ledgers`), evidence event `capability_decision` per capability at startup, feature `caps-probe` (enabled unconditionally by `ftui-runtime` — so default `ftui` builds already include it — and opt-in for standalone `ftui-core` consumers; set `FTUI_CAPS_PROBE=0` to disable at runtime), and the probe preconditions (currently: native backend, stdin is a TTY, color depth Ansi256 for the truecolor probe; G05 extends to DECRPM 2026 on all non-mux terminals).
 
 | Constant | Value | Description |
 |----------|-------|-------------|
@@ -1809,7 +1811,7 @@ Degradation Level Selection
   │ (default controller/conformal floor: SimpleBorders; deeper levels via floor config or guardrails)
   ▼
 Per-Widget Degradation Shedding (frame.buffer.degradation)
-  │ 34 widget modules shed borders/styling/non-essential work according to the active level
+  │ 64 widget modules (50 in ftui-widgets, 14 in ftui-extras) shed borders/styling/non-essential work according to the active level
   ▼
 Evidence Emission
     structured JSONL documenting every decision (budget_decision / guardrail_snapshot)
@@ -1821,7 +1823,7 @@ Evidence Emission
 - **Widget-aware**: critical widgets (input fields, status bars) degrade last; `BudgetControllerConfig::default()` sets `degradation_floor = DegradationLevel::SimpleBorders` (honored by both the PID/e-process controller and the conformal risk gate) so routine frame-time spikes simplify borders without stripping styling or widgets unless a deeper floor is configured or hard memory/queue `FrameGuardrails` intervene
 - **Deterministic over frame-time traces**: `BudgetController::update(frame_time)` is a pure state machine — feeding the same `Duration` sequence (via `record_frame_time` or `DeterministicClock`) always produces the exact same degradation path (live `Program` runs feed measured wall-clock `elapsed()` durations)
 
-**Where it runs:** on by default through `ftui_render::budget::BudgetController` + `ftui_runtime::conformal_predictor::ConformalPredictor` + `Program` (`frame.set_degradation(..)` and `frame.buffer.degradation`, checked by 33 widget modules across `ftui-widgets` and `ftui-extras`). Do not confuse this production path with the standalone `ftui_runtime::degradation_cascade` (`DegradationCascade`) and `ftui_runtime::conformal_frame_guard` (`ConformalFrameGuard`) modules, which are quarantined under `--features experimental` with no production consumer.
+**Where it runs:** on by default through `ftui_render::budget::BudgetController` + `ftui_runtime::conformal_predictor::ConformalPredictor` + `Program` (`frame.set_degradation(..)` and `frame.buffer.degradation`, checked by 64 widget modules — 50 across `ftui-widgets` and 14 across `ftui-extras`, plus the shared `ftui_widgets::lib.rs` helper). Do not confuse this production path with the standalone `ftui_runtime::degradation_cascade` (`DegradationCascade`) and `ftui_runtime::conformal_frame_guard` (`ConformalFrameGuard`) modules, which are quarantined under `--features experimental` with no production consumer.
 
 ---
 
@@ -2154,7 +2156,7 @@ $$
 
 Intuition: short, important jobs finish quickly, but long‑waiting jobs still rise.
 
-**Where it runs:** opt-in via `EffectQueueConfig { scheduler_enabled: true, .. }` in `ftui_runtime::queueing_scheduler::QueueingScheduler` (`EffectQueueConfig::default()` sets `scheduler_enabled: false`, using FIFO order unless enabled).
+**Where it runs:** opt-in via `EffectQueueConfig::default().with_backend(TaskExecutorBackend::EffectQueue)` in `ftui_runtime::queueing_scheduler::QueueingScheduler`. When `EffectQueue` is selected, `EffectQueueConfig::scheduler: SchedulerConfig` defaults to `smith_enabled: true`, `force_fifo: false`, and `aging_factor: 0.0` (so Smith's rule is ON and aging is OFF by default; set `scheduler.aging_factor > 0.0` to enable aging or `scheduler.force_fifo = true` for FIFO).
 
 Every one of these is directly tied to throughput, latency, and determinism under real terminal workloads.
 
@@ -2210,7 +2212,7 @@ The visual effects screen is deterministic math, not “random shader noise.” 
 | **Count‑Min Sketch** | Benchmark width cache (`TinyLfuWidthCache`) + experimental `countmin_sketch` | $\hat f(x)=\min_j C_{j,h_j(x)}$ | Fast approximate counts (production width cache uses S3-FIFO) |
 | **W‑TinyLFU Admission** | Width cache admission (benchmark-only `TinyLfuWidthCache`; production uses S3-FIFO) | admit if $\hat f(x)\ge \hat f(y)$ (Doorkeeper → CMS) | Benchmark comparison against S3-FIFO |
 | **PAC‑Bayes** | Sketch calibration (experimental `countmin_sketch`) | $\bar e+\sqrt{\mathrm{KL}(q\|\|p)/(2n)}$ | Tighter error bounds in experimental sketch |
-| **Smith’s Rule + Aging** | Queueing scheduler (opt-in via `EffectQueueConfig::scheduler_enabled`) | $priority=\frac{w}{r}+a\cdot\text{wait}$ | Fair throughput under load when enabled |
+| **Smith’s Rule + Aging** | Queueing scheduler (opt-in via `TaskExecutorBackend::EffectQueue`; `EffectQueueConfig::scheduler` defaults to `smith_enabled: true`, `force_fifo: false`, `aging_factor: 0.0`) | $priority=\frac{w}{r}+a\cdot\text{wait}$ | Fair throughput under load when `EffectQueue` is enabled |
 | **Cost Modeling** | Presenter decisions | $cost=c_{scan}N_{scan}+c_{emit}N_{emit}$ | Minimizes cursor bytes |
 
 ### The Cell: A 16-Byte Cache-Optimized Unit
@@ -2679,9 +2681,16 @@ Note it clears the initial dirty state first: a fresh `Buffer` starts with every
 python3 -B scripts/render_perf_readme.py --check
 
 # Paired incumbent benchmarks (same invocation, opt-level = 3):
+cargo bench -p ftui-render --bench diff_bench
 cargo bench -p ftui-render --bench diff_paths_paired
-cargo bench -p ftui-runtime --bench render_frame_bench -- render_mode_paired_80x24
+cargo bench -p ftui-runtime --features render-thread --bench render_frame_bench -- render_mode_paired_80x24
 cargo bench -p ftui-widgets --bench widget_bench -- cached_widget_80x24
+# diff_paths_paired (certified, spinner_tick 120x40)      p50: [69.4 ns]   throughput: [69.2 Gcells/s]
+# diff_paths_paired (certified, overmarked_chrome 120x40) p50: [201.7 ns]  throughput: [23.8 Gcells/s]
+# diff_paths_paired (certified, scattered_5pct 120x40)    p50: [950.8 ns]  throughput: [5.05 Gcells/s]
+# diff/sparse_5pct/compute/120x40  (full scan)            p50: [2.24 µs]   throughput: [2.14 Gcells/s]
+# diff/heavy_50pct/compute/120x40  (full scan)            p50: [3.32 µs]   throughput: [1.45 Gcells/s]
+# diff/full_100pct/compute/120x40  (full scan)            p50: [5.29 µs]   throughput: [907 Mcells/s]
 ```
 
 | Operation / Metric | Criterion / Scene ID | Observed (Mean, 95% CI) | Enforced Budget |
@@ -2928,7 +2937,7 @@ The `ftui-a11y` crate provides an accessibility tree that mirrors the widget ren
 - **Live regions** for announcing dynamic content changes to screen readers
 - **Contrast checking** using WCAG 2.1 luminance ratios (`ftui-style/src/color.rs`)
 
-**Runtime wiring.** Core widgets (`Block`, `TextInput`, `TextArea`, `List`, `VirtualizedList`, `Table`, `Tabs`, `Tree`, `Paragraph`, `ProgressBar`, `Scrollbar`, `Spinner`, `Modal`, `Dialog`, `CommandPalette`, `FilePicker`, `Toast`/`NotificationStack`, `ValidationErrorDisplay`, plus `ftui-extras::{Form, ConfirmDialog, FilePicker}`) push scoped, stateful accessibility nodes into the `Frame` as they render. Enable collection per program:
+**Runtime wiring.** Core and extras widgets (`Block`, `Panel`, `TextInput`, `TextArea`, `List`, `VirtualizedList`, `LogViewer`, `JsonView`, `Table`, `Tabs`, `Tree`, `Paragraph`, `ProgressBar`, `MiniBar`, `Scrollbar`, `Spinner`, `Sparkline`, `StatusLine`, `Badge`, `Paginator`, `Stopwatch`, `Timer`, `Help`, `KeybindingHints`, `ErrorBoundary`, `HistoryPanel`, `DecisionCard`, `ReceiptVerifierPanel`, `Pretty`, `DriftVisualization`, `Emoji`, `Rule`, `Popover`, `Modal`, `Dialog`, `CommandPalette`, `FilePicker`, `Toast`/`NotificationStack`, `ValidationErrorDisplay`, `DragPreview`, `CachedWidget` replay, diagnostic overlays `ConstraintOverlay`/`DebugOverlay`/`InspectorOverlay`/`VoiDebugOverlay`, plus `ftui-extras::{Canvas, CanvasRef, Form, ConfirmDialog, FilePicker, Tooltip, Spotlight, Traceback, MarkdownRenderer, Mermaid, TerminalEmulator, charts, text_effects}` and showcase chrome `Tab`/`Toolbar`) push scoped, stateful accessibility nodes into the `Frame` as they render. Enable collection per program:
 
 ```rust
 use ftui::{ProgramConfig, ScreenReaderPolicy};
@@ -2950,7 +2959,7 @@ fn on_accessibility(&mut self, a11y: AccessibilityFrame<'_>) -> Cmd<Msg> {
 
 The evidence sink gets `a11y_tree` and `a11y_announcement` rows (schema in `docs/spec/telemetry-events.md`) and the `ftui.a11y` tracing target carries the same data. Without the config no tree is built and rendering is unchanged.
 
-**Not done:** there is no operating‑system bridge (AT‑SPI, UIA, NSAccessibility). Announcements are evidence rows, tracing events and hook calls that a host or an app forwards; nothing reaches a screen reader on its own. Some specialized/decorative widgets (e.g., `LogViewer`, `JsonView`, `Popover`, charts, pane workspaces) do not emit semantic nodes yet. Details and proofs: `docs/ACCESSIBILITY.md`.
+**Not done:** there is no operating‑system bridge (AT‑SPI, UIA, NSAccessibility). Announcements are evidence rows, tracing events and hook calls that a host or an app forwards; nothing reaches a screen reader on its own. Decorative GPU/shader-style VFX canvases (`VisualFx`) remain unlabeled unless wrapped in a labeled container. Details and proofs: `docs/ACCESSIBILITY.md`.
 
 The `accessibility_panel` demo screen mirrors the live tree (size, leading dump lines) and the latest announcements as you navigate the UI.
 
@@ -2962,9 +2971,9 @@ The `ftui-i18n` crate provides locale-aware rendering:
 
 - **Locale context** propagated through the runtime (`ProgramConfig::with_locale("fr")`, `LocaleContext::direction()`)
 - **String catalog** with fallback chains and CLDR-style plural rules (`StringCatalog`, `PluralRule`)
-- **Text direction** from locale with per-line, grapheme-cluster-preserving UAX#9 reordering in `Paragraph` (feature `bidi`, on by default in `ftui`). `TextInput` and `TextArea` default to logical order and expose opt-in `with_visual_bidi(true)` for coherent UAX#9 visual-order drawing, byte-accurate selection highlights, caret affinity, wrapped-line layout, and visual mouse hit-testing backed by `VisualLineLayout` and `CursorNavigator::with_visual_bidi(true)`
+- **Text direction** from locale with per-line, grapheme-cluster-preserving UAX#9 reordering in `Paragraph` (feature `bidi`, on by default in `ftui`). `TextInput` and `TextArea` default to logical order and expose opt-in `with_visual_bidi(true)` for coherent UAX#9 visual-order drawing, byte-accurate selection highlights, caret affinity, wrapped-line layout, and visual mouse hit-testing backed by `VisualLineLayout` and `CursorNavigator::with_visual_bidi(true)` (wired live in the showcase's `i18n_demo` RTL input and `advanced_text_editor` with `Alt+B` toggle)
 
-- **Number & date formatting** backed by pinned Unicode CLDR v45.0 data for 7 declared locales (`ftui_i18n::{NumberFormatter, DateTimeFormatter}`, with locale-context convenience helpers `ftui_runtime::locale::{format_number, format_date}`)
+- **Number & date formatting** backed by pinned Unicode CLDR v45.0 data for 7 base locales plus regional BCP-47 overrides (`en-GB`, `es-MX`, `fr-CA`), Russian standalone nominative months, configurable Arabic-Indic native separators, and CLDR 45 `es`/`fr` `Many` plural rules (`ftui_i18n::{NumberFormatter, DateTimeFormatter}`, with locale-context convenience helpers `ftui_runtime::locale::{format_number, format_date}`)
 
 The `i18n_demo` screen switches live between English, Spanish, French, German, Russian, Arabic and Japanese; Arabic renders right-to-left.
 
@@ -2974,7 +2983,7 @@ The `i18n_demo` screen switches live between English, Spanish, French, German, R
 
 The effect queue scheduler (`queueing_scheduler.rs`) implements multiple scheduling disciplines from queueing theory.
 
-**Where it runs:** opt-in via `EffectQueueConfig::default().with_backend(TaskExecutorBackend::EffectQueue)` and `EffectQueueConfig { scheduler_enabled: true, .. }`. By default, `DEFAULT_TASK_BACKEND` is `TaskExecutorBackend::Spawned` for `RuntimeLane::Structured` and `RuntimeLane::Legacy` so blocking polling tasks cannot serialize interactive echo tasks on a single worker thread (see `docs/perf/effect_backend_2026-10-19.md`).
+**Where it runs:** opt-in via `EffectQueueConfig::default().with_backend(TaskExecutorBackend::EffectQueue)` (whose `scheduler: SchedulerConfig` defaults to `smith_enabled: true`, `force_fifo: false`, `aging_factor: 0.0`; set `scheduler.aging_factor > 0.0` for aging or `scheduler.force_fifo = true` for FIFO). By default, `DEFAULT_TASK_BACKEND` is `TaskExecutorBackend::Spawned` for `RuntimeLane::Structured` and `RuntimeLane::Legacy` so blocking polling tasks cannot serialize interactive echo tasks on a single worker thread (see `docs/perf/effect_backend_2026-10-19.md`).
 
 ### SRPT (Shortest Remaining Processing Time)
 

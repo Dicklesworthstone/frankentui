@@ -1,6 +1,6 @@
 # Terminal compatibility matrix
 
-Measured on 2026-09-02 with `scripts/pty_identity_matrix.py` driving the demo showcase under a real pty per terminal identity (100x30, `q` after 2 s). The script plays the terminal: it answers the DECRPM 2026 probe with the status a real terminal of that identity reports, or stays silent. Every row asserts the policy outcome and emits one JSONL line per run (run locally or through DSR rather than GitHub Actions, which is disabled in this repository).
+Measured on 2026-12-11 (commit `01414c63`) with `scripts/pty_identity_matrix.py` driving a freshly built `ftui-demo-showcase` binary under a real pty per terminal identity (100x30, `q` after 2 s, 15/15 inline + 15/15 alt rows passing with 0 failures). The script plays the terminal: it answers the DECRPM 2026 probe with the status a real terminal of that identity reports, or stays silent. Every row asserts the policy outcome and emits one JSONL line per run (run locally or through DSR rather than GitHub Actions, which is disabled in this repository).
 
 Columns: **sync** = DEC 2026 synchronized-output brackets emitted (pairs counted over the run, inline / alt); **scroll region** = DECSTBM set in inline mode; **probe** = DECRPM query sent; **exit** = clean exit on `q` with cursor and paste mode restored.
 
@@ -17,7 +17,7 @@ Columns: **sync** = DEC 2026 synchronized-output brackets emitted (pairs counted
 | apple_terminal_silent<br>`TERM=xterm-256color`, `TERM_PROGRAM=Apple_Terminal` | silent | 0/0 | 0/0 | yes | yes | ok |
 | tmux<br>`TERM=tmux-256color`, `TMUX=/tmp/tmux-1/default,1,0` | status 2 | 0/0 | 0/0 | no | no | ok |
 | wezterm_default_policy<br>`TERM=xterm-256color`, `TERM_PROGRAM=WezTerm` | status 2 | 0/0 | 0/0 | no | no | ok |
-| wezterm_operator_opt_in<br>`TERM=xterm-256color`, `TERM_PROGRAM=WezTerm`, `FTUI_SYNC_OUTPUT=1`, `FTUI_SCROLL_REGION=1` | silent | 20/20 | 20/20 | yes | no | ok |
+| wezterm_operator_opt_in<br>`TERM=xterm-256color`, `TERM_PROGRAM=WezTerm`, `FTUI_SYNC_OUTPUT=1`, `FTUI_SCROLL_REGION=1` | silent | 21/21 | 20/20 | yes | no | ok |
 | operator_opt_out<br>`TERM=xterm-kitty`, `KITTY_WINDOW_ID=1`, `FTUI_SYNC_OUTPUT=0` | silent | 0/0 | 0/0 | yes | yes | ok |
 | operator_opt_out_beats_probe<br>`TERM=xterm-256color`, `FTUI_SYNC_OUTPUT=0` | status 2 | 0/0 | 0/0 | yes | yes | ok |
 | probe_disabled<br>`TERM=xterm-256color`, `FTUI_CAPS_PROBE=0` | status 2 | 0/0 | 0/0 | yes | no | ok |

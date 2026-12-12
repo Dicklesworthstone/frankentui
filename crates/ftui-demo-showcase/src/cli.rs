@@ -60,7 +60,7 @@ SCREENS:
     7  Forms & Input      Interactive form widgets and text editing
     8  Data Viz           Charts, canvas, and structured data
     9  File Browser       File system navigation and preview
-   10  Advanced           Mouse, clipboard, hyperlinks, export
+   10  Advanced           Traceback, Timer, Spinner, Macro recorder, System Info
    11  Table Themes       TableTheme preset gallery + markdown parity
    12  Terminal Caps      Terminal capability detection and probing
    13  Macro Recorder     Record/replay input macros and scenarios

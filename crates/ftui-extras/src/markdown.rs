@@ -1145,7 +1145,7 @@ impl MarkdownRenderer {
     /// - `NoStyling`: strips theme colors, table effects, and syntax highlighting; ASCII borders.
     /// - `EssentialOnly`: unstyled ASCII text; skips horizontal rules and embedded diagrams.
     /// - `Skeleton`: fast unstyled plain-text lines without full Markdown/math/diagram expansion.
-    /// - `SkipFrame`: returns empty [`Text`].
+    /// - `SkipFrame`: returns empty [`ftui_text::Text`].
     #[must_use]
     pub fn render_with_degradation(
         &self,

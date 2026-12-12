@@ -4,6 +4,15 @@
 //!
 //! Wraps any widget in a safety boundary that catches panics during rendering
 //! and displays a fallback error indicator instead of crashing the application.
+//!
+//! # Release Profile Caveat (`panic = "abort"`)
+//!
+//! Panic recovery relies on [`std::panic::catch_unwind`], which can only
+//! intercept unwinding panics. This workspace's root `[profile.release]`
+//! sets `panic = "abort"` for smaller binaries, so release builds using that
+//! setting will abort the process instead of triggering the fallback UI.
+//! Downstream applications that rely on `ErrorBoundary` in release mode must
+//! set `panic = "unwind"` in their binary crate's `[profile.release]`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use web_time::Instant;

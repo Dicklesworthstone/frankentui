@@ -422,6 +422,14 @@ prefer `Cmd::log` so the runtime can keep inline mode correct.
 
 See [one-writer-rule.md](one-writer-rule.md).
 
+### `ErrorBoundary` In Release Builds (`panic = "abort"`)
+
+`ErrorBoundary` uses `std::panic::catch_unwind` to isolate panicking widgets.
+This repository's workspace `[profile.release]` configures `panic = "abort"`
+for smaller release binaries, which prevents `catch_unwind` from intercepting
+panics. If your application relies on `ErrorBoundary` recovery in release
+builds, override `panic = "unwind"` in your binary crate's `[profile.release]`.
+
 ## Examples Index
 
 All of these are runnable and kept aligned with the repo's current APIs:

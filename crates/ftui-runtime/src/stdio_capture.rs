@@ -19,14 +19,18 @@
 //!
 //! # Limitations
 //!
-//! This is **best-effort** and cannot intercept:
+//! This module does **not** perform file-descriptor (`dup2`/pipe) redirection
+//! and cannot intercept:
 //!
-//! - Direct `std::io::stdout().write_all()` calls (no fd-level redirection)
+//! - Standard `println!()`, `eprintln!()`, or third-party crates calling them
+//! - Direct `std::io::stdout().write_all()` calls
 //! - Output from C libraries or FFI code
-//! - Writes that bypass Rust's `std::io` entirely
+//! - Writes that bypass [`ftui_println!`](crate::ftui_println),
+//!   [`ftui_eprintln!`](crate::ftui_eprintln), and [`CapturedWriter`]
 //!
-//! For stronger isolation, use PTY-based subprocess capture (see `ftui-extras`
-//! crate, `pty_capture` module) which operates at the file-descriptor level.
+//! For subprocess isolation at the file-descriptor level, use
+//! [`ProcessSubscription::pty(true)`](crate::ProcessSubscription::pty) or
+//! `ftui-extras::pty_capture`.
 //!
 //! # Thread Safety
 //!

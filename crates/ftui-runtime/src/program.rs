@@ -630,9 +630,9 @@ pub enum Cmd<M> {
     SaveState,
     /// Restore widget state from the persistence registry.
     ///
-    /// Triggers a load from the storage backend and updates the cache.
-    /// No-op if persistence is not configured. Returns a message via
-    /// callback if state was successfully restored.
+    /// Triggers a load from the storage backend and updates the in-memory
+    /// persistence cache. No-op if persistence is not configured; does not
+    /// emit a callback message back to [`Model::update`].
     RestoreState,
     /// Toggle mouse capture at runtime.
     ///

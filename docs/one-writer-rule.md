@@ -2,11 +2,11 @@
 
 This guide explains FrankenTUI's **one-writer rule** and shows you how to safely output content while maintaining terminal state integrity.
 
-> **TL;DR**: When FrankenTUI is active, all terminal output must flow through FrankenTUI's APIs. Direct `println!()` or raw stdout writes will corrupt your terminal display.
+> **TL;DR**: When FrankenTUI is active, all terminal output must flow through FrankenTUI's APIs (`Cmd::log*`, `TerminalWriter`/`LogSink`, `ProcessSubscription`, or opt-in `ftui_println!`). Direct `println!()` or raw stdout writes bypass FrankenTUI and will corrupt your terminal display.
 
 ## What is the One-Writer Rule?
 
-The one-writer rule states that **only one entity may write to the terminal at a time**. In FrankenTUI, this is the `TerminalWriter` owned by your `TerminalSession`.
+The one-writer rule states that **only one entity may write to the terminal at a time**. In FrankenTUI, this is the `TerminalWriter` owned by your `Program` (coordinated with `TerminalSession` / `TtyBackend` via `terminal_output_lock()`).
 
 ### Why It Matters
 
@@ -23,117 +23,127 @@ FrankenTUI's inline mode is especially sensitive because it overlays UI on your 
 
 Any bytes written to stdout or stderr that reach the terminal:
 
-| Type | Examples | Status |
-|------|----------|--------|
-| **Must route through FrankenTUI** | Application logs, tool output, progress updates | |
-| **Automatically handled** | FrankenTUI UI rendering, frame presentation | |
-| **Undefined behavior** | `println!()`, `eprintln!()`, raw `std::io::stdout().write()` | |
+| Type | Examples | Handling |
+|------|----------|----------|
+| **Must route through FrankenTUI** | Application logs, tool output, progress updates | Use `Cmd::log*`, `LogSink`, `ProcessSubscription`, or `ftui_println!` |
+| **Automatically handled** | FrankenTUI UI rendering, frame presentation | Owned by `Program` + `TerminalWriter` |
+| **Undefined behavior** | `println!()`, `eprintln!()`, raw `std::io::stdout().write()` | Bypasses one-writer serialization and corrupts display |
 
 ## Supported Routing Patterns
 
-FrankenTUI provides three patterns for safely routing output. Choose based on your use case.
+FrankenTUI provides three patterns for safely routing output. Choose based on your use case. Every Rust snippet below is compiled and verified verbatim by `crates/ftui/tests/readme_snippets.rs`.
 
-### Pattern A: LogSink (In-Process Logs)
+### Pattern A: `Cmd::log*` and `LogSink` (In-Process Logs)
 
-For application logs and messages you control:
+Inside a `Model::update`, return `Cmd::log` (sanitized by default), `Cmd::log_sgr_only` (bounded SGR colors only), or `Cmd::log_raw` (trusted bytes only). The runtime routes them through its `TerminalWriter` above the inline UI:
 
 ```rust
-use ftui::LogSink;
+use ftui::Cmd;
 
-fn main() -> Result<()> {
-    let app = App::new()?;
-
-    // Get a log sink from the app
-    let log = app.log_sink();
-
-    // Route your logs through the sink
-    writeln!(log, "Starting process...")?;
-    writeln!(log, "Loaded {} items", count)?;
-
-    // Logs appear in your UI's log viewport
-    app.run()
+fn route_model_logs(count: usize) -> Cmd<()> {
+    Cmd::batch(vec![
+        // Safe by default: strips escape sequences and control characters
+        Cmd::log(format!("Loaded {count} items")),
+        // Semi-trusted: keeps bounded SGR colors, strips cursor/OSC escapes
+        Cmd::log_sgr_only("\x1b[32mOK\x1b[0m build succeeded"),
+    ])
 }
 ```
 
-**Key points:**
-- `LogSink` implements `std::io::Write`
-- All output is automatically sanitized (see [ADR-006](adr/ADR-006-untrusted-output-policy.md))
-- Logs are buffered and rendered in your designated log area
-- Thread-safe: multiple threads can write to cloned sinks
-
-### Pattern B: PTY Capture (Subprocess Output)
-
-For running external tools and capturing their output:
+When holding a `TerminalWriter` directly (for example in a custom loop or harness), wrap it with `ftui::runtime::LogSink`, which implements `std::io::Write`, buffers lines, and sanitizes by default:
 
 ```rust
-use ftui::pty::PtyCapture;
+use std::io::Write;
 
-fn main() -> Result<()> {
-    let app = App::new()?;
+use ftui::runtime::LogSink;
+use ftui::{ScreenMode, TerminalCapabilities, TerminalWriter, UiAnchor};
 
-    // Spawn a subprocess with PTY capture
-    let capture = PtyCapture::spawn(&["cargo", "build"])?;
-
-    // Forward output to your log viewport
-    app.attach_pty(capture);
-
-    app.run()
-}
-```
-
-**Key points:**
-- Subprocess runs in a pseudo-terminal
-- Output is captured and routed through FrankenTUI
-- ANSI sequences from trusted tools can be preserved (opt-in)
-- Use for: build tools, test runners, shell commands
-
-**Example: Streaming Tool Output**
-
-```rust
-use ftui::{App, pty::PtyCapture};
-
-fn stream_cargo_build(app: &mut App) -> Result<()> {
-    // Capture cargo build with color output
-    let mut pty = PtyCapture::spawn(&["cargo", "build", "--color=always"])?;
-
-    // Allow ANSI colors (trusted tool)
-    pty.set_passthrough_sgr(true);
-
-    // Stream to log viewport
-    while let Some(chunk) = pty.read_chunk()? {
-        app.log_viewport().append_raw(chunk);
+fn write_via_log_sink(count: usize) -> std::io::Result<Vec<u8>> {
+    let mut writer = TerminalWriter::new(
+        Vec::new(),
+        ScreenMode::Inline { ui_height: 4 },
+        UiAnchor::Bottom,
+        TerminalCapabilities::basic(),
+    );
+    {
+        let mut log = LogSink::new(&mut writer);
+        writeln!(log, "Starting process...")?;
+        writeln!(log, "Loaded {count} items")?;
+        log.flush()?;
     }
-
-    Ok(())
+    writer
+        .into_inner()
+        .ok_or_else(|| std::io::Error::other("writer already taken"))
 }
 ```
 
-### Pattern C: Stdio Capture (Best-Effort)
+**Key points:**
+- `Cmd::log` / `Cmd::log_sgr_only` / `Cmd::log_raw` integrate directly with `Program` and inline scrollback
+- `LogSink` implements `std::io::Write` over `&mut TerminalWriter<W>` with automatic line buffering
+- All default paths sanitize untrusted escape sequences (see [ADR-006](adr/ADR-006-untrusted-output-policy.md))
 
-For catching accidental writes from libraries:
+### Pattern B: `ProcessSubscription` with PTY Capture (Subprocess Output)
+
+For running external tools and streaming their output into your UI or inline scrollback without touching stdout directly, spawn them through `ProcessSubscription` with `.pty(true)` on Unix (or piped capture across platforms):
 
 ```rust
-use ftui::StdioCapture;
+use ftui::runtime::process_subscription::{ProcessEvent, ProcessSubscription};
+use ftui::{Cmd, Subscription};
 
-fn main() -> Result<()> {
-    // Enable stdio capture (must be done before App::new)
-    let _guard = StdioCapture::enable()?;
+#[derive(Debug)]
+enum BuildMsg {
+    Process(ProcessEvent),
+}
 
-    let app = App::new()?;
+fn build_subscriptions() -> Vec<Box<dyn Subscription<BuildMsg>>> {
+    vec![Box::new(
+        ProcessSubscription::new("cargo", BuildMsg::Process)
+            .args(["build", "--color=always"])
+            .pty(true),
+    )]
+}
 
-    // Now even println!() from third-party code is captured
-    // (best-effort, not 100% reliable)
+fn handle_build_event(event: ProcessEvent) -> Cmd<BuildMsg> {
+    match event {
+        // Preserve SGR colors from a trusted build tool while stripping cursor/OSC escapes
+        ProcessEvent::Stdout(line) | ProcessEvent::Stderr(line) => Cmd::log_sgr_only(line),
+        ProcessEvent::Exited(code) => Cmd::log(format!("cargo exited with {code}")),
+        _ => Cmd::none(),
+    }
+}
+```
 
-    app.run()
+**Key points:**
+- Subprocess runs in a pseudo-terminal when `.pty(true)` is enabled (preserving interactive color output and `\r` progress updates)
+- Output arrives as typed `ProcessEvent` messages on the Elm update loop
+- Use `Cmd::log` for untrusted tools or `Cmd::log_sgr_only` for trusted tools whose SGR colors you want to preserve
+
+### Pattern C: `StdioCapture` + `ftui_println!` (Opt-In Channel Capture)
+
+For application code that wants a `println!`-like macro routed through a bounded global channel (drained automatically by `Program` when the `stdio-capture` feature is enabled, or manually via `StdioCapture::drain`), enable `features = ["stdio-capture"]` and use `ftui_println!` / `ftui_eprintln!` / `CapturedWriter`:
+
+```rust
+use ftui::runtime::stdio_capture::StdioCapture;
+
+fn capture_with_macro() -> std::io::Result<String> {
+    let capture = StdioCapture::install().map_err(std::io::Error::other)?;
+
+    // Routed through the bounded global capture channel instead of raw stdout
+    ftui::runtime::ftui_println!("status: ready");
+    ftui::runtime::ftui_eprintln!("warning: low disk");
+
+    let mut sink = Vec::new();
+    capture.drain(&mut sink)?;
+    Ok(String::from_utf8_lossy(&sink).into_owned())
 }
 ```
 
 **Important caveats:**
-- This is **feature-gated** (`features = ["stdio-capture"]`)
-- Not all output can be captured (native code, FFI)
-- Some writes may still slip through
-- Adds runtime overhead
-- Use as a safety net, not primary strategy
+- Feature-gated behind `features = ["stdio-capture"]` (wired into `Program` when enabled via `ProgramConfig::with_stdio_capture(true)`).
+- Uses a bounded mutex-backed `mpsc::sync_channel` with **no file-descriptor redirection**: it **only** captures explicit `ftui_println!`, `ftui_eprintln!`, and `CapturedWriter` writes.
+- Standard `println!()`, `eprintln!()`, `std::io::stdout().write_all(...)`, C/FFI output, and third-party crates writing directly to fd 1/2 are **not** captured and will still corrupt the terminal UI.
+- Under backpressure (full channel), captured writes are dropped and counted via `dropped_messages()` / `dropped_bytes()` rather than falling back to raw stdout over an active UI.
+- Use `Cmd::log*` / `LogSink` as the primary logging path, and `ProcessSubscription` for subprocesses.
 
 ## Safety Notes
 
@@ -146,14 +156,30 @@ FrankenTUI sanitizes untrusted output by default (see [ADR-006](adr/ADR-006-untr
 - **Raw (explicit opt-in)**: `writer.write_log_raw(line)` / `LogSink::raw(&mut writer)` / `Cmd::log_raw(line)` passes bytes through unchanged and emits a `ftui.sanitize` debug trace.
 
 ```rust
-// Safe by default: strips all escape sequences
-writer.write_log(&untrusted_llm_output)?;
+use ftui::{ScreenMode, TerminalCapabilities, TerminalWriter, UiAnchor};
 
-// Semi-trusted: keeps SGR colors, strips cursor/title/OSC escapes, resets each line
-writer.write_log_sgr_only(&colored_tool_output)?;
+fn write_log_modes(
+    untrusted_llm_output: &str,
+    colored_tool_output: &str,
+    trusted_ansi_stream: &str,
+) -> std::io::Result<()> {
+    let mut writer = TerminalWriter::new(
+        Vec::new(),
+        ScreenMode::Inline { ui_height: 4 },
+        UiAnchor::Bottom,
+        TerminalCapabilities::basic(),
+    );
 
-// Trusted only: explicit raw passthrough
-writer.write_log_raw(&trusted_ansi_stream)?;
+    // Safe by default: strips all escape sequences
+    writer.write_log(untrusted_llm_output)?;
+
+    // Semi-trusted: keeps SGR colors, strips cursor/title/OSC escapes, resets each line
+    writer.write_log_sgr_only(colored_tool_output)?;
+
+    // Trusted only: explicit raw passthrough
+    writer.write_log_raw(trusted_ansi_stream)?;
+    Ok(())
+}
 ```
 
 ### When Raw Passthrough is Appropriate
@@ -161,7 +187,7 @@ writer.write_log_raw(&trusted_ansi_stream)?;
 Use raw passthrough **only** for:
 
 - Output from tools you control and trust
-- Test harnesses where you need ANSI colors
+- Test harnesses where you need exact ANSI byte control
 - Development/debugging with known-safe content
 
 **Never** use raw passthrough for:
@@ -205,38 +231,29 @@ The following actions are **undefined behavior** when FrankenTUI is active:
 
 | Action | What Happens |
 |--------|--------------|
-| `println!()` | Output interleaves with UI, cursor corruption |
+| `println!()` | Output interleaves with UI, cursor corruption (not intercepted by `StdioCapture`) |
 | `eprintln!()` | Same as above |
 | Raw `stdout.write()` | Terminal state becomes unpredictable |
-| `std::process::Command` without PTY | Output bypasses FrankenTUI |
-| Third-party logging to stdout | May corrupt display |
+| `std::process::Command` without redirected stdio / PTY | Child output bypasses FrankenTUI |
+| Third-party logging to stdout | Corrupts display unless routed to a `tracing` / `log` sink |
 
 ### Debugging Output Issues
 
 If you see corrupted output:
 
-1. **Check for println!**: Search your code and dependencies
-2. **Check subprocess spawning**: Use PTY capture, not raw Command
-3. **Check tracing/log crates**: Route to LogSink, not stdout
-4. **Enable stdio capture**: Catches most accidental writes
+1. **Check for `println!` / `eprintln!`**: Search your code and dependencies — `StdioCapture` cannot catch them
+2. **Check subprocess spawning**: Use `ProcessSubscription` (with `.pty(true)` if colors/progress are needed), not uncaptured `std::process::Command`
+3. **Check `tracing`/`log` crates**: Route subscribers to a file, ring buffer, or `Cmd::log`, never raw stdout
+4. **Use `ftui_println!` (`stdio-capture`)**: When migrating quick diagnostic prints in your own crate
 
 ## Quick Reference
 
-```rust
-// DO: Use LogSink for your logs
-let log = app.log_sink();
-writeln!(log, "status: {}", status)?;
-
-// DO: Use PTY capture for subprocesses
-let pty = PtyCapture::spawn(&["my-tool"])?;
-app.attach_pty(pty);
-
-// DON'T: Direct terminal writes
-println!("status: {}", status);  // BAD!
-
-// DON'T: Raw subprocess without PTY
-Command::new("my-tool").spawn()?;  // BAD!
-```
+| Goal | Do | Don't |
+|------|----|-------|
+| Log from `Model::update` | `Cmd::log(...)` / `Cmd::log_sgr_only(...)` | `println!(...)` / `eprintln!(...)` |
+| Write via `std::io::Write` | `LogSink::new(&mut writer)` | `std::io::stdout().write_all(...)` |
+| Stream subprocess output | `ProcessSubscription::new(...).pty(true)` | Uncaptured `Command::new(...).spawn()` |
+| Macro-style app prints | `ftui_println!(...)` with `stdio-capture` | Assuming `StdioCapture` intercepts `println!()` |
 
 ## Related Documentation
 
