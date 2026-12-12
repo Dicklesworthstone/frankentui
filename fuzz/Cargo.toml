@@ -23,12 +23,18 @@ workspace = true
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
+serde_json = "1.0.151"
+
+[dependencies.ftui-backend]
+path = "../crates/ftui-backend"
 
 [dependencies.ftui-core]
 path = "../crates/ftui-core"
+features = ["caps-probe"]
 
 [dependencies.ftui-text]
 path = "../crates/ftui-text"
+features = ["markup", "bidi", "normalization"]
 
 [dependencies.ftui-style]
 path = "../crates/ftui-style"
@@ -39,11 +45,25 @@ path = "../crates/ftui-layout"
 [dependencies.ftui-render]
 path = "../crates/ftui-render"
 
+[dependencies.ftui-runtime]
+path = "../crates/ftui-runtime"
+default-features = false
+features = ["render-thread"]
+
 [dependencies.ftui-widgets]
 path = "../crates/ftui-widgets"
 
 [dependencies.ftui-pty]
 path = "../crates/ftui-pty"
+
+[dependencies.ftui-web]
+path = "../crates/ftui-web"
+features = ["input-parser"]
+
+[dependencies.ftui-extras]
+path = "../crates/ftui-extras"
+default-features = false
+features = ["markdown", "markdown-diagram"]
 
 [[bin]]
 name = "fuzz_input_parser"
@@ -129,6 +149,62 @@ bench = false
 [[bin]]
 name = "fuzz_sanitize_sgr_only"
 path = "fuzz_targets/fuzz_sanitize_sgr_only.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pane_snapshot"
+path = "fuzz_targets/fuzz_pane_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_markup_parser"
+path = "fuzz_targets/fuzz_markup_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bidi_editor"
+path = "fuzz_targets/fuzz_bidi_editor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ws_bridge_framing"
+path = "fuzz_targets/fuzz_ws_bridge_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_render_thread_ops"
+path = "fuzz_targets/fuzz_render_thread_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_web_input_parser"
+path = "fuzz_targets/fuzz_web_input_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_markdown_mermaid"
+path = "fuzz_targets/fuzz_markdown_mermaid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_caps_probe"
+path = "fuzz_targets/fuzz_caps_probe.rs"
 test = false
 doc = false
 bench = false

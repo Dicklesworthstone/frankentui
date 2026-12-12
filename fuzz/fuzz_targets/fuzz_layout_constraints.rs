@@ -47,12 +47,16 @@ fuzz_target!(|data: &[u8]| {
     let area = Rect::new(0, 0, width, height);
 
     // Test vertical layout.
-    let flex_v = Flex::vertical().constraints(constraints.iter().copied()).gap(gap);
+    let flex_v = Flex::vertical()
+        .constraints(constraints.iter().copied())
+        .gap(gap);
     let rects_v = flex_v.split(area);
     validate_rects(&rects_v, area, constraints.len());
 
     // Test horizontal layout.
-    let flex_h = Flex::horizontal().constraints(constraints.iter().copied()).gap(gap);
+    let flex_h = Flex::horizontal()
+        .constraints(constraints.iter().copied())
+        .gap(gap);
     let rects_h = flex_h.split(area);
     validate_rects(&rects_h, area, constraints.len());
 

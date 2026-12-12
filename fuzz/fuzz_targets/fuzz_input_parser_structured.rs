@@ -10,16 +10,29 @@ enum FuzzSequence {
     Escape,
     Csi(Vec<u8>),
     Osc(Vec<u8>),
-    Dcs { payload: Vec<u8>, terminate_st: bool },
-    Apc { payload: Vec<u8>, terminate_st: bool },
-    Mouse { button: u8, x: u16, y: u16 },
+    Dcs {
+        payload: Vec<u8>,
+        terminate_st: bool,
+    },
+    Apc {
+        payload: Vec<u8>,
+        terminate_st: bool,
+    },
+    Mouse {
+        button: u8,
+        x: u16,
+        y: u16,
+    },
     SgrPixelMouse {
         button: u8,
         px: u32,
         py: u32,
         released: bool,
     },
-    XtwinopsCellSize { height: u16, width: u16 },
+    XtwinopsCellSize {
+        height: u16,
+        width: u16,
+    },
     Paste(Vec<u8>),
 }
 
@@ -95,22 +108,24 @@ impl FuzzSequence {
     }
 }
 
-fuzz_target!(|input: (bool, bool, Option<(u16, u16)>, Vec<FuzzSequence>)| {
-    let (pixel_mouse, capture_apc, initial_cell_size, sequences) = input;
-    let mut buffer = Vec::new();
-    for seq in sequences {
-        if buffer.len() > 16384 {
-            break;
+fuzz_target!(
+    |input: (bool, bool, Option<(u16, u16)>, Vec<FuzzSequence>)| {
+        let (pixel_mouse, capture_apc, initial_cell_size, sequences) = input;
+        let mut buffer = Vec::new();
+        for seq in sequences {
+            if buffer.len() > 16384 {
+                break;
+            }
+            buffer.extend_from_slice(&seq.to_bytes());
         }
-        buffer.extend_from_slice(&seq.to_bytes());
-    }
 
-    let mut parser = InputParser::new()
-        .with_pixel_mouse(pixel_mouse)
-        .with_capture_apc(capture_apc);
-    if let Some((w, h)) = initial_cell_size {
-        parser.set_cell_size_px(w, h);
+        let mut parser = InputParser::new()
+            .with_pixel_mouse(pixel_mouse)
+            .with_capture_apc(capture_apc);
+        if let Some((w, h)) = initial_cell_size {
+            parser.set_cell_size_px(w, h);
+        }
+        let _ = parser.parse(&buffer);
+        assert!(parser.dcs_buffer_len() <= ftui_core::input_parser::MAX_DCS_LEN);
     }
-    let _ = parser.parse(&buffer);
-    assert!(parser.dcs_buffer_len() <= ftui_core::input_parser::MAX_DCS_LEN);
-});
+);

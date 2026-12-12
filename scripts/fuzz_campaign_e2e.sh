@@ -258,12 +258,22 @@ fi
 
 # Respect RCH shim v9 (which refuses RCH_CARGO_WRAPPER_BYPASS=1 when
 # RCH_REQUIRE_REMOTE is enabled) while keeping local bypass on hosts that permit it.
+USE_RCH_FUZZ_BUILD=0
 if [[ "${RCH_CARGO_WRAPPER_BYPASS:-}" == "1" ]] && ! cargo -V >/dev/null 2>&1; then
     if env -u RCH_CARGO_WRAPPER_BYPASS cargo -V >/dev/null 2>&1; then
         unset RCH_CARGO_WRAPPER_BYPASS
         export RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}"
     fi
 fi
+if ! RCH_CARGO_WRAPPER_BYPASS=1 cargo -V >/dev/null 2>&1 && command -v rch >/dev/null 2>&1; then
+    USE_RCH_FUZZ_BUILD=1
+    export RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}"
+fi
+
+# Exact SanCov + ASAN RUSTFLAGS equivalent to `cargo-fuzz 0.13.1`, forwarded
+# explicitly through `rch exec -- env RUSTFLAGS=...` because RCH strips child
+# process RUSTFLAGS set internally by `cargo fuzz build`.
+FUZZ_SANCOV_ASAN_RUSTFLAGS="-C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares --cfg fuzzing -C debug-assertions -C overflow-checks -Z sanitizer=address -C codegen-units=1"
 
 # Probe only: installation requires a separate owner-coordinated action.
 if ! cargo +"$NIGHTLY_TOOLCHAIN" fuzz --version > "$LOG_DIR/cargo-fuzz-version.log" 2>&1; then
@@ -412,6 +422,52 @@ PY
 
 BUILD_ROOT="${FUZZ_BUILD_ROOT:-$LOG_DIR/build}"
 
+# Under RCH, batch-build all selected fuzz targets in one `rch exec -- env RUSTFLAGS=...`
+# invocation so shared dependencies compile once on a single worker with full SanCov+ASAN.
+RCH_BATCH_BUILT=0
+if [[ "$USE_RCH_FUZZ_BUILD" == "1" && ${#FUZZ_TARGETS[@]} -gt 1 ]]; then
+    echo "Pre-building ${#FUZZ_TARGETS[@]} fuzz targets with SanCov+ASAN via RCH..."
+    RCH_BIN_ARGS=()
+    for target in "${FUZZ_TARGETS[@]}"; do
+        RCH_BIN_ARGS+=(--bin "$target")
+    done
+    if (cd "$PROJECT_ROOT" && rch exec -- env \
+        "CARGO_BUILD_FINGERPRINT=content" \
+        "RUSTFLAGS=$FUZZ_SANCOV_ASAN_RUSTFLAGS" \
+        cargo +"$NIGHTLY_TOOLCHAIN" build \
+        --manifest-path "$FUZZ_DIR/Cargo.toml" \
+        --target "$HOST_TRIPLE" --release --target-dir "$BUILD_ROOT" \
+        -Z checksum-freshness "${RCH_BIN_ARGS[@]}") \
+        > "$LOG_DIR/rch_batch_build.log" 2>&1; then
+        RCH_BATCH_BUILT=1
+    fi
+fi
+
+build_fuzz_target() {
+    local target="$1"
+    local build_log="$2"
+    local target_bin="$BUILD_ROOT/$HOST_TRIPLE/release/$target"
+    if [[ "$USE_RCH_FUZZ_BUILD" == "1" ]]; then
+        if [[ "$RCH_BATCH_BUILT" == "1" && -f "$target_bin" && -x "$target_bin" && ! -L "$target_bin" ]]; then
+            cp "$LOG_DIR/rch_batch_build.log" "$build_log"
+            return 0
+        fi
+        (cd "$PROJECT_ROOT" && rch exec -- env \
+            "CARGO_BUILD_FINGERPRINT=content" \
+            "RUSTFLAGS=$FUZZ_SANCOV_ASAN_RUSTFLAGS" \
+            cargo +"$NIGHTLY_TOOLCHAIN" build \
+            --manifest-path "$FUZZ_DIR/Cargo.toml" \
+            --target "$HOST_TRIPLE" --release --target-dir "$BUILD_ROOT" \
+            -Z checksum-freshness --bin "$target") \
+            > "$build_log" 2>&1
+    else
+        (cd "$PROJECT_ROOT" && cargo +"$NIGHTLY_TOOLCHAIN" fuzz build "$target" \
+            --fuzz-dir "$FUZZ_DIR" --target "$HOST_TRIPLE" --target-dir "$BUILD_ROOT" \
+            -Z checksum-freshness) \
+            > "$build_log" 2>&1
+    fi
+}
+
 for target in "${FUZZ_TARGETS[@]}"; do
     echo "--- Fuzzing: $target (${FUZZ_DURATION_SECS}s) ---"
     TARGET_LOG="$LOG_DIR/${target}.log"
@@ -443,10 +499,7 @@ for target in "${FUZZ_TARGETS[@]}"; do
 
     # The build directory is fresh for this campaign, so an old executable
     # cannot turn a failed build into a run. All compiler stderr is retained.
-    if (cd "$PROJECT_ROOT" && cargo +"$NIGHTLY_TOOLCHAIN" fuzz build "$target" \
-        --fuzz-dir "$FUZZ_DIR" --target "$HOST_TRIPLE" --target-dir "$BUILD_ROOT" \
-        -Z checksum-freshness) \
-        > "$BUILD_LOG" 2>&1; then
+    if build_fuzz_target "$target" "$BUILD_LOG"; then
         BUILD_EXIT=0
         if [[ -f "$TARGET_BINARY" && -x "$TARGET_BINARY" && ! -L "$TARGET_BINARY" ]]; then
             # Normal max_total_time completion exits 0. libFuzzer's error 77,

@@ -346,7 +346,7 @@ so cargo never compiles a test target there. To add a Rust integration test,
 create `crates/<crate>/tests/<name>.rs`; to add a PTY E2E scenario, add
 `tests/e2e/scripts/test_<name>.sh` (or `.py`) and register it in
 `tests/e2e/scripts/run_all.sh`. Scheduled and on-demand libFuzzer campaigns
-across the 12 targets in `fuzz/` run via `./scripts/fuzz_campaign_e2e.sh`
+across the 20 targets in `fuzz/` run via `./scripts/fuzz_campaign_e2e.sh`
 (DSR tool `frankentui-fuzz-campaign`; see `fuzz/README.md`).
 
 ### Unit Tests

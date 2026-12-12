@@ -1,7 +1,7 @@
 #![no_main]
 
-use ftui_text::wrap::{ascii_width, display_width, grapheme_count, has_wide_chars, is_ascii_only};
 use ftui_text::WidthCache;
+use ftui_text::wrap::{ascii_width, display_width, grapheme_count, has_wide_chars, is_ascii_only};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -24,7 +24,10 @@ fuzz_target!(|data: &[u8]| {
     // ASCII-only text: ascii_width must succeed.
     if is_ascii_only(text) {
         if let Some(aw) = ascii_width(text) {
-            assert_eq!(width, aw, "ASCII width must match display_width for ASCII text");
+            assert_eq!(
+                width, aw,
+                "ASCII width must match display_width for ASCII text"
+            );
         }
     }
 
@@ -37,10 +40,7 @@ fuzz_target!(|data: &[u8]| {
     // WidthCache: cached width must equal direct computation.
     let mut cache = WidthCache::new(100);
     let cached = cache.get_or_compute(text);
-    assert_eq!(
-        cached, width,
-        "Cached width must match direct computation"
-    );
+    assert_eq!(cached, width, "Cached width must match direct computation");
 
     // Second lookup must also match (cache hit path).
     let cached2 = cache.get_or_compute(text);

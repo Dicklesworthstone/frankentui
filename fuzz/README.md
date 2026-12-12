@@ -18,6 +18,14 @@ This directory contains cargo-fuzz targets for FrankenTUI.
 | `fuzz_layout_constraints` | ftui-layout | Constraint solver (Flex split) |
 | `fuzz_widget_render` | ftui-widgets | Widget rendering (Block/Paragraph/Sparkline/ProgressBar) |
 | `fuzz_sanitize_sgr_only` | ftui-render | Log sanitizer idempotence, raw passthrough, and bounded SGR-only output |
+| `fuzz_pane_snapshot` | ftui-layout | `PaneTreeSnapshot` JSON deserialization, `VersionedPaneTree`, validation, and layout solving |
+| `fuzz_markup_parser` | ftui-text | Inline styled markup parser (`parse_markup` and `MarkupParser`) |
+| `fuzz_bidi_editor` | ftui-text | UAX #9 BiDi analysis (`BidiInfo`) and visual-order `Editor` state machine |
+| `fuzz_ws_bridge_framing` | ftui-pty | WebSocket PTY bridge JSON control-message parser (`parse_control_message`) |
+| `fuzz_render_thread_ops` | ftui-runtime | Mode B `RenderThreadPresenter` message interleaving, buffer recycling, resize, and teardown |
+| `fuzz_web_input_parser` | ftui-web | Browser encoded JSON input parser (`parse_encoded_input_to_event`) |
+| `fuzz_markdown_mermaid` | ftui-extras | `MarkdownRenderer` degradation levels + Mermaid AST parse, IR normalization, and layout |
+| `fuzz_caps_probe` | ftui-core | DECRPM/CPR/scroll-region response parsers, `CapabilityProber`, and `CapabilityLedger` |
 
 ## Run
 
@@ -54,7 +62,7 @@ RCH_CARGO_WRAPPER_BYPASS=1 FUZZ_DURATION_SECS=60 LOG_DIR=/data/tmp/fuzz_campaign
 ```
 
 Each campaign run:
-- Builds all 12 declared `[[bin]]` targets using the pinned nightly toolchain from `rust-toolchain.toml` and `CARGO_BUILD_FINGERPRINT=content` (`-Z checksum-freshness`).
+- Builds all 20 declared `[[bin]]` targets using the pinned nightly toolchain from `rust-toolchain.toml` and `CARGO_BUILD_FINGERPRINT=content` (`-Z checksum-freshness`).
 - Executes the retained libFuzzer binaries directly against `fuzz/corpus/<target>` so corpus inputs accumulate across runs without invoking `cargo fuzz run`'s deleting temporary-file wrapper.
 - Writes structured JSONL events (`env`, `target_start`, `target_end` with `runs`, `edges`, `peak_rss_mb`, `crashes`, `corpus_size`, and `run_end`) to `$LOG_DIR/fuzz_campaign_e2e.jsonl`, plus per-target corpus counts and sizes in `$LOG_DIR/corpus_stats.txt`.
 - Retains any crash/oom/timeout/leak inputs under `$FUZZ_ARTIFACT_ROOT/<target>/<run_id>/` and exits non-zero if any target crashes or fails to complete its requested duration.

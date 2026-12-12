@@ -656,8 +656,9 @@ fn accept_websocket(
     })
 }
 
+/// Parsed WebSocket text control message accepted by the PTY bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlMessage {
+pub enum ControlMessage {
     Resize {
         cols: u16,
         rows: u16,
@@ -671,7 +672,9 @@ enum ControlMessage {
     },
 }
 
-fn parse_control_message(text: &str) -> io::Result<Option<ControlMessage>> {
+/// Parse a WebSocket JSON control message (`resize`, `ping`, `close`,
+/// `flow_control`) with strict dimension and bounds validation.
+pub fn parse_control_message(text: &str) -> io::Result<Option<ControlMessage>> {
     let value: Value = serde_json::from_str(text).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,

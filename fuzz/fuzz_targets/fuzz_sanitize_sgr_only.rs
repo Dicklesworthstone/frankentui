@@ -32,5 +32,9 @@ fuzz_target!(|bytes: &[u8]| {
             assert!(!ch.is_control() || matches!(ch, '\t' | '\n' | '\r'));
         }
     }
-    assert!(!plain.chars().any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r')));
+    assert!(
+        !plain
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+    );
 });
