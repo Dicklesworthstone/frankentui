@@ -495,6 +495,7 @@ fn render_loop<W: Write + Send>(
     let mut logs: Vec<QueuedLog> = Vec::with_capacity(LOG_CHUNK_LIMIT * 4);
     let mut last_render_time = Instant::now();
     let mut pending_control_flush = false;
+    let mut main_thread_owns_pool = false;
     sync_shared_state(&mut writer, Some(&shared), false, 0);
 
     loop {
@@ -520,6 +521,9 @@ fn render_loop<W: Write + Send>(
         let mut shutdown = false;
 
         let mut io_failed = false;
+        if matches!(first, OutMsg::RenderFrame { .. }) {
+            main_thread_owns_pool = true;
+        }
         process_msg_with_shared(
             first,
             &mut logs,
@@ -542,6 +546,9 @@ fn render_loop<W: Write + Send>(
                 if should_abort_worker(&shared) {
                     finish_worker_exit(&mut writer, &shared);
                     return;
+                }
+                if matches!(msg, OutMsg::RenderFrame { .. }) {
+                    main_thread_owns_pool = true;
                 }
                 process_msg_with_shared(
                     msg,
@@ -673,11 +680,13 @@ fn render_loop<W: Write + Send>(
             pending_control_flush = false;
         }
 
-        // Periodic grapheme pool GC. If the worker evicts slots independently
-        // of main-thread GC, signal `pool_resync_needed` so `take_pool_payload`
-        // re-syncs even if main-thread `GraphemePool::intern` later hits its
-        // cache without bumping `pool.generation()`.
-        if loop_count.is_multiple_of(1000) {
+        // Periodic grapheme pool GC for standalone `RenderThread` callers only.
+        // Once `OutMsg::RenderFrame` has established a main-thread authoritative
+        // pool (`RenderThreadPresenter`), independent worker-side eviction could
+        // drop a `GraphemeId` referenced by an already-queued frame in `rx`
+        // before `pool_resync_needed` takes effect; `RenderThreadPresenter::gc()`
+        // tracks in-flight frames and syncs post-GC pool snapshots safely.
+        if !main_thread_owns_pool && loop_count.is_multiple_of(1000) {
             let before = writer.pool_mut().len();
             writer.gc(latest_render.as_ref().map(|pending| &pending.buffer));
             if writer.pool_mut().len() < before {
