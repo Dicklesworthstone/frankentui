@@ -881,6 +881,8 @@ impl FormsInput {
 
         block.render_with_children(area, frame, |inner, frame| {
             if inner.is_empty() {
+                Widget::render(&self.search_input, Rect::default(), frame);
+                Widget::render(&self.password_input, Rect::default(), frame);
                 return;
             }
 
@@ -927,6 +929,8 @@ impl FormsInput {
                 } else {
                     render_row(frame);
                 }
+            } else {
+                Widget::render(&self.search_input, Rect::default(), frame);
             }
 
             // Password row
@@ -956,6 +960,8 @@ impl FormsInput {
                 } else {
                     render_row(frame);
                 }
+            } else {
+                Widget::render(&self.password_input, Rect::default(), frame);
             }
         });
     }
@@ -1001,9 +1007,7 @@ impl FormsInput {
             (FOCUS_ID_EDITOR, self.layout_editor.get(), 3),
         ];
         for (id, rect, tab_index) in pairs {
-            if !rect.is_empty() {
-                graph.insert(FocusNode::new(id, rect).with_tab_index(tab_index));
-            }
+            graph.insert(FocusNode::new(id, rect).with_tab_index(tab_index));
         }
     }
 }
@@ -1238,6 +1242,14 @@ impl Screen for FormsInput {
 
     fn view(&self, frame: &mut Frame, area: Rect) {
         if area.is_empty() {
+            self.layout_form.set(Rect::default());
+            self.layout_input.set(Rect::default());
+            self.layout_search.set(Rect::default());
+            self.layout_password.set(Rect::default());
+            self.layout_editor.set(Rect::default());
+            Widget::render(&self.search_input, Rect::default(), frame);
+            Widget::render(&self.password_input, Rect::default(), frame);
+            self.sync_focus_bounds();
             return;
         }
 
