@@ -616,6 +616,16 @@ fn app_model_a11y_tree_has_single_window_root_and_no_duplicate_children() {
     }
 }
 
+fn cmd_contains_quit<M>(cmd: &ftui_runtime::Cmd<M>) -> bool {
+    match cmd {
+        ftui_runtime::Cmd::Quit => true,
+        ftui_runtime::Cmd::Batch(cmds) | ftui_runtime::Cmd::Sequence(cmds) => {
+            cmds.iter().any(cmd_contains_quit)
+        }
+        _ => false,
+    }
+}
+
 #[test]
 fn i18n_demo_bidi_input_consumes_q_in_app_model_and_respects_compact_viewport() {
     let mut app = AppModel::new();
@@ -631,19 +641,24 @@ fn i18n_demo_bidi_input_consumes_q_in_app_model_and_respects_compact_viewport() 
     assert!(app.screens.i18n_demo.bidi_input_focused());
     assert!(app.screens.i18n_demo.consumes_text_input());
 
-    // Pressing 'q' while typing must insert 'q' and NEVER return Cmd::Quit.
+    // Pressing 'q' while typing must insert 'q' and NEVER schedule Cmd::Quit inside Cmd::Batch.
     let before = app.screens.i18n_demo.bidi_input_value().to_string();
     let cmd = app.update(AppMsg::from(key_event(KeyCode::Char('q'), Modifiers::NONE)));
     assert!(
-        !matches!(cmd, ftui_runtime::Cmd::Quit),
-        "typing 'q' into focused BiDi input must not quit the showcase app"
+        !cmd_contains_quit(&cmd),
+        "typing 'q' into focused BiDi input must not emit Cmd::Quit (even inside Cmd::Batch)"
     );
     assert_ne!(app.screens.i18n_demo.bidi_input_value(), before);
     assert!(app.screens.i18n_demo.bidi_input_value().contains('q'));
 
-    // Esc exits text input focus.
+    // Esc exits text input focus, after which 'q' DOES trigger Cmd::Quit.
     let _ = app.update(AppMsg::from(key_event(KeyCode::Escape, Modifiers::NONE)));
     assert!(!app.screens.i18n_demo.bidi_input_focused());
+    let quit_cmd = app.update(AppMsg::from(key_event(KeyCode::Char('q'), Modifiers::NONE)));
+    assert!(
+        cmd_contains_quit(&quit_cmd),
+        "pressing 'q' after exiting BiDi input must emit Cmd::Quit"
+    );
 
     // When rendered at a compact height (< 12 panel rows), 'i' must not focus the hidden input.
     let mut compact_frame = Frame::new(80, 12, &mut pool);

@@ -463,7 +463,10 @@ impl I18nDemo {
 
     fn handle_mouse(&mut self, event: &Event, kind: MouseEventKind, x: u16, y: u16) -> Cmd<()> {
         let bidi_rect = self.layout_bidi_input.get();
-        let in_bidi = self.panel == 2 && !bidi_rect.is_empty() && bidi_rect.contains(x, y);
+        let in_bidi = self.panel == 2
+            && self.bidi_input_visible.get()
+            && !bidi_rect.is_empty()
+            && bidi_rect.contains(x, y);
         match kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let locale_bar = self.layout_locale_bar.get();
@@ -483,10 +486,15 @@ impl I18nDemo {
                     self.set_bidi_input_focused(false);
                 }
             }
-            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+            MouseEventKind::Drag(MouseButton::Left) => {
                 if self.panel == 2 && self.bidi_input_focused && self.bidi_input_visible.get() {
                     self.bidi_input.handle_event(event);
                 }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                // Always forward Left-Up so `TextInput::mouse_selecting` can never
+                // stay stuck if focus/panel/viewport changed mid-drag.
+                self.bidi_input.handle_event(event);
             }
             MouseEventKind::ScrollUp => {
                 let panel = self.layout_panel.get();
@@ -800,6 +808,7 @@ impl I18nDemo {
         if area.is_empty() {
             self.layout_bidi_input.set(Rect::default());
             self.bidi_input_visible.set(false);
+            Widget::render(&self.bidi_input, Rect::default(), frame);
             return;
         }
         if area.height >= 12 {
@@ -840,17 +849,26 @@ impl I18nDemo {
                 .border_style(Style::new().fg(input_border));
             let input_inner = input_block.inner(rows[1]);
             input_block.render(rows[1], frame);
-            self.layout_bidi_input.set(rows[1]);
-            self.bidi_input_visible.set(!input_inner.is_empty());
-            if !input_inner.is_empty() {
-                Widget::render(&self.bidi_input, input_inner, frame);
-            }
+            let visible = !input_inner.is_empty();
+            self.layout_bidi_input
+                .set(if visible { rows[1] } else { Rect::default() });
+            self.bidi_input_visible.set(visible);
+            Widget::render(
+                &self.bidi_input,
+                if visible {
+                    input_inner
+                } else {
+                    Rect::default()
+                },
+                frame,
+            );
 
             self.render_direction_sample(frame, rows[2], FlowDirection::Ltr);
             self.render_direction_sample(frame, rows[3], FlowDirection::Rtl);
         } else {
             self.layout_bidi_input.set(Rect::default());
             self.bidi_input_visible.set(false);
+            Widget::render(&self.bidi_input, Rect::default(), frame);
             let rows = Flex::vertical()
                 .constraints([Constraint::Fixed(3), Constraint::Fill, Constraint::Fill])
                 .gap(0)
@@ -1244,14 +1262,29 @@ impl Screen for I18nDemo {
                 KeyCode::Char('r') | KeyCode::Char('R') => self.reset_to_defaults(),
                 KeyCode::Tab => {
                     self.panel = (self.panel + 1) % PANEL_COUNT;
+                    if self.panel != 2 {
+                        self.set_bidi_input_focused(false);
+                    }
                 }
                 KeyCode::BackTab => {
                     self.panel = (self.panel + PANEL_COUNT - 1) % PANEL_COUNT;
+                    if self.panel != 2 {
+                        self.set_bidi_input_focused(false);
+                    }
                 }
-                KeyCode::Char('1') => self.panel = 0,
-                KeyCode::Char('2') => self.panel = 1,
+                KeyCode::Char('1') => {
+                    self.panel = 0;
+                    self.set_bidi_input_focused(false);
+                }
+                KeyCode::Char('2') => {
+                    self.panel = 1;
+                    self.set_bidi_input_focused(false);
+                }
                 KeyCode::Char('3') => self.panel = 2,
-                KeyCode::Char('4') => self.panel = 3,
+                KeyCode::Char('4') => {
+                    self.panel = 3;
+                    self.set_bidi_input_focused(false);
+                }
                 _ => {}
             }
         }
@@ -1263,6 +1296,7 @@ impl Screen for I18nDemo {
             self.layout_panel.set(Rect::default());
             self.layout_bidi_input.set(Rect::default());
             self.bidi_input_visible.set(false);
+            Widget::render(&self.bidi_input, Rect::default(), frame);
             return;
         }
         frame.text_direction = self.locale_ctx.direction().into();
@@ -1273,6 +1307,9 @@ impl Screen for I18nDemo {
         self.layout_panel.set(rows[1]);
         if self.panel != 2 {
             self.layout_bidi_input.set(Rect::default());
+            self.bidi_input_visible
+                .set(rows[1].height >= 12 && rows[1].width >= 3);
+            Widget::render(&self.bidi_input, Rect::default(), frame);
         }
         self.render_locale_bar(frame, rows[0]);
         match self.panel {
