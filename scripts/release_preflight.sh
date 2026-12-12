@@ -565,7 +565,9 @@ else:
                 (rproc.stderr.strip() or rproc.stdout.strip() or "render_perf_readme.py --check failed").splitlines()[-1]
             )
     perf_dir = root / "docs/perf"
-    if perf_dir.is_dir():
+    if not perf_dir.is_dir():
+        perf_errors.append("docs/perf directory is missing")
+    else:
         reports = sorted(perf_dir.glob("regression_report_*.jsonl"))
         if not reports:
             perf_errors.append("docs/perf contains zero regression_report_*.jsonl artifacts")
@@ -577,6 +579,11 @@ else:
                     row = json.loads(raw)
                 except ValueError as exc:
                     perf_errors.append(f"{report.name}:{line_no}: invalid JSON ({exc})")
+                    continue
+                if not isinstance(row, dict):
+                    perf_errors.append(
+                        f"{report.name}:{line_no}: expected JSON object, got {type(row).__name__}"
+                    )
                     continue
                 row_status = str(row.get("status") or row.get("outcome") or "").lower()
                 if row_status in ("fail", "failed", "regression", "incomplete", "error"):
@@ -591,8 +598,21 @@ else:
                         f"{report.name}:{line_no}: non-passing perf row ({row_label}: {row_status})"
                     )
                 elif row.get("event") == "summary":
-                    s_failed = int(row.get("failed") or 0)
-                    s_incomplete = int(row.get("incomplete") or 0)
+                    raw_failed = row.get("failed", 0)
+                    raw_incomplete = row.get("incomplete", 0)
+                    if isinstance(raw_failed, bool) or isinstance(raw_incomplete, bool):
+                        perf_errors.append(
+                            f"{report.name}:{line_no}: non-integer perf summary counts"
+                        )
+                        continue
+                    try:
+                        s_failed = int(raw_failed or 0)
+                        s_incomplete = int(raw_incomplete or 0)
+                    except (TypeError, ValueError):
+                        perf_errors.append(
+                            f"{report.name}:{line_no}: non-integer perf summary counts"
+                        )
+                        continue
                     if s_failed > 0 or s_incomplete > 0:
                         perf_errors.append(
                             f"{report.name}:{line_no}: perf summary failed={s_failed}, incomplete={s_incomplete}"
