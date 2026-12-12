@@ -190,7 +190,7 @@ tools:
     required_checks:
       - if [ "${RCH_CARGO_WRAPPER_BYPASS:-}" != "0" ] && RCH_CARGO_WRAPPER_BYPASS=1 cargo -V >/dev/null 2>&1; then export RCH_CARGO_WRAPPER_BYPASS=1; else unset RCH_CARGO_WRAPPER_BYPASS; export RCH_QUEUE_WHEN_BUSY="${RCH_QUEUE_WHEN_BUSY:-1}"; fi && RUSTUP_TOOLCHAIN=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])') CARGO_BUILD_FINGERPRINT=content CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never cargo -Zchecksum-freshness nextest run --cargo-profile release --locked -p ftui-demo-showcase --test perf_hud_regression --test mermaid_perf_budget --test visual_effects_pty --no-fail-fast
   # Scheduled and on-demand DSR fuzz campaign (bd-g00-root-epic-ewths.6.10,
-  # bd-g00-root-epic-ewths.8.1): builds all 12 declared cargo-fuzz targets with
+  # bd-g00-root-epic-ewths.8.1, bd-hv1k5.13): builds all 20 declared cargo-fuzz targets with
   # the pinned nightly toolchain and content fingerprints, runs the retained
   # libFuzzer binaries directly against fuzz/corpus/<target>, emits JSONL
   # execution/coverage/corpus_size evidence and corpus_stats.txt, and fails on
@@ -218,7 +218,7 @@ tools:
     required_checks:
       - bash scripts/cross_platform_e2e.sh --windows-smoke
   # Full G25 performance regression gate E2E (bd-g00-root-epic-ewths.31.6):
-  # runs the 28-threshold Criterion + byte-budget + FrameArena allocation gate,
+  # runs the 31-threshold Criterion + byte-budget + FrameArena allocation gate,
   # validates the JSONL report schema, verifies injected regression detection,
   # and checks README/baseline markdown provenance.
   frankentui-perf-gate:
