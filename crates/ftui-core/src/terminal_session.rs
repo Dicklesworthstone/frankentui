@@ -1134,12 +1134,19 @@ impl TerminalSession {
             return Ok(());
         };
         let _output_guard = terminal_output_lock();
-        crossterm::terminal::enable_raw_mode()?;
+        if !SESSION_LIFECYCLE.try_resume() {
+            return Err(io::Error::other(
+                "cannot resume terminal session: lifecycle is not suspended",
+            ));
+        }
+        if let Err(err) = crossterm::terminal::enable_raw_mode() {
+            let _ = SESSION_LIFECYCLE.try_suspend();
+            return Err(err);
+        }
         self.suspended = None;
         if !features.kitty_keyboard {
             let _ = KittyPopLatch::try_claim();
         }
-        let _ = SESSION_LIFECYCLE.try_resume();
         let caps = TerminalCapabilities::with_overrides();
         let mut stdout = io::stdout();
         if features.alternate_screen {
@@ -1319,7 +1326,14 @@ pub fn best_effort_cleanup_for_exit() {
 }
 
 fn best_effort_cleanup() {
-    if panic_cleanup_suppressed() || !SESSION_LIFECYCLE.try_claim_teardown() {
+    if panic_cleanup_suppressed() {
+        return;
+    }
+    // Hold `terminal_output_lock()` across lifecycle claim and cleanup so
+    // `TerminalSession::cleanup()` cannot observe `TornDown` and release
+    // `SessionLock` before `best_effort_cleanup_to()` finishes.
+    let _output_guard = terminal_output_lock();
+    if !SESSION_LIFECYCLE.try_claim_teardown() {
         return;
     }
     let mut stdout = io::stdout();

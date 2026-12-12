@@ -293,14 +293,15 @@ mod unix_impl {
 
     #[cfg(unix)]
     fn best_effort_termination_cleanup() {
+        // Acquire `terminal_output_lock()` BEFORE claiming teardown so
+        // `TtyBackend::drop()` cannot race between `try_claim_teardown()`,
+        // escape flush, `restore_raw_mode_snapshot()`, and `RawModeGuard::drop`
+        // (`clear_raw_mode_snapshot()`).
+        let _output_guard = terminal_output_lock();
         if !TTY_SESSION_LIFECYCLE.try_claim_teardown() {
             return;
         }
         let caps = TerminalCapabilities::with_overrides();
-        // Hold `terminal_output_lock()` across BOTH escape flush and termios
-        // restore so `TtyBackend::drop` cannot race `RawModeGuard::drop`
-        // (`tcsetattr`) mid-flush or prematurely release lifecycle state.
-        let _output_guard = terminal_output_lock();
         termination_cleanup_to(&mut io::stdout(), &caps);
         restore_raw_mode_snapshot();
         let _ = write_deferred_panic_reports(&mut io::stderr());
@@ -1827,6 +1828,12 @@ mod unix_impl {
             // Only run cleanup if we have an active session.
             #[cfg(unix)]
             if self.raw_mode.is_some() {
+                // Serialize against `best_effort_termination_cleanup()` and any
+                // in-flight frame flush BEFORE checking lifecycle state, so a
+                // signal/panic teardown cannot be preempted after claiming
+                // teardown while `Drop` disarms `RawModeGuard` and clears the
+                // saved termios snapshot.
+                let _output_guard = terminal_output_lock();
                 if self.suspended.is_some() {
                     // Suspended (foreground shell owns termios and output):
                     // `RawModeGuard` was already disarmed by `restore_original`,
@@ -1835,12 +1842,10 @@ mod unix_impl {
                     return;
                 }
                 if !TTY_SESSION_LIFECYCLE.try_claim_teardown() {
-                    // Already claimed by signal/panic handler: wait for its
-                    // `terminal_output_lock()` critical section (flush +
-                    // `restore_raw_mode_snapshot()`) to finish, then disarm
-                    // `RawModeGuard` so `tcsetattr` is NOT called a second time
-                    // or mid-flush, before releasing lifecycle state.
-                    let _output_guard = terminal_output_lock();
+                    // Already claimed AND completed by signal/panic handler
+                    // under `terminal_output_lock()`: disarm `RawModeGuard` so
+                    // `tcsetattr` is NOT called a second time, then release
+                    // lifecycle state.
                     if let Some(raw_mode) = self.raw_mode.as_ref() {
                         raw_mode.disarm();
                     }
@@ -1848,9 +1853,6 @@ mod unix_impl {
                     TTY_SESSION_LIFECYCLE.release_to_inactive();
                     return;
                 }
-                // One emission batch, serialized against a frame in flight on
-                // another thread (bd-g00-root-epic-ewths.33.4).
-                let _output_guard = terminal_output_lock();
                 let mut stdout = io::stdout();
                 let mouse_disable_seq =
                     mouse_disable_sequence_for_capabilities(self.events.capabilities);
