@@ -163,18 +163,25 @@ OPEN_BLOCKERS_JSON=$(python3 - "$PACKET_DIR" <<'PY'
 import json, pathlib, sys
 packet = pathlib.Path(sys.argv[1])
 blockers = []
-for p in sorted(packet.glob("*.json")):
-    if p.name == "rehearsal_summary.json":
-        continue
+json_files = [p for p in sorted(packet.glob("*.json")) if p.name != "rehearsal_summary.json"]
+if not json_files:
+    blockers.append({"artifact": "packet", "blocker": "no readiness JSON artifacts found in packet directory"})
+for p in json_files:
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        blockers.append({"artifact": p.name, "blocker": f"corrupt readiness JSON artifact: {exc}"})
+        continue
+    if not isinstance(doc, dict):
+        blockers.append({"artifact": p.name, "blocker": f"readiness JSON root must be object, got {type(doc).__name__}"})
         continue
     raw = doc.get("blockers")
     if isinstance(raw, list):
         for b in raw:
             if b:
                 blockers.append({"artifact": p.name, "blocker": b})
+    elif raw is not None:
+        blockers.append({"artifact": p.name, "blocker": f"unexpected non-list blockers field: {type(raw).__name__}"})
 print(json.dumps(blockers))
 PY
 )

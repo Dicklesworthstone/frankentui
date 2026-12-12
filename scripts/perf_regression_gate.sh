@@ -173,7 +173,15 @@ try:
         if not text:
             continue
         if pending:
-            if text.startswith("Benchmarking ") or text.startswith("Gnuplot "):
+            if text.startswith((
+                "Benchmarking ",
+                "Gnuplot ",
+                "Warning:",
+                "Found ",
+                "Warming up ",
+                "Collecting ",
+                "Estimating ",
+            )):
                 continue
             if not line[:1].isspace() or not text.startswith("time:"):
                 raise ValueError("header has no adjacent timing record")
@@ -282,9 +290,9 @@ PY
         fi
 
         # When cargo offloads through RCH, Criterion stdout and report markers
-        # stream via stderr while local $output_file stays empty; extract them
-        # cleanly so local parsing and --check-only see exact fresh measurements.
-        if [[ ! -s "$output_file" ]] && [[ -s "$stderr_file" ]]; then
+        # stream via stderr while local $output_file lacks `time: [...]` records;
+        # extract them cleanly so local parsing and --check-only see exact fresh measurements.
+        if [[ -s "$stderr_file" ]] && ! grep -q 'time:[[:space:]]*\[' "$output_file" 2>/dev/null; then
             cp "$stderr_file" "$output_file"
         fi
         if [[ "$bench" == "presenter_bench" ]] && grep -q '^BYTES_REPORT_ENTRY:' "$stderr_file" 2>/dev/null; then
@@ -384,6 +392,7 @@ PY
                     .value.p99_ns > 0 and .value.p99_ns <= 9007199254740991 and
                     (.value.threshold_pct == null or (.value.threshold_pct | type == "number")) and
                     (.value.threshold_pct // 0) >= 0 and (.value.threshold_pct // 0) <= 100 and
+                    (.value.baseline_mean_ns == null) == (.value.max_regression_ratio == null) and
                     (.value.baseline_mean_ns == null or ((.value.baseline_mean_ns | type == "number") and .value.baseline_mean_ns > 0 and .value.baseline_mean_ns <= 9007199254740991)) and
                     (.value.max_regression_ratio == null or ((.value.max_regression_ratio | type == "number") and .value.max_regression_ratio > 1 and .value.max_regression_ratio <= 10))
                 ) or
@@ -426,7 +435,8 @@ PY
     host_arch=$(uname -m 2>/dev/null || echo "unknown")
     cpu_model=$(awk -F: '/^model name[[:space:]]*:/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit }' /proc/cpuinfo 2>/dev/null || echo "unknown")
     rch_workers=$(grep -h "CARGO_TARGET_DIR=.*\.rch-target-" "${RESULTS_DIR}"/*_bench.txt 2>/dev/null \
-        | sed -E 's/.*\.rch-target-([^-/]+)-.*/\1/' | sort -u | paste -sd ',' - | sed 's/,/, /g' || true)
+        | sed -E 's/.*\.rch-target-(.+)-pool-[^/]+.*/\1/; s/.*\.rch-target-(.+)-[0-9a-f]{8,}.*/\1/' \
+        | sort -u | paste -sd ',' - | sed 's/,/, /g' || true)
     if [[ -n "$rch_workers" ]]; then
         platform_desc="$(uname -s 2>/dev/null || echo Linux) ${host_arch} (RCH workers: ${rch_workers}; coordinator: ${cpu_model})"
     else

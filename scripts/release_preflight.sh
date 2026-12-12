@@ -566,7 +566,10 @@ else:
             )
     perf_dir = root / "docs/perf"
     if perf_dir.is_dir():
-        for report in sorted(perf_dir.glob("regression_report_*.jsonl")):
+        reports = sorted(perf_dir.glob("regression_report_*.jsonl"))
+        if not reports:
+            perf_errors.append("docs/perf contains zero regression_report_*.jsonl artifacts")
+        for report in reports:
             for line_no, raw in enumerate(report.read_text(encoding="utf-8").splitlines(), 1):
                 if not raw.strip():
                     continue
@@ -577,9 +580,23 @@ else:
                     continue
                 row_status = str(row.get("status") or row.get("outcome") or "").lower()
                 if row_status in ("fail", "failed", "regression", "incomplete", "error"):
-                    perf_errors.append(
-                        f"{report.name}:{line_no}: non-passing perf row ({row.get('metric') or row.get('id')}: {row_status})"
+                    row_label = (
+                        row.get("category")
+                        or row.get("slo_metric")
+                        or row.get("metric")
+                        or row.get("id")
+                        or "unknown"
                     )
+                    perf_errors.append(
+                        f"{report.name}:{line_no}: non-passing perf row ({row_label}: {row_status})"
+                    )
+                elif row.get("event") == "summary":
+                    s_failed = int(row.get("failed") or 0)
+                    s_incomplete = int(row.get("incomplete") or 0)
+                    if s_failed > 0 or s_incomplete > 0:
+                        perf_errors.append(
+                            f"{report.name}:{line_no}: perf summary failed={s_failed}, incomplete={s_incomplete}"
+                        )
     if not perf_errors:
         record(
             "perf_gate",

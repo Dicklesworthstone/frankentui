@@ -307,6 +307,36 @@ class TestCheckReadmeClaims(unittest.TestCase):
         self.assertTrue(any('Z04' in e and 'unwhitelisted' in e for e in errs), f'expected unwhitelisted cmd fail: {errs}')
         self.assertTrue(any('Z05' in e and 'cfg_attr(not(test)' in e for e in errs), f'expected count inaccuracy fail: {errs}')
 
+    def test_collect_test_fn_names_does_not_bleed_across_function_boundaries(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            crate_src = Path(td) / 'ftui-demo' / 'src'
+            crate_src.mkdir(parents=True)
+            (crate_src / 'sample.rs').write_text(
+                '#[test]\n'
+                '#[ignore]\n'
+                'fn ignored_one() {}\n'
+                '\n'
+                'fn nearby_helper() {}\n'
+                '\n'
+                '#[test]\n'
+                'fn valid_after_ignored() {}\n'
+                '\n'
+                '#[test]\n'
+                + ''.join(f'/// doc line {i}\n' for i in range(16))
+                + 'fn heavily_documented_test() {}\n'
+                '// mentions proptest! in a comment\n'
+                'fn not_in_proptest() {}\n',
+                encoding='utf-8',
+            )
+            idx = crc.collect_test_fn_names(Path(td))
+            self.assertEqual(idx['ignored_one'], {('ftui-demo', 'sample', True, True)})
+            self.assertEqual(idx['nearby_helper'], {('ftui-demo', 'sample', False, False)})
+            self.assertEqual(idx['valid_after_ignored'], {('ftui-demo', 'sample', True, False)})
+            self.assertEqual(idx['heavily_documented_test'], {('ftui-demo', 'sample', True, False)})
+            self.assertEqual(idx['not_in_proptest'], {('ftui-demo', 'sample', False, False)})
+
 
 if __name__ == '__main__':
     unittest.main()

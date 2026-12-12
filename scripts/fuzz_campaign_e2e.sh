@@ -276,11 +276,17 @@ fi
 FUZZ_SANCOV_ASAN_RUSTFLAGS="-C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares --cfg fuzzing -C debug-assertions -C overflow-checks -Z sanitizer=address -C codegen-units=1"
 
 # Probe only: installation requires a separate owner-coordinated action.
-if ! cargo +"$NIGHTLY_TOOLCHAIN" fuzz --version > "$LOG_DIR/cargo-fuzz-version.log" 2>&1; then
-    cat "$LOG_DIR/cargo-fuzz-version.log" >&2
-    incomplete_campaign cargo_fuzz_unavailable
+# When RCH offload is active, builds run `rch exec -- env ... cargo build`
+# directly without invoking `cargo-fuzz`, so local `cargo-fuzz` is optional.
+if [[ "$USE_RCH_FUZZ_BUILD" != "1" ]]; then
+    if ! cargo +"$NIGHTLY_TOOLCHAIN" fuzz --version > "$LOG_DIR/cargo-fuzz-version.log" 2>&1; then
+        cat "$LOG_DIR/cargo-fuzz-version.log" >&2
+        incomplete_campaign cargo_fuzz_unavailable
+    fi
+    cat "$LOG_DIR/cargo-fuzz-version.log"
+else
+    echo "cargo-fuzz: bypassed via RCH SanCov+ASAN direct build" | tee "$LOG_DIR/cargo-fuzz-version.log"
 fi
-cat "$LOG_DIR/cargo-fuzz-version.log"
 
 # Count artifacts without suppressing traversal errors or following symlinks.
 # Retained artifacts are evidence, not inputs to an automatic cleanup/replay.

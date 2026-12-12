@@ -358,6 +358,59 @@ SELF_CMD_PROOFS = {
 }
 
 
+PROPTEST_MACRO_RE = re.compile(r'^\s*(?:proptest::)?proptest!\s*\{')
+
+
+def _attached_attr_window(lines: list[str], fn_idx: int) -> str:
+    """Collect only contiguous attributes, comments, and blank lines directly above `fn_idx`."""
+    collected = [lines[fn_idx]]
+    j = fn_idx - 1
+    in_block_comment = False
+    while j >= 0:
+        stripped = lines[j].strip()
+        if not stripped:
+            collected.append(lines[j])
+            j -= 1
+            continue
+        if in_block_comment:
+            collected.append(lines[j])
+            if '/*' in stripped:
+                in_block_comment = False
+            j -= 1
+            continue
+        if stripped.startswith('//') or stripped.startswith('#['):
+            collected.append(lines[j])
+            j -= 1
+            continue
+        if stripped.endswith('*/'):
+            collected.append(lines[j])
+            if '/*' not in stripped:
+                in_block_comment = True
+            j -= 1
+            continue
+        # Multi-line attribute continuation lines (e.g. `#[cfg(\n feature = ...\n)]`)
+        if stripped.endswith(')]') or stripped.endswith(']'):
+            # Walk back to matching `#[` if present without crossing `;` or `}`
+            k = j
+            matched_attr = False
+            while k >= 0:
+                s = lines[k].strip()
+                if s.startswith('#['):
+                    matched_attr = True
+                    break
+                if s.endswith(';') or s.endswith('}') or s.startswith('fn ') or s.startswith('pub '):
+                    break
+                k -= 1
+            if matched_attr:
+                for m in range(j, k - 1, -1):
+                    collected.append(lines[m])
+                j = k - 1
+                continue
+        break
+    collected.reverse()
+    return '\n'.join(collected)
+
+
 def collect_test_fn_names(crates_dir):
     """Map each `fn name` under crates/ to (crate, stem, is_test_attr, is_ignored) tuples."""
     index: dict[str, set[tuple[str, str, bool, bool]]] = {}
@@ -374,7 +427,7 @@ def collect_test_fn_names(crates_dir):
         in_proptest = False
         brace_depth = 0
         for idx, line in enumerate(lines):
-            if 'proptest!' in line:
+            if not in_proptest and PROPTEST_MACRO_RE.match(line):
                 in_proptest = True
                 brace_depth = line.count('{') - line.count('}')
             elif in_proptest:
@@ -385,7 +438,7 @@ def collect_test_fn_names(crates_dir):
             if not match:
                 continue
             name = match.group(1)
-            window = '\n'.join(lines[max(0, idx - 12):idx])
+            window = _attached_attr_window(lines, idx)
             is_test_attr = bool(TEST_ATTR_RE.search(window)) or in_proptest
             is_ignored = bool(IGNORE_ATTR_RE.search(window))
             index.setdefault(name, set()).add((crate, source.stem, is_test_attr, is_ignored))
@@ -735,7 +788,7 @@ def verify_whitelisted_cmd(payload, root, cache):
         proc = subprocess.run(
             argv, cwd=str(root), capture_output=True, text=True, timeout=60, check=False,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         err = f'cmd `{payload}` failed to execute: {exc}'
         cache[payload] = err
         return err

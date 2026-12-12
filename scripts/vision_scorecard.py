@@ -357,6 +357,7 @@ def source_worktree_dirty(root: Path = ROOT) -> list[str]:
             str(root),
             "status",
             "--porcelain",
+            "-z",
             "--",
             "crates/",
             "Cargo.toml",
@@ -368,7 +369,22 @@ def source_worktree_dirty(root: Path = ROOT) -> list[str]:
     )
     if proc.returncode != 0:
         return []
-    return [line for line in proc.stdout.splitlines() if line.strip()]
+    entries = proc.stdout.split("\0")
+    paths: list[str] = []
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        status = entry[:2]
+        path = entry[3:]
+        # Renamed/copied entries emit the original path as the next NUL token.
+        if ("R" in status or "C" in status) and i < len(entries):
+            i += 1
+        if path:
+            paths.append(path)
+    return paths
 
 
 def evaluate_binary_freshness(
@@ -377,6 +393,7 @@ def evaluate_binary_freshness(
     source_commit_ts: int | None,
     dirty_paths: list[str],
     now_dirty_mtime: float | None = None,
+    cargo_verified: bool = False,
 ) -> dict[str, Any]:
     """Check whether all target binaries are present and newer than HEAD source."""
     stale: list[dict[str, Any]] = []
@@ -389,6 +406,8 @@ def evaluate_binary_freshness(
         mtime = path.stat().st_mtime
         digest = sha256_file(path)
         hashes[name] = {"path": str(path), "mtime": int(mtime), "sha256": digest}
+        if cargo_verified:
+            continue
         if source_commit_ts is not None and mtime < source_commit_ts:
             stale.append(
                 {
@@ -398,19 +417,22 @@ def evaluate_binary_freshness(
                     "age_behind_s": int(source_commit_ts - mtime),
                 }
             )
-        elif dirty_paths and now_dirty_mtime is not None and mtime < now_dirty_mtime:
+        elif dirty_paths and (now_dirty_mtime is None or mtime < now_dirty_mtime):
             stale.append(
                 {
                     "binary": name,
                     "binary_mtime": int(mtime),
-                    "dirty_source_mtime": int(now_dirty_mtime),
-                    "age_behind_s": int(now_dirty_mtime - mtime),
+                    "dirty_source_mtime": int(now_dirty_mtime) if now_dirty_mtime is not None else None,
+                    "age_behind_s": (
+                        int(now_dirty_mtime - mtime) if now_dirty_mtime is not None else None
+                    ),
                 }
             )
     fresh = not missing and not stale
     return {
         "fresh": fresh,
         "status": "fresh" if fresh else ("missing" if missing else "stale_binary"),
+        "cargo_verified": cargo_verified,
         "source_commit_ts": source_commit_ts,
         "dirty_source_files": dirty_paths,
         "missing": missing,
@@ -438,8 +460,7 @@ def ensure_binaries(
     src_ts = latest_source_commit_timestamp(ROOT)
     dirty_paths = source_worktree_dirty(ROOT)
     dirty_mtime: float | None = None
-    for line in dirty_paths:
-        rel = line[3:].strip().split(" -> ")[-1]
+    for rel in dirty_paths:
         candidate = ROOT / rel
         if candidate.is_file():
             m = candidate.stat().st_mtime
@@ -502,11 +523,16 @@ def ensure_binaries(
     rc, elapsed = run_logged_cmd(build_cmd, out_dir / "logs" / "cargo_build_bins.log")
     if rc != 0:
         return bins, elapsed, f"cargo build failed (exit {rc})", freshness
+    # Cargo just verified every target binary with `-Zchecksum-freshness` +
+    # `CARGO_BUILD_FINGERPRINT=content`; unchanged binaries keep their older
+    # mtime even when an unrelated workspace crate was committed, so mark them
+    # cargo-verified rather than falsely flagging them stale.
     freshness = evaluate_binary_freshness(
         bins,
         source_commit_ts=src_ts,
         dirty_paths=dirty_paths,
         now_dirty_mtime=dirty_mtime,
+        cargo_verified=True,
     )
     if freshness["missing"]:
         return (
