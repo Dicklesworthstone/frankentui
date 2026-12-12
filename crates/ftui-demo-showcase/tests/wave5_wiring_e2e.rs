@@ -297,14 +297,38 @@ fn canvas_screens_focus_managers_overlays_markdown_and_mermaid_emit_a11y() {
     let (_buf, kanban_tree) = render_with_a11y(120, 35, |frame| {
         kanban.view(frame, Rect::new(0, 0, 120, 35));
     });
-    assert_eq!(kanban_tree.focused_id(), kanban.focused_a11y_id());
+    let kanban_focused = kanban_tree
+        .focused()
+        .expect("KanbanBoard must delegate focus to active card ListItem");
+    assert_eq!(kanban_focused.role, A11yRole::ListItem);
+    assert_eq!(kanban_focused.parent, kanban.focused_a11y_id());
+    assert!(
+        !kanban_tree
+            .node(kanban.focused_a11y_id().unwrap())
+            .unwrap()
+            .state
+            .focused,
+        "parent List must not also claim focus when an active card ListItem is focused"
+    );
     assert!(!kanban.focus_node_bounds(0).unwrap().is_empty());
 
     let dnd = DragDropDemo::new();
     let (_buf, dnd_tree) = render_with_a11y(100, 30, |frame| {
         dnd.view(frame, Rect::new(0, 0, 100, 30));
     });
-    assert_eq!(dnd_tree.focused_id(), dnd.focused_a11y_id());
+    let dnd_focused = dnd_tree
+        .focused()
+        .expect("DragDropDemo must delegate focus to active ListItem");
+    assert_eq!(dnd_focused.role, A11yRole::ListItem);
+    assert_eq!(dnd_focused.parent, dnd.focused_a11y_id());
+    assert!(
+        !dnd_tree
+            .node(dnd.focused_a11y_id().unwrap())
+            .unwrap()
+            .state
+            .focused,
+        "parent List must not also claim focus when an active ListItem is focused"
+    );
     assert!(!dnd.focus_node_bounds(0).unwrap().is_empty());
 
     // 3. All 5 visible overlays emit semantic a11y nodes.
@@ -545,8 +569,210 @@ fn unicode_nfc_nfd_and_case_folding_search_in_log_viewer_and_showcase() {
         "CAF\u{00C9}"
     ));
     assert!(line_contains_ignore_case("Straße / Übung", "übung"));
+    assert!(line_contains_ignore_case("hello", "HELLO"));
+    assert!(line_contains_ignore_case("HelloWorld", "WORLD"));
 
     eprintln!(
-        "{{\"scenario\":\"unicode_normalized_search\",\"seed\":0,\"mutations_verified\":6,\"a11y_node_count\":0,\"pass\":true}}"
+        "{{\"scenario\":\"unicode_normalized_search\",\"seed\":0,\"mutations_verified\":8,\"a11y_node_count\":0,\"pass\":true}}"
     );
+}
+
+#[test]
+fn app_model_a11y_tree_has_single_window_root_and_no_duplicate_children() {
+    let mut app = AppModel::new();
+    app.current_screen = ScreenId::Dashboard;
+    let (_buf, tree) = render_with_a11y(120, 35, |frame| app.view(frame));
+
+    let root = tree
+        .root()
+        .expect("AppModel::view must emit a root a11y node");
+    assert_eq!(root.role, A11yRole::Window);
+    assert_eq!(root.name.as_deref(), Some("FrankenTUI Demo Showcase"));
+
+    // Chrome TabBar and StatusBar must sit beneath the root Window without duplicate child IDs.
+    let tab_bar = tree
+        .nodes()
+        .find(|n| n.name.as_deref() == Some("Navigation Tabs"))
+        .expect("Navigation Tabs node present");
+    assert_eq!(tab_bar.parent, Some(root.id));
+    let toolbar = tree
+        .nodes()
+        .find(|n| n.role == A11yRole::Toolbar)
+        .expect("Status Bar toolbar present");
+    assert_eq!(toolbar.parent, Some(root.id));
+
+    for node in tree.nodes() {
+        let mut unique = node.children.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            node.children.len(),
+            "a11y node {:?} ({:?}) has duplicate child IDs: {:?}",
+            node.id,
+            node.name,
+            node.children
+        );
+    }
+}
+
+#[test]
+fn i18n_demo_bidi_input_consumes_q_in_app_model_and_respects_compact_viewport() {
+    let mut app = AppModel::new();
+    app.current_screen = ScreenId::I18nDemo;
+
+    // Render full size so the BiDi input is visible on Panel 3 (RTL Layout).
+    let mut pool = GraphemePool::new();
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Char('3'), Modifiers::NONE)));
+    let mut frame = Frame::new(100, 30, &mut pool);
+    app.view(&mut frame);
+
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Char('i'), Modifiers::NONE)));
+    assert!(app.screens.i18n_demo.bidi_input_focused());
+    assert!(app.screens.i18n_demo.consumes_text_input());
+
+    // Pressing 'q' while typing must insert 'q' and NEVER return Cmd::Quit.
+    let before = app.screens.i18n_demo.bidi_input_value().to_string();
+    let cmd = app.update(AppMsg::from(key_event(KeyCode::Char('q'), Modifiers::NONE)));
+    assert!(
+        !matches!(cmd, ftui_runtime::Cmd::Quit),
+        "typing 'q' into focused BiDi input must not quit the showcase app"
+    );
+    assert_ne!(app.screens.i18n_demo.bidi_input_value(), before);
+    assert!(app.screens.i18n_demo.bidi_input_value().contains('q'));
+
+    // Esc exits text input focus.
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Escape, Modifiers::NONE)));
+    assert!(!app.screens.i18n_demo.bidi_input_focused());
+
+    // When rendered at a compact height (< 12 panel rows), 'i' must not focus the hidden input.
+    let mut compact_frame = Frame::new(80, 12, &mut pool);
+    app.view(&mut compact_frame);
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Char('i'), Modifiers::NONE)));
+    assert!(
+        !app.screens.i18n_demo.bidi_input_focused(),
+        "hidden BiDi input on compact viewport must not steal focus on 'i'"
+    );
+}
+
+#[test]
+fn widget_gallery_section_h_modal_handles_m_arrows_and_mouse_in_app_model() {
+    let mut app = AppModel::new();
+    app.current_screen = ScreenId::WidgetGallery;
+    app.screens.widget_gallery.set_section(7);
+
+    let mut pool = GraphemePool::new();
+    let mut frame = Frame::new(140, 45, &mut pool);
+    app.view(&mut frame);
+
+    // Right arrow focuses a button inside the open dialog instead of switching gallery section.
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Right, Modifiers::NONE)));
+    assert_eq!(app.screens.widget_gallery.modal_focused_button(), Some(0));
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Right, Modifiers::NONE)));
+    assert_eq!(app.screens.widget_gallery.modal_focused_button(), Some(1));
+
+    // Space activates the focused Cancel button.
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Char(' '), Modifiers::NONE)));
+    assert!(!app.screens.widget_gallery.modal_is_open());
+    assert_eq!(
+        app.screens.widget_gallery.modal_last_result(),
+        Some(&DialogResult::Cancel)
+    );
+
+    // Pressing 'm' in AppModel must reopen the modal and clear modal_last_result
+    // (NOT toggle global mouse capture).
+    let mouse_before = app.mouse_capture_policy;
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Char('m'), Modifiers::NONE)));
+    assert!(app.screens.widget_gallery.modal_is_open());
+    assert_eq!(app.screens.widget_gallery.modal_last_result(), None);
+    assert_eq!(app.mouse_capture_policy, mouse_before);
+
+    // Mouse click (Down + Up) on button 0 (OK) inside the rendered modal confirms it.
+    let mut frame2 = Frame::new(140, 45, &mut pool);
+    app.view(&mut frame2);
+    let ok_rect = app
+        .screens
+        .widget_gallery
+        .modal_button_rect(0)
+        .expect("OK button hit rect cached from Dialog render");
+    let _ = app.update(AppMsg::from(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        ok_rect.x,
+        ok_rect.y,
+    )));
+    let _ = app.update(AppMsg::from(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
+        ok_rect.x,
+        ok_rect.y,
+    )));
+    assert!(!app.screens.widget_gallery.modal_is_open());
+    assert_eq!(
+        app.screens.widget_gallery.modal_last_result(),
+        Some(&DialogResult::Ok)
+    );
+}
+
+#[test]
+fn drag_drop_modes_empty_target_and_cross_screen_undo_isolation() {
+    let mut app = AppModel::new();
+    app.current_screen = ScreenId::DragDrop;
+    let mut pool = GraphemePool::new();
+    let mut frame = Frame::new(100, 30, &mut pool);
+    app.view(&mut frame);
+
+    // Switch to CrossContainer, focus right list, then return to SortableList:
+    // focused_list must reset to 0 and 'd' must reorder the visible left list.
+    app.screens.drag_drop.set_mode(DemoMode::CrossContainer);
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Right, Modifiers::NONE)));
+    assert_eq!(app.screens.drag_drop.focused_list(), 1);
+    app.screens.drag_drop.set_mode(DemoMode::SortableList);
+    assert_eq!(app.screens.drag_drop.focused_list(), 0);
+    let left_0_before = app.screens.drag_drop.left_item_id(0).unwrap();
+    let left_1_before = app.screens.drag_drop.left_item_id(1).unwrap();
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Char('d'), Modifiers::NONE)));
+    assert_eq!(app.screens.drag_drop.left_item_id(0), Some(left_1_before));
+    assert_eq!(app.screens.drag_drop.left_item_id(1), Some(left_0_before));
+
+    // Switch to Dashboard: Ctrl+Z must NOT silently undo DragDrop's history!
+    app.current_screen = ScreenId::Dashboard;
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Char('z'), Modifiers::CTRL)));
+    assert_eq!(
+        app.screens.drag_drop.left_item_id(0),
+        Some(left_1_before),
+        "Ctrl+Z on Dashboard must not mutate DragDrop lists"
+    );
+
+    // Return to DragDrop: Ctrl+Z undoes DragDrop cleanly.
+    app.current_screen = ScreenId::DragDrop;
+    let _ = app.update(AppMsg::from(key_event(KeyCode::Char('z'), Modifiers::CTRL)));
+    assert_eq!(app.screens.drag_drop.left_item_id(0), Some(left_0_before));
+
+    // In KeyboardDrag mode: arrows navigate when idle, Space picks up, and dropping
+    // into an emptied right list succeeds via the empty-list target slot.
+    let mut kb = DragDropDemo::new();
+    kb.set_mode(DemoMode::CrossContainer);
+    let _ = kb.update(&key_event(KeyCode::Right, Modifiers::NONE));
+    while kb.right_list_len() > 0 {
+        let _ = kb.update(&key_event(KeyCode::Enter, Modifiers::NONE));
+    }
+    assert_eq!(kb.right_list_len(), 0);
+    kb.set_mode(DemoMode::KeyboardDrag);
+    let mut kb_frame = Frame::new(100, 30, &mut pool);
+    kb.view(&mut kb_frame, Rect::new(0, 0, 100, 30));
+
+    // Idle navigation: Left switches to left list, Down moves selection.
+    let _ = kb.update(&key_event(KeyCode::Left, Modifiers::NONE));
+    assert_eq!(kb.focused_list(), 0);
+    let _ = kb.update(&key_event(KeyCode::Down, Modifiers::NONE));
+    assert_eq!(kb.selected_index(), 1);
+
+    // Pick up item, navigate right to the empty right list slot, render highlight, and drop.
+    let picked = kb.left_item_id(1).unwrap();
+    let _ = kb.update(&key_event(KeyCode::Char(' '), Modifiers::NONE));
+    let _ = kb.update(&key_event(KeyCode::Right, Modifiers::NONE));
+    let mut target_frame = Frame::new(100, 30, &mut pool);
+    kb.view(&mut target_frame, Rect::new(0, 0, 100, 30));
+    let _ = kb.update(&key_event(KeyCode::Enter, Modifiers::NONE));
+    assert_eq!(kb.right_list_len(), 1);
+    assert_eq!(kb.right_item_id(0), Some(picked));
 }
