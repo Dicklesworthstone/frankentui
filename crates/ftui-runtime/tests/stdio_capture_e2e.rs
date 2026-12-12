@@ -200,16 +200,19 @@ fn evidence_sink_stdout_write_serializes_with_terminal_output_lock() {
 
 #[test]
 fn partial_drain_write_error_preserves_has_pending_and_remaining_messages() {
-    let _serial = serial();
+    let _serial = serial_capture_guard();
     let capture = StdioCapture::install().expect("install capture");
-    assert!(ftui_runtime::stdio_capture::try_capture(b"first-msg\n"));
-    assert!(ftui_runtime::stdio_capture::try_capture(b"second-msg\n"));
+    assert!(try_capture(b"first-msg\n"));
+    assert!(try_capture(b"second-msg\n"));
     assert!(capture.has_pending());
 
     struct FailingWriter;
     impl io::Write for FailingWriter {
         fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "injected write error"))
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "injected write error",
+            ))
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -230,9 +233,18 @@ fn partial_drain_write_error_preserves_has_pending_and_remaining_messages() {
 
 #[test]
 fn headless_program_allows_stdout_evidence_sink_even_on_tty() {
+    struct HeadlessSmokeModel;
+    impl Model for HeadlessSmokeModel {
+        type Message = Event;
+        fn update(&mut self, _msg: Self::Message) -> Cmd<Self::Message> {
+            Cmd::none()
+        }
+        fn view(&self, _frame: &mut Frame) {}
+    }
+
     let config =
         ProgramConfig::default().with_evidence_sink(EvidenceSinkConfig::enabled_stdout());
-    let program = Program::new_headless(QuitModel, config);
+    let program = Program::new_headless(HeadlessSmokeModel, config);
     assert!(
         program.is_ok(),
         "Program::new_headless does not write UI to stdout and must allow stdout evidence sink: {:?}",

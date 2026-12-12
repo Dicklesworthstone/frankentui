@@ -735,9 +735,15 @@ mod tests {
         );
     }
 
+    fn panic_hook_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
     #[cfg(not(panic = "abort"))]
     #[test]
     fn chained_cleanup_hooks_skip_recovered_panics() {
+        let _guard = panic_hook_test_lock();
         // Counted per thread, so panics in parallel tests cannot interfere.
         thread_local! {
             static CLEANUPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -767,6 +773,7 @@ mod tests {
     #[cfg(not(panic = "abort"))]
     #[test]
     fn recovered_panic_report_waits_for_the_teardown_while_a_session_is_live() {
+        let _guard = panic_hook_test_lock();
         use std::cell::Cell;
         // Per thread, so panics in parallel tests cannot interfere.
         thread_local! {
@@ -933,6 +940,7 @@ mod tests {
 
     #[test]
     fn chained_hook_runs_previous() {
+        let _guard = panic_hook_test_lock();
         static HOOK_A_RAN: AtomicBool = AtomicBool::new(false);
         static HOOK_B_RAN: AtomicBool = AtomicBool::new(false);
 
@@ -966,6 +974,7 @@ mod tests {
 
     #[test]
     fn hook_runs_under_unwind() {
+        let _guard = panic_hook_test_lock();
         static UNWIND_HOOK_RAN: AtomicBool = AtomicBool::new(false);
         static TEST_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
