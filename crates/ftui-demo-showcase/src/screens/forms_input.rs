@@ -865,6 +865,8 @@ impl FormsInput {
 
     fn render_input_panel(&self, frame: &mut Frame, area: Rect) {
         self.layout_input.set(area);
+        self.layout_search.set(Rect::default());
+        self.layout_password.set(Rect::default());
         let input_focused =
             self.focus == FocusPanel::SearchInput || self.focus == FocusPanel::PasswordInput;
         let border_style =
