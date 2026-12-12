@@ -487,7 +487,7 @@ pub fn render_tab_bar_with_stylesheet(
     let base_bg = bg_style.bg.unwrap_or_else(|| theme::alpha::SURFACE.into());
     clear_chrome_area(frame, area, bg_style);
 
-    let mut bar_node =
+    let bar_node =
         A11yNodeInfo::new(A11Y_TAB_BAR_ID, A11yRole::Group, area).with_name("Navigation Tabs");
     let mut tab_nodes = Vec::new();
 
@@ -551,7 +551,6 @@ pub fn render_tab_bar_with_stylesheet(
         frame.register_hit_region(tab_area, HitId::new(TAB_HIT_BASE + i as u32));
 
         let tab_a11y_id = A11Y_TAB_ITEM_BASE + i as u64;
-        bar_node.children.push(tab_a11y_id);
         let tab_state = A11yState {
             selected: is_active,
             ..Default::default()
@@ -559,7 +558,6 @@ pub fn render_tab_bar_with_stylesheet(
         tab_nodes.push(
             A11yNodeInfo::new(tab_a11y_id, A11yRole::Tab, tab_area)
                 .with_name(meta.title)
-                .with_parent(A11Y_TAB_BAR_ID)
                 .with_state(tab_state),
         );
 
@@ -596,10 +594,11 @@ pub fn render_tab_bar_with_stylesheet(
     }
 
     if !area.is_empty() {
-        frame.push_a11y(bar_node);
-        for node in tab_nodes {
-            frame.push_a11y(node);
-        }
+        frame.with_a11y_scope(bar_node, |frame| {
+            for node in tab_nodes {
+                frame.push_a11y(node);
+            }
+        });
     }
 }
 
@@ -608,7 +607,7 @@ pub fn render_category_tabs(current: ScreenId, frame: &mut Frame, area: Rect) {
     let bg_style = theme::tab_bar();
     Paragraph::new("").style(bg_style).render(area, frame);
 
-    let mut group_node = A11yNodeInfo::new(A11Y_CATEGORY_BAR_ID, A11yRole::Group, area)
+    let group_node = A11yNodeInfo::new(A11Y_CATEGORY_BAR_ID, A11yRole::Group, area)
         .with_name("Screen Categories");
     let mut tab_nodes = Vec::new();
 
@@ -649,7 +648,6 @@ pub fn render_category_tabs(current: ScreenId, frame: &mut Frame, area: Rect) {
         frame.register_hit_region(tab_area, HitId::new(CATEGORY_HIT_BASE + cat_idx as u32));
 
         let cat_a11y_id = A11Y_CATEGORY_ITEM_BASE + cat_idx as u64;
-        group_node.children.push(cat_a11y_id);
         let tab_state = A11yState {
             selected: is_active,
             ..Default::default()
@@ -657,7 +655,6 @@ pub fn render_category_tabs(current: ScreenId, frame: &mut Frame, area: Rect) {
         tab_nodes.push(
             A11yNodeInfo::new(cat_a11y_id, A11yRole::Tab, tab_area)
                 .with_name(label)
-                .with_parent(A11Y_CATEGORY_BAR_ID)
                 .with_state(tab_state),
         );
 
@@ -674,10 +671,11 @@ pub fn render_category_tabs(current: ScreenId, frame: &mut Frame, area: Rect) {
     }
 
     if !area.is_empty() {
-        frame.push_a11y(group_node);
-        for node in tab_nodes {
-            frame.push_a11y(node);
-        }
+        frame.with_a11y_scope(group_node, |frame| {
+            for node in tab_nodes {
+                frame.push_a11y(node);
+            }
+        });
     }
 }
 
@@ -698,7 +696,7 @@ pub fn render_screen_tabs_for_category(
     let bg_style = theme::tab_bar();
     Paragraph::new("").style(bg_style).render(area, frame);
 
-    let mut group_node = A11yNodeInfo::new(A11Y_SCREEN_TABS_ID, A11yRole::Group, area)
+    let group_node = A11yNodeInfo::new(A11Y_SCREEN_TABS_ID, A11yRole::Group, area)
         .with_name(format!("{} Screens", category.short_label()));
     let mut tab_nodes = Vec::new();
 
@@ -736,7 +734,6 @@ pub fn render_screen_tabs_for_category(
         Paragraph::new(Text::from_lines([line])).render(tab_area, frame);
 
         let tab_a11y_id = A11Y_SCREEN_TAB_ITEM_BASE + idx as u64;
-        group_node.children.push(tab_a11y_id);
         let tab_state = A11yState {
             selected: is_active,
             ..Default::default()
@@ -744,7 +741,6 @@ pub fn render_screen_tabs_for_category(
         tab_nodes.push(
             A11yNodeInfo::new(tab_a11y_id, A11yRole::Tab, tab_area)
                 .with_name(meta.title)
-                .with_parent(A11Y_SCREEN_TABS_ID)
                 .with_state(tab_state),
         );
 
@@ -761,10 +757,11 @@ pub fn render_screen_tabs_for_category(
     }
 
     if !area.is_empty() {
-        frame.push_a11y(group_node);
-        for node in tab_nodes {
-            frame.push_a11y(node);
-        }
+        frame.with_a11y_scope(group_node, |frame| {
+            for node in tab_nodes {
+                frame.push_a11y(node);
+            }
+        });
     }
 }
 
@@ -1194,7 +1191,7 @@ pub fn render_status_bar_with_stylesheet(
 
     // Register hit regions for clickable status bar elements (bd-iuvb.17.4).
     // Uses pre-computed positions from above (before spans consumed the strings).
-    let mut toolbar_node = A11yNodeInfo::new(A11Y_STATUS_BAR_ID, A11yRole::Toolbar, area)
+    let toolbar_node = A11yNodeInfo::new(A11Y_STATUS_BAR_ID, A11yRole::Toolbar, area)
         .with_name("Status Bar")
         .with_description(format!(
             "{} [{}/{}] | {} | {}x{}",
@@ -1208,7 +1205,6 @@ pub fn render_status_bar_with_stylesheet(
     let mut status_buttons = Vec::new();
     let mut push_btn = |offset: u64, rect: Rect, label: &str, active: bool| {
         let id = A11Y_STATUS_BUTTON_BASE + offset;
-        toolbar_node.children.push(id);
         let st = A11yState {
             selected: active,
             ..Default::default()
@@ -1216,7 +1212,6 @@ pub fn render_status_bar_with_stylesheet(
         status_buttons.push(
             A11yNodeInfo::new(id, A11yRole::Button, rect)
                 .with_name(label)
-                .with_parent(A11Y_STATUS_BAR_ID)
                 .with_state(st),
         );
     };
@@ -1258,10 +1253,11 @@ pub fn render_status_bar_with_stylesheet(
     }
 
     if !area.is_empty() {
-        frame.push_a11y(toolbar_node);
-        for btn in status_buttons {
-            frame.push_a11y(btn);
-        }
+        frame.with_a11y_scope(toolbar_node, |frame| {
+            for btn in status_buttons {
+                frame.push_a11y(btn);
+            }
+        });
     }
 }
 

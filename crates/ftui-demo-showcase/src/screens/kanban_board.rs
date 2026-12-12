@@ -215,10 +215,8 @@ impl KanbanBoard {
         let mut fm = self.focus_manager.borrow_mut();
         for (i, &id) in FOCUS_ID_KANBAN_COLS.iter().enumerate() {
             let rect = self.last_col_rects[i].get();
-            if !rect.is_empty() {
-                fm.graph_mut()
-                    .insert(FocusNode::new(id, rect).with_tab_index(i as i32));
-            }
+            fm.graph_mut()
+                .insert(FocusNode::new(id, rect).with_tab_index(i as i32));
         }
         if let Some(&active_id) = FOCUS_ID_KANBAN_COLS.get(self.focus_col) {
             fm.focus(active_id);
@@ -501,12 +499,15 @@ impl KanbanBoard {
         block.render(area, frame);
 
         let col_a11y_id = FOCUS_ID_KANBAN_COLS[col_idx];
+        let cards = &self.columns[col_idx];
+        // Focus the column List container only when empty or collapsed; otherwise
+        // delegate active-descendant focus to the selected card ListItem via `finish_a11y()`.
         let col_state = A11yState {
-            focused: is_focused_col,
+            focused: is_focused_col && (inner.is_empty() || cards.is_empty()),
             ..Default::default()
         };
-        let mut col_node = A11yNodeInfo::new(col_a11y_id, A11yRole::List, area)
-            .with_name(format!("{} ({})", col.title(), self.columns[col_idx].len()))
+        let col_node = A11yNodeInfo::new(col_a11y_id, A11yRole::List, area)
+            .with_name(format!("{} ({})", col.title(), cards.len()))
             .with_state(col_state);
 
         if inner.is_empty() {
@@ -514,7 +515,6 @@ impl KanbanBoard {
             return;
         }
 
-        let cards = &self.columns[col_idx];
         if cards.is_empty() {
             frame.push_a11y(col_node);
             let empty_style = Style::new().fg(theme::fg::MUTED);
@@ -548,7 +548,6 @@ impl KanbanBoard {
             );
 
             let card_a11y_id = A11Y_ID_KANBAN_CARD_BASE + u64::from(card.id);
-            col_node.children.push(card_a11y_id);
             let card_state = A11yState {
                 selected: is_selected,
                 focused: is_selected,
@@ -557,7 +556,6 @@ impl KanbanBoard {
             child_nodes.push(
                 A11yNodeInfo::new(card_a11y_id, A11yRole::ListItem, card_area)
                     .with_name(format!("{} [{}]", card.title, card.tag))
-                    .with_parent(col_a11y_id)
                     .with_state(card_state),
             );
 
@@ -567,10 +565,11 @@ impl KanbanBoard {
                 self.render_card(frame, card_area, card, is_selected);
             }
         }
-        frame.push_a11y(col_node);
-        for child in child_nodes {
-            frame.push_a11y(child);
-        }
+        frame.with_a11y_scope(col_node, |frame| {
+            for child in child_nodes {
+                frame.push_a11y(child);
+            }
+        });
 
         // Show drop preview hint when hovering with a card
         if is_drop_target {
@@ -709,12 +708,17 @@ impl Screen for KanbanBoard {
                 }
                 _ => {}
             }
+            self.sync_focus_manager();
         }
         Cmd::None
     }
 
     fn view(&self, frame: &mut Frame, area: Rect) {
         if area.is_empty() {
+            for rect in &self.last_col_rects {
+                rect.set(Rect::default());
+            }
+            self.sync_focus_manager();
             return;
         }
 
@@ -722,6 +726,10 @@ impl Screen for KanbanBoard {
         let footer_height = 1u16;
         let board_height = area.height.saturating_sub(footer_height);
         if board_height == 0 {
+            for rect in &self.last_col_rects {
+                rect.set(Rect::default());
+            }
+            self.sync_focus_manager();
             return;
         }
 
@@ -805,6 +813,7 @@ impl Screen for KanbanBoard {
                     .push((card_id, from_col, to_col, insert_at, pos));
                 self.focus_col = from_col;
                 self.focus_row = insert_at;
+                self.sync_focus_manager();
                 return true;
             }
         }
@@ -822,6 +831,7 @@ impl Screen for KanbanBoard {
                 .push((card_id, from_col, to_col, pos, insert_at));
             self.focus_col = to_col;
             self.focus_row = insert_at;
+            self.sync_focus_manager();
             return true;
         }
         false

@@ -43,6 +43,8 @@ use crate::theme;
 const FOCUS_ID_DND_LEFT: FocusId = 0x444E_4400_0000_0001;
 const FOCUS_ID_DND_RIGHT: FocusId = 0x444E_4400_0000_0002;
 const A11Y_ID_DND_ITEM_BASE: u64 = 0x444E_4401_0000_0000;
+const EMPTY_LEFT_TARGET_ID: WidgetId = WidgetId(u64::MAX - 1);
+const EMPTY_RIGHT_TARGET_ID: WidgetId = WidgetId(u64::MAX);
 const DRAG_ITEM_MIME: &str = "widget/drag-item";
 
 /// Number of items in each demo list.
@@ -386,7 +388,43 @@ impl DragDropDemo {
 
     /// Set the current demo mode (for testing).
     pub fn set_mode(&mut self, mode: DemoMode) {
-        self.mode = mode;
+        self.enter_mode(mode);
+    }
+
+    fn enter_mode(&mut self, mode: DemoMode) {
+        if self.mode != mode {
+            self.mouse_press = None;
+            self.mouse_drag = None;
+            if self.keyboard_drag.is_active() {
+                let _ = self.keyboard_drag.cancel_drag();
+            }
+            self.mode = mode;
+        }
+        if self.mode == DemoMode::SortableList {
+            self.lock_lists().focused_list = 0;
+        }
+        self.normalize_selection();
+        self.sync_focus_manager();
+    }
+
+    /// Cancel any in-flight mouse or keyboard drag (e.g. before undo/redo).
+    pub fn cancel_active_drags(&mut self) {
+        self.mouse_press = None;
+        self.mouse_drag = None;
+        if self.keyboard_drag.is_active() {
+            let _ = self.keyboard_drag.cancel_drag();
+        }
+        self.normalize_selection();
+        self.sync_focus_manager();
+    }
+
+    /// Re-synchronize selection and focus manager after external history undo/redo.
+    pub fn sync_after_history_mutation(&mut self) {
+        if self.mode == DemoMode::SortableList {
+            self.lock_lists().focused_list = 0;
+        }
+        self.normalize_selection();
+        self.sync_focus_manager();
     }
 
     /// Whether a mouse drag operation is currently active.
@@ -466,15 +504,11 @@ impl DragDropDemo {
         let focused_list = self.lock_lists().focused_list;
         let mut fm = self.focus_manager.borrow_mut();
         let left = self.layout_left.get();
-        if !left.is_empty() {
-            fm.graph_mut()
-                .insert(FocusNode::new(FOCUS_ID_DND_LEFT, left).with_tab_index(0));
-        }
+        fm.graph_mut()
+            .insert(FocusNode::new(FOCUS_ID_DND_LEFT, left).with_tab_index(0));
         let right = self.layout_right.get();
-        if !right.is_empty() {
-            fm.graph_mut()
-                .insert(FocusNode::new(FOCUS_ID_DND_RIGHT, right).with_tab_index(1));
-        }
+        fm.graph_mut()
+            .insert(FocusNode::new(FOCUS_ID_DND_RIGHT, right).with_tab_index(1));
         let active_id = if self.mode == DemoMode::SortableList || focused_list == 0 {
             FOCUS_ID_DND_LEFT
         } else {
@@ -486,7 +520,8 @@ impl DragDropDemo {
     /// Move selection up.
     fn select_up(&mut self) {
         let mut lists = self.lock_lists();
-        let len = if lists.focused_list == 0 {
+        let use_left = self.mode == DemoMode::SortableList || lists.focused_list == 0;
+        let len = if use_left {
             lists.left_list.len()
         } else {
             lists.right_list.len()
@@ -499,7 +534,8 @@ impl DragDropDemo {
     /// Move selection down.
     fn select_down(&mut self) {
         let mut lists = self.lock_lists();
-        let len = if lists.focused_list == 0 {
+        let use_left = self.mode == DemoMode::SortableList || lists.focused_list == 0;
+        let len = if use_left {
             lists.left_list.len()
         } else {
             lists.right_list.len()
@@ -522,7 +558,8 @@ impl DragDropDemo {
     /// Keep selected index within the focused list bounds.
     fn normalize_selection(&mut self) {
         let mut lists = self.lock_lists();
-        let len = if lists.focused_list == 0 {
+        let use_left = self.mode == DemoMode::SortableList || lists.focused_list == 0;
+        let len = if use_left {
             lists.left_list.len()
         } else {
             lists.right_list.len()
@@ -540,8 +577,8 @@ impl DragDropDemo {
         let new_pos = {
             let mut lists = self.lock_lists();
             let idx = lists.selected_index;
-            let focused_list = lists.focused_list;
-            let items = if focused_list == 0 {
+            let use_left = self.mode == DemoMode::SortableList || lists.focused_list == 0;
+            let items = if use_left {
                 &mut lists.left_list
             } else {
                 &mut lists.right_list
@@ -573,8 +610,8 @@ impl DragDropDemo {
         let new_pos = {
             let mut lists = self.lock_lists();
             let idx = lists.selected_index;
-            let focused_list = lists.focused_list;
-            let items = if focused_list == 0 {
+            let use_left = self.mode == DemoMode::SortableList || lists.focused_list == 0;
+            let items = if use_left {
                 &mut lists.left_list
             } else {
                 &mut lists.right_list
@@ -641,16 +678,26 @@ impl DragDropDemo {
     }
 
     /// Apply a completed keyboard drag drop by mutating the underlying lists.
-    fn apply_keyboard_drop(&mut self, source_item_id: usize, target_index: usize, label: &str) {
+    fn apply_keyboard_drop(
+        &mut self,
+        source_item_id: usize,
+        target_id: WidgetId,
+        target_index: usize,
+        label: &str,
+    ) {
         let before = self.lock_lists().clone();
         let mut mutated = false;
         {
             let mut lists = self.lock_lists();
-            let left_len = lists.left_list.len();
-            let (dst_list, dst_raw_idx) = if target_index < left_len {
+            let left_slots = lists.left_list.len().max(1);
+            let (dst_list, dst_raw_idx) = if target_id == EMPTY_LEFT_TARGET_ID {
+                (0usize, 0usize)
+            } else if target_id == EMPTY_RIGHT_TARGET_ID {
+                (1usize, 0usize)
+            } else if target_index < left_slots {
                 (0usize, target_index)
             } else {
-                (1usize, target_index - left_len)
+                (1usize, target_index - left_slots)
             };
 
             let src = lists
@@ -780,10 +827,51 @@ impl DragDropDemo {
             ..
         }) = event
         {
-            // Map keys to keyboard drag actions
+            // When idle, only intercept Activate (Space/Enter) to start dragging;
+            // arrow/list-navigation keys fall through so the user can move between items/lists.
+            if !self.keyboard_drag.is_active() {
+                if !matches!(
+                    (code, modifiers.contains(Modifiers::SHIFT)),
+                    (KeyCode::Char(' '), false) | (KeyCode::Enter, false)
+                ) {
+                    return false;
+                }
+                self.normalize_selection();
+                let picked = {
+                    let lists = self.lock_lists();
+                    let items = if lists.focused_list == 0 {
+                        &lists.left_list
+                    } else {
+                        &lists.right_list
+                    };
+                    items
+                        .get(lists.selected_index)
+                        .map(|item| (item.label.clone(), item.id))
+                };
+                let Some((item_label, item_id)) = picked else {
+                    self.lock_lists().selected_index = 0;
+                    self.announcements
+                        .push("No items available to drag".to_string());
+                    return true;
+                };
+                let payload = DragPayload::new(DRAG_ITEM_MIME, item_label.as_bytes().to_vec())
+                    .with_display_text(&item_label);
+                let source_id = WidgetId(item_id as u64);
+                if self.keyboard_drag.start_drag(source_id, payload) {
+                    self.announcements.push(format!(
+                        "Started dragging {}. Use arrows to navigate, Enter to drop.",
+                        item_label
+                    ));
+                }
+                for ann in self.keyboard_drag.drain_announcements() {
+                    self.announcements.push(ann.text);
+                }
+                return true;
+            }
+
+            // Map keys to active keyboard drag actions.
             let key = match (code, modifiers.contains(Modifiers::SHIFT)) {
                 (KeyCode::Char(' '), false) | (KeyCode::Enter, false) => {
-                    // Activate either starts or completes a drag depending on state
                     Some(KeyboardDragKey::Activate)
                 }
                 (KeyCode::Escape, _) => Some(KeyboardDragKey::Cancel),
@@ -795,71 +883,35 @@ impl DragDropDemo {
             };
 
             if let Some(key) = key {
-                // Build drop targets from both lists
                 let targets = self.build_drop_targets();
-
-                if !self.keyboard_drag.is_active() && key == KeyboardDragKey::Activate {
-                    self.normalize_selection();
-                    let picked = {
-                        let lists = self.lock_lists();
-                        let items = if lists.focused_list == 0 {
-                            &lists.left_list
-                        } else {
-                            &lists.right_list
-                        };
-                        items
-                            .get(lists.selected_index)
-                            .map(|item| (item.label.clone(), item.id))
-                    };
-                    let Some((item_label, item_id)) = picked else {
-                        self.lock_lists().selected_index = 0;
-                        self.announcements
-                            .push("No items available to drag".to_string());
-                        return true;
-                    };
-                    let payload = DragPayload::new(DRAG_ITEM_MIME, item_label.as_bytes().to_vec())
-                        .with_display_text(&item_label);
-                    let source_id = WidgetId(item_id as u64);
-                    if self.keyboard_drag.start_drag(source_id, payload) {
-                        self.announcements.push(format!(
-                            "Started dragging {}. Use arrows to navigate, Enter to drop.",
-                            item_label
-                        ));
-                        return true;
+                match key {
+                    KeyboardDragKey::Navigate(dir) => {
+                        if let Some(target) = self.keyboard_drag.navigate_targets(dir, &targets) {
+                            self.announcements.push(format!("Target: {}", target.name));
+                        }
                     }
-                } else {
-                    // Handle navigation and other keys
-                    match key {
-                        KeyboardDragKey::Navigate(dir) => {
-                            if let Some(target) = self.keyboard_drag.navigate_targets(dir, &targets)
-                            {
-                                self.announcements.push(format!("Target: {}", target.name));
-                            }
+                    KeyboardDragKey::Activate => {
+                        if let Some(result) = self.keyboard_drag.drop_on_target(&targets) {
+                            let label = result
+                                .payload
+                                .display_text
+                                .as_deref()
+                                .unwrap_or("item")
+                                .to_string();
+                            self.apply_keyboard_drop(
+                                result.source_id.0 as usize,
+                                result.target_id,
+                                result.target_index,
+                                &label,
+                            );
                         }
-                        KeyboardDragKey::Activate => {
-                            // Complete the drag by mutating left_list / right_list.
-                            if let Some(result) = self.keyboard_drag.drop_on_target(&targets) {
-                                let label = result
-                                    .payload
-                                    .display_text
-                                    .as_deref()
-                                    .unwrap_or("item")
-                                    .to_string();
-                                self.apply_keyboard_drop(
-                                    result.source_id.0 as usize,
-                                    result.target_index,
-                                    &label,
-                                );
-                            }
-                        }
-                        KeyboardDragKey::Cancel => {
-                            let _ = self.keyboard_drag.cancel_drag();
-                            self.announcements.push("Drag cancelled".to_string());
-                        }
+                    }
+                    KeyboardDragKey::Cancel => {
+                        let _ = self.keyboard_drag.cancel_drag();
+                        self.announcements.push("Drag cancelled".to_string());
                     }
                 }
 
-                // Collect and display announcements
                 for ann in self.keyboard_drag.drain_announcements() {
                     self.announcements.push(ann.text);
                 }
@@ -870,7 +922,7 @@ impl DragDropDemo {
         false
     }
 
-    /// Build drop targets from both lists.
+    /// Build drop targets from both lists (including empty-list container slots).
     fn build_drop_targets(&self) -> Vec<DropTargetInfo> {
         fn fallback_area(x: u16, y: u16, width: u16, rows: usize) -> Rect {
             Rect::new(x, y, width, rows.max(1).min(u16::MAX as usize) as u16)
@@ -895,32 +947,48 @@ impl DragDropDemo {
             }
         };
 
-        // Left list items as targets
-        for (i, item) in lists.left_list.iter().enumerate() {
+        // Left list items (or empty container slot) as targets
+        if lists.left_list.is_empty() {
             targets.push(DropTargetInfo::new(
-                WidgetId(item.id as u64),
-                format!("Left: {}", item.label),
-                Rect::new(
-                    left_area.x,
-                    left_area.y.saturating_add(i as u16),
-                    left_area.width.max(1),
-                    1,
-                ),
+                EMPTY_LEFT_TARGET_ID,
+                "Left: (empty list)".to_string(),
+                Rect::new(left_area.x, left_area.y, left_area.width.max(1), 1),
             ));
+        } else {
+            for (i, item) in lists.left_list.iter().enumerate() {
+                targets.push(DropTargetInfo::new(
+                    WidgetId(item.id as u64),
+                    format!("Left: {}", item.label),
+                    Rect::new(
+                        left_area.x,
+                        left_area.y.saturating_add(i as u16),
+                        left_area.width.max(1),
+                        1,
+                    ),
+                ));
+            }
         }
 
-        // Right list items as targets
-        for (i, item) in lists.right_list.iter().enumerate() {
+        // Right list items (or empty container slot) as targets
+        if lists.right_list.is_empty() {
             targets.push(DropTargetInfo::new(
-                WidgetId(item.id as u64),
-                format!("Right: {}", item.label),
-                Rect::new(
-                    right_area.x,
-                    right_area.y.saturating_add(i as u16),
-                    right_area.width.max(1),
-                    1,
-                ),
+                EMPTY_RIGHT_TARGET_ID,
+                "Right: (empty list)".to_string(),
+                Rect::new(right_area.x, right_area.y, right_area.width.max(1), 1),
             ));
+        } else {
+            for (i, item) in lists.right_list.iter().enumerate() {
+                targets.push(DropTargetInfo::new(
+                    WidgetId(item.id as u64),
+                    format!("Right: {}", item.label),
+                    Rect::new(
+                        right_area.x,
+                        right_area.y.saturating_add(i as u16),
+                        right_area.width.max(1),
+                        1,
+                    ),
+                ));
+            }
         }
 
         targets
@@ -954,19 +1022,19 @@ impl Screen for DragDropDemo {
         {
             match (code, modifiers.contains(Modifiers::SHIFT)) {
                 // Mode navigation
-                (KeyCode::Tab, false) => self.mode = self.mode.next(),
-                (KeyCode::Tab, true) | (KeyCode::BackTab, _) => self.mode = self.mode.prev(),
+                (KeyCode::Tab, false) => self.enter_mode(self.mode.next()),
+                (KeyCode::Tab, true) | (KeyCode::BackTab, _) => self.enter_mode(self.mode.prev()),
 
                 // List navigation
                 (KeyCode::Up | KeyCode::Char('k'), _) => self.select_up(),
                 (KeyCode::Down | KeyCode::Char('j'), _) => self.select_down(),
                 (KeyCode::Left | KeyCode::Char('h'), _)
-                    if self.mode == DemoMode::CrossContainer =>
+                    if matches!(self.mode, DemoMode::CrossContainer | DemoMode::KeyboardDrag) =>
                 {
                     self.switch_list();
                 }
                 (KeyCode::Right | KeyCode::Char('l'), _)
-                    if self.mode == DemoMode::CrossContainer =>
+                    if matches!(self.mode, DemoMode::CrossContainer | DemoMode::KeyboardDrag) =>
                 {
                     self.switch_list();
                 }
@@ -1011,6 +1079,7 @@ impl Screen for DragDropDemo {
             self.layout_tabs.set(Rect::default());
             self.layout_left.set(Rect::default());
             self.layout_right.set(Rect::default());
+            self.sync_focus_manager();
             Paragraph::new("Drag & Drop needs a little more space.")
                 .style(theme::muted())
                 .render(area, frame);
@@ -1174,6 +1243,7 @@ impl DragDropDemo {
             true,
             FOCUS_ID_DND_LEFT,
             "Sortable List",
+            None,
         );
     }
 
@@ -1235,6 +1305,7 @@ impl DragDropDemo {
             lists.focused_list == 0,
             FOCUS_ID_DND_LEFT,
             "Source List",
+            None,
         );
         self.render_list(
             &lists.right_list,
@@ -1244,6 +1315,7 @@ impl DragDropDemo {
             lists.focused_list == 1,
             FOCUS_ID_DND_RIGHT,
             "Target List",
+            None,
         );
     }
 
@@ -1310,6 +1382,16 @@ impl DragDropDemo {
         let right_inner = right_block.inner(right_area);
         right_block.render(right_area, frame);
 
+        let left_slots = lists.left_list.len().max(1);
+        let selected_kb_target = self
+            .keyboard_drag
+            .state()
+            .and_then(|s| s.selected_target_index);
+        let left_kb_target = selected_kb_target.filter(|&idx| idx < left_slots);
+        let right_kb_target = selected_kb_target
+            .filter(|&idx| idx >= left_slots)
+            .map(|idx| idx - left_slots);
+
         self.layout_left.set(left_inner);
         self.layout_right.set(right_inner);
         self.render_list(
@@ -1320,6 +1402,7 @@ impl DragDropDemo {
             lists.focused_list == 0,
             FOCUS_ID_DND_LEFT,
             "List A",
+            left_kb_target,
         );
         self.render_list(
             &lists.right_list,
@@ -1329,6 +1412,7 @@ impl DragDropDemo {
             lists.focused_list == 1,
             FOCUS_ID_DND_RIGHT,
             "List B",
+            right_kb_target,
         );
         drop(lists);
 
@@ -1348,19 +1432,42 @@ impl DragDropDemo {
         is_focused: bool,
         list_a11y_id: u64,
         list_name: &str,
+        kb_drop_target_row: Option<usize>,
     ) {
         if area.is_empty() {
             return;
         }
 
+        // Keep focus on the List container only when empty; otherwise delegate
+        // active-descendant focus to the selected ListItem via `finish_a11y()`.
         let list_state = A11yState {
-            focused: is_focused,
+            focused: is_focused && items.is_empty(),
             ..Default::default()
         };
-        let mut list_node = A11yNodeInfo::new(list_a11y_id, A11yRole::List, area)
+        let list_node = A11yNodeInfo::new(list_a11y_id, A11yRole::List, area)
             .with_name(list_name)
             .with_state(list_state);
         let mut child_nodes = Vec::with_capacity(items.len());
+
+        if items.is_empty() {
+            let is_target = kb_drop_target_row == Some(0);
+            let label = if is_target {
+                "» [drop here]"
+            } else {
+                "  (empty)"
+            };
+            let style = if is_target {
+                Style::new()
+                    .fg(theme::accent::SUCCESS)
+                    .attrs(StyleFlags::BOLD)
+                    .bg(theme::alpha::SURFACE)
+            } else {
+                theme::muted()
+            };
+            Paragraph::new(label)
+                .style(style)
+                .render(Rect::new(area.x, area.y, area.width, 1), frame);
+        }
 
         for (i, item) in items.iter().enumerate() {
             if i as u16 >= area.height {
@@ -1368,6 +1475,7 @@ impl DragDropDemo {
             }
 
             let is_selected = is_focused && i == selected_index;
+            let is_kb_target = kb_drop_target_row == Some(i);
             let is_kb_dragging = self.keyboard_drag.is_active()
                 && self
                     .keyboard_drag
@@ -1383,7 +1491,6 @@ impl DragDropDemo {
             let row_area = Rect::new(area.x, area.y + i as u16, area.width, 1);
 
             let item_a11y_id = A11Y_ID_DND_ITEM_BASE + item.id as u64;
-            list_node.children.push(item_a11y_id);
             let item_state = A11yState {
                 selected: is_selected,
                 focused: is_selected,
@@ -1392,11 +1499,12 @@ impl DragDropDemo {
             child_nodes.push(
                 A11yNodeInfo::new(item_a11y_id, A11yRole::ListItem, row_area)
                     .with_name(item.label.clone())
-                    .with_parent(list_a11y_id)
                     .with_state(item_state),
             );
 
-            let prefix = if is_dragging {
+            let prefix = if is_kb_target {
+                "» "
+            } else if is_dragging {
                 "  "
             } else if is_selected {
                 "> "
@@ -1405,7 +1513,12 @@ impl DragDropDemo {
             };
 
             let text = format!("{}{}", prefix, item.label);
-            let style = if is_dragging {
+            let style = if is_kb_target {
+                Style::new()
+                    .fg(theme::accent::SUCCESS)
+                    .attrs(StyleFlags::BOLD)
+                    .bg(theme::alpha::SURFACE)
+            } else if is_dragging {
                 Style::new()
                     .fg(theme::fg::MUTED)
                     .attrs(StyleFlags::DIM | StyleFlags::ITALIC)
@@ -1421,10 +1534,11 @@ impl DragDropDemo {
             Paragraph::new(text).style(style).render(row_area, frame);
         }
 
-        frame.push_a11y(list_node);
-        for child in child_nodes {
-            frame.push_a11y(child);
-        }
+        frame.with_a11y_scope(list_node, |frame| {
+            for child in child_nodes {
+                frame.push_a11y(child);
+            }
+        });
     }
 
     fn render_drag_status(&self, frame: &mut Frame, area: Rect) {
@@ -1511,16 +1625,19 @@ impl DragDropDemo {
                 self.mouse_press = None;
                 self.mouse_drag = None;
                 if tabs.contains(x, y) {
-                    // Click on mode tabs — determine which mode was clicked
+                    // Click on mode tabs — match rendered "[Label]" / " Label " segments + " | " separators.
                     let rel_x = x.saturating_sub(tabs.x);
-                    let label_0 = DemoMode::SortableList.label().len() as u16 + 4; // " [..] "
-                    let label_1 = label_0 + 3 + DemoMode::CrossContainer.label().len() as u16 + 2;
-                    if rel_x < label_0 {
-                        self.mode = DemoMode::SortableList;
-                    } else if rel_x < label_1 {
-                        self.mode = DemoMode::CrossContainer;
-                    } else {
-                        self.mode = DemoMode::KeyboardDrag;
+                    let tab0_end = DemoMode::SortableList.label().len() as u16 + 2;
+                    let tab1_start = tab0_end + 3;
+                    let tab1_end = tab1_start + DemoMode::CrossContainer.label().len() as u16 + 2;
+                    let tab2_start = tab1_end + 3;
+                    let tab2_end = tab2_start + DemoMode::KeyboardDrag.label().len() as u16 + 2;
+                    if rel_x < tab0_end {
+                        self.enter_mode(DemoMode::SortableList);
+                    } else if rel_x >= tab1_start && rel_x < tab1_end {
+                        self.enter_mode(DemoMode::CrossContainer);
+                    } else if rel_x >= tab2_start && rel_x < tab2_end {
+                        self.enter_mode(DemoMode::KeyboardDrag);
                     }
                 } else if left.contains(x, y) {
                     // Click in left list — select item and arm mouse drag
@@ -1590,7 +1707,9 @@ impl DragDropDemo {
                         } else {
                             &lists.right_list
                         };
-                        src.get(origin.index).map(|it| it.label.clone())
+                        src.iter()
+                            .find(|it| it.id == origin.item_id)
+                            .map(|it| it.label.clone())
                     };
                     if let Some(label) = label {
                         let payload = DragPayload::new(DRAG_ITEM_MIME, label.as_bytes().to_vec())

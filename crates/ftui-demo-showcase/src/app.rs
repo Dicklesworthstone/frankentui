@@ -49,6 +49,9 @@ pub(crate) const TARGET_VIRTUALIZED_SEARCH: &str = "ftui.demo.vsearch";
 pub(crate) const TARGET_ACTION_TIMELINE: &str = "ftui.demo.timeline";
 /// Tracing target for runtime semantic gestures handled by the showcase shell.
 const TARGET_SHOWCASE_GESTURE: &str = "ftui.showcase.gesture";
+/// Root accessibility window ID for the demo showcase shell.
+const A11Y_APP_ROOT_ID: u64 = 0x4150_5052_0000_0001;
+use ftui_a11y::node::{A11yNodeInfo, A11yRole};
 use ftui_core::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -5049,21 +5052,11 @@ impl AppModel {
                                 return self.handle_msg(AppMsg::ToggleEvidenceLedger, source);
                             }
                             AppAction::Undo => {
-                                if self.handle_screen_undo(UndoAction::Undo) {
-                                    return Cmd::None;
-                                }
-                                if self.history.can_undo() {
-                                    let _ = self.history.undo();
-                                }
+                                let _ = self.handle_screen_undo(UndoAction::Undo);
                                 return Cmd::None;
                             }
                             AppAction::Redo => {
-                                if self.handle_screen_undo(UndoAction::Redo) {
-                                    return Cmd::None;
-                                }
-                                if self.history.can_redo() {
-                                    let _ = self.history.redo();
-                                }
+                                let _ = self.handle_screen_undo(UndoAction::Redo);
                                 return Cmd::None;
                             }
                             AppAction::ToggleA11yPanel => {
@@ -5198,6 +5191,7 @@ impl Model for AppModel {
                     | ScreenId::LayoutLab
                     | ScreenId::LayoutInspector
                     | ScreenId::KanbanBoard
+                    | ScreenId::DragDrop
                     | ScreenId::SnapshotPlayer
                     | ScreenId::VisualEffects
                     | ScreenId::QuakeEasterEgg
@@ -5281,165 +5275,175 @@ impl Model for AppModel {
         frame.enable_hit_testing();
 
         let area = Rect::from_size(frame.buffer.width(), frame.buffer.height());
-        frame
-            .buffer
-            .fill(area, RenderCell::default().with_bg(theme::bg::DEEP.into()));
+        let render_shell = |frame: &mut Frame| {
+            frame
+                .buffer
+                .fill(area, RenderCell::default().with_bg(theme::bg::DEEP.into()));
 
-        // Top-level layout: nav (1 row) + content + status bar (1 row)
-        let chunks = Flex::vertical()
-            .constraints([
-                Constraint::Fixed(1),
-                Constraint::Min(1),
-                Constraint::Fixed(1),
-            ])
-            .split(area);
+            // Top-level layout: nav (1 row) + content + status bar (1 row)
+            let chunks = Flex::vertical()
+                .constraints([
+                    Constraint::Fixed(1),
+                    Constraint::Min(1),
+                    Constraint::Fixed(1),
+                ])
+                .split(area);
 
-        // Navigation row (single-level tab bar styled via active StyleSheet)
-        crate::chrome::render_tab_bar_with_stylesheet(
-            self.display_screen(),
-            Some(&self.stylesheet),
-            frame,
-            chunks[0],
-        );
-
-        // Content area with border (styled via active StyleSheet)
-        let default_border = theme::content_border();
-        let content_border_style = self
-            .stylesheet
-            .get("chrome.content_border")
-            .unwrap_or(default_border);
-        let mut content_block = Block::new()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(self.display_screen().title())
-            .title_alignment(Alignment::Center)
-            .style(content_border_style);
-        if content_border_style != default_border {
-            content_block = content_block.border_style(content_border_style);
-        }
-
-        let inner = content_block.inner(chunks[1]);
-        self.last_content_area.set(inner);
-        content_block.render(chunks[1], frame);
-        crate::chrome::register_pane_hit(frame, inner, self.display_screen());
-
-        // Screen content (wrapped in error boundary; preserve frame text_direction
-        // so screen-local RTL previews like I18nDemo never bleed into chrome/overlays).
-        let prev_text_direction = frame.text_direction;
-        self.screens.view(self.display_screen(), frame, inner);
-        frame.text_direction = prev_text_direction;
-        if self.display_screen() == ScreenId::GuidedTour && !self.tour.is_active() {
-            self.render_guided_tour_landing(frame, inner);
-        }
-        if self.sinkhorn_morph_enabled {
-            self.apply_sinkhorn_morph(frame, inner);
-        }
-
-        if self.tour.is_active()
-            && let Some(state) = self.tour.overlay_state(inner, 6)
-        {
-            crate::chrome::render_guided_tour_overlay(&state, frame, inner);
-        }
-
-        // A11y panel (small overlay inside content area). It shares the
-        // bottom-right corner with the tour overlay and must come after it:
-        // the binary starts on the tour, which used to hide the panel, so
-        // Shift+A on launch seemed to do nothing.
-        if self.a11y_panel_visible {
-            let a11y_state = crate::chrome::A11yPanelState {
-                high_contrast: self.a11y.high_contrast,
-                reduced_motion: self.a11y.reduced_motion,
-                large_text: self.a11y.large_text,
-                base_theme: self.base_theme.name(),
-            };
-            crate::chrome::render_a11y_panel(&a11y_state, frame, inner);
-        }
-
-        // Help overlay (chrome module)
-        if self.help_visible {
-            let bindings = self.current_screen_keybindings();
-            let keymap_help = self.help_from_keymap();
-            crate::chrome::render_help_overlay_with_keymap(
+            // Navigation row (single-level tab bar styled via active StyleSheet)
+            crate::chrome::render_tab_bar_with_stylesheet(
                 self.display_screen(),
-                &bindings,
-                Some(&keymap_help),
+                Some(&self.stylesheet),
                 frame,
-                area,
+                chunks[0],
             );
-        }
 
-        // Debug overlay
-        if self.debug_visible {
-            self.render_debug_overlay(frame, area);
-        }
+            // Content area with border (styled via active StyleSheet)
+            let default_border = theme::content_border();
+            let content_border_style = self
+                .stylesheet
+                .get("chrome.content_border")
+                .unwrap_or(default_border);
+            let mut content_block = Block::new()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(self.display_screen().title())
+                .title_alignment(Alignment::Center)
+                .style(content_border_style);
+            if content_border_style != default_border {
+                content_block = content_block.border_style(content_border_style);
+            }
 
-        // Performance HUD overlay
-        if self.perf_hud_visible {
-            self.render_perf_hud(frame, area);
-        }
+            let inner = content_block.inner(chunks[1]);
+            self.last_content_area.set(inner);
+            content_block.render(chunks[1], frame);
+            crate::chrome::register_pane_hit(frame, inner, self.display_screen());
 
-        // Explainability cockpit overlay
-        if self.evidence_ledger_visible {
-            self.render_evidence_ledger(frame, area);
-        }
+            // Screen content (wrapped in error boundary; preserve frame text_direction
+            // so screen-local RTL previews like I18nDemo never bleed into chrome/overlays).
+            let prev_text_direction = frame.text_direction;
+            self.screens.view(self.display_screen(), frame, inner);
+            frame.text_direction = prev_text_direction;
+            if self.display_screen() == ScreenId::GuidedTour && !self.tour.is_active() {
+                self.render_guided_tour_landing(frame, inner);
+            }
+            if self.sinkhorn_morph_enabled {
+                self.apply_sinkhorn_morph(frame, inner);
+            }
 
-        // Command palette overlay (topmost layer)
-        if self.command_palette.is_visible() {
-            self.command_palette.render(area, frame);
-        }
+            if self.tour.is_active()
+                && let Some(state) = self.tour.overlay_state(inner, 6)
+            {
+                crate::chrome::render_guided_tour_overlay(&state, frame, inner);
+            }
 
-        // Status bar (chrome module)
-        let (can_undo, can_redo, undo_description) = self.current_screen_undo_status();
-        let status_state = crate::chrome::StatusBarState {
-            current_screen: self.current_screen,
-            screen_title: self.display_screen().title(),
-            screen_index: self.current_screen.index(),
-            screen_count: screens::screen_registry().len(),
-            tick_count: self.tick_count,
-            frame_count: self.frame_count,
-            terminal_width: self.terminal_width,
-            terminal_height: self.terminal_height,
-            theme_name: theme::current_theme_name(),
-            inline_mode: self.inline_mode,
-            mouse_capture_enabled: self.mouse_capture_enabled,
-            mouse_capture_policy: self.mouse_capture_policy,
-            help_visible: self.help_visible,
-            palette_visible: self.command_palette.is_visible(),
-            perf_hud_visible: self.perf_hud_visible,
-            debug_visible: self.debug_visible,
-            a11y_high_contrast: self.a11y.high_contrast,
-            a11y_reduced_motion: self.a11y.reduced_motion,
-            a11y_large_text: self.a11y.large_text,
-            can_undo,
-            can_redo,
-            undo_description,
+            // A11y panel (small overlay inside content area). It shares the
+            // bottom-right corner with the tour overlay and must come after it:
+            // the binary starts on the tour, which used to hide the panel, so
+            // Shift+A on launch seemed to do nothing.
+            if self.a11y_panel_visible {
+                let a11y_state = crate::chrome::A11yPanelState {
+                    high_contrast: self.a11y.high_contrast,
+                    reduced_motion: self.a11y.reduced_motion,
+                    large_text: self.a11y.large_text,
+                    base_theme: self.base_theme.name(),
+                };
+                crate::chrome::render_a11y_panel(&a11y_state, frame, inner);
+            }
+
+            // Help overlay (chrome module)
+            if self.help_visible {
+                let bindings = self.current_screen_keybindings();
+                let keymap_help = self.help_from_keymap();
+                crate::chrome::render_help_overlay_with_keymap(
+                    self.display_screen(),
+                    &bindings,
+                    Some(&keymap_help),
+                    frame,
+                    area,
+                );
+            }
+
+            // Debug overlay
+            if self.debug_visible {
+                self.render_debug_overlay(frame, area);
+            }
+
+            // Performance HUD overlay
+            if self.perf_hud_visible {
+                self.render_perf_hud(frame, area);
+            }
+
+            // Explainability cockpit overlay
+            if self.evidence_ledger_visible {
+                self.render_evidence_ledger(frame, area);
+            }
+
+            // Command palette overlay (topmost layer)
+            if self.command_palette.is_visible() {
+                self.command_palette.render(area, frame);
+            }
+
+            // Status bar (chrome module)
+            let (can_undo, can_redo, undo_description) = self.current_screen_undo_status();
+            let status_state = crate::chrome::StatusBarState {
+                current_screen: self.current_screen,
+                screen_title: self.display_screen().title(),
+                screen_index: self.current_screen.index(),
+                screen_count: screens::screen_registry().len(),
+                tick_count: self.tick_count,
+                frame_count: self.frame_count,
+                terminal_width: self.terminal_width,
+                terminal_height: self.terminal_height,
+                theme_name: theme::current_theme_name(),
+                inline_mode: self.inline_mode,
+                mouse_capture_enabled: self.mouse_capture_enabled,
+                mouse_capture_policy: self.mouse_capture_policy,
+                help_visible: self.help_visible,
+                palette_visible: self.command_palette.is_visible(),
+                perf_hud_visible: self.perf_hud_visible,
+                debug_visible: self.debug_visible,
+                a11y_high_contrast: self.a11y.high_contrast,
+                a11y_reduced_motion: self.a11y.reduced_motion,
+                a11y_large_text: self.a11y.large_text,
+                can_undo,
+                can_redo,
+                undo_description,
+            };
+            crate::chrome::render_status_bar_with_stylesheet(
+                &status_state,
+                Some(&self.stylesheet),
+                frame,
+                chunks[2],
+            );
+
+            if !self.command_palette.is_visible()
+                && !self.help_visible
+                && let (Some(hit_id), Some((hx, hy))) = (
+                    self.mouse_dispatcher.hover_hit,
+                    self.mouse_dispatcher.hover_pos,
+                )
+            {
+                self.render_chrome_hover_tooltip(frame, area, chunks[0], chunks[2], hit_id, hx, hy);
+            }
+
+            if self.widget_debug.enabled() {
+                self.widget_debug
+                    .record(WidgetDebugInfo::new("TabBar", chunks[0]));
+                let mut content_info = WidgetDebugInfo::new(self.display_screen().title(), inner);
+                content_info.hit_areas.push(inner);
+                self.widget_debug.record(content_info);
+                self.widget_debug
+                    .record(WidgetDebugInfo::new("StatusBar", chunks[2]));
+                DebugOverlay::new(Arc::clone(&self.widget_debug)).render(area, frame);
+            }
         };
-        crate::chrome::render_status_bar_with_stylesheet(
-            &status_state,
-            Some(&self.stylesheet),
-            frame,
-            chunks[2],
-        );
 
-        if !self.command_palette.is_visible()
-            && !self.help_visible
-            && let (Some(hit_id), Some((hx, hy))) = (
-                self.mouse_dispatcher.hover_hit,
-                self.mouse_dispatcher.hover_pos,
-            )
-        {
-            self.render_chrome_hover_tooltip(frame, area, chunks[0], chunks[2], hit_id, hx, hy);
-        }
-
-        if self.widget_debug.enabled() {
-            self.widget_debug
-                .record(WidgetDebugInfo::new("TabBar", chunks[0]));
-            let mut content_info = WidgetDebugInfo::new(self.display_screen().title(), inner);
-            content_info.hit_areas.push(inner);
-            self.widget_debug.record(content_info);
-            self.widget_debug
-                .record(WidgetDebugInfo::new("StatusBar", chunks[2]));
-            DebugOverlay::new(Arc::clone(&self.widget_debug)).render(area, frame);
+        if frame.a11y_enabled() && !area.is_empty() {
+            let root = A11yNodeInfo::new(A11Y_APP_ROOT_ID, A11yRole::Window, area)
+                .with_name("FrankenTUI Demo Showcase");
+            frame.with_a11y_scope(root, render_shell);
+        } else {
+            render_shell(frame);
         }
 
         if tour_logger().is_some() {
@@ -5799,11 +5803,12 @@ impl AppModel {
                 self.screens.layout_lab.can_redo(),
                 self.screens.layout_lab.next_undo_description(),
             ),
-            _ => (
+            ScreenId::DragDrop => (
                 self.history.can_undo(),
                 self.history.can_redo(),
                 self.history.next_undo_description(),
             ),
+            _ => (false, false, None),
         }
     }
 
@@ -6356,6 +6361,17 @@ impl AppModel {
                 UndoAction::Undo => self.screens.layout_lab.undo(),
                 UndoAction::Redo => self.screens.layout_lab.redo(),
             },
+            ScreenId::DragDrop => {
+                self.screens.drag_drop.cancel_active_drags();
+                let changed = match action {
+                    UndoAction::Undo => self.history.can_undo() && self.history.undo().is_ok(),
+                    UndoAction::Redo => self.history.can_redo() && self.history.redo().is_ok(),
+                };
+                if changed {
+                    self.screens.drag_drop.sync_after_history_mutation();
+                }
+                changed
+            }
             _ => false,
         }
     }
@@ -6499,14 +6515,10 @@ impl AppModel {
                         return self.handle_msg(AppMsg::ToggleLargeText, EventSource::User);
                     }
                     "cmd:undo" => {
-                        if !self.handle_screen_undo(UndoAction::Undo) && self.history.can_undo() {
-                            let _ = self.history.undo();
-                        }
+                        let _ = self.handle_screen_undo(UndoAction::Undo);
                     }
                     "cmd:redo" => {
-                        if !self.handle_screen_undo(UndoAction::Redo) && self.history.can_redo() {
-                            let _ = self.history.redo();
-                        }
+                        let _ = self.handle_screen_undo(UndoAction::Redo);
                     }
                     "cmd:quit" => {
                         self.screens.action_timeline.record_command_event(
