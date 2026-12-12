@@ -514,9 +514,33 @@ fn run_widget_matrix(mut f: impl FnMut(&str, bool, &mut dyn FnMut(Rect, &mut Fra
         StatefulWidget::render(&cached, area, frame, &mut st);
     });
     f("VoiDebugOverlay", false, &mut |area, frame| {
-        use ftui_widgets::voi_debug_overlay::{VoiDebugOverlay, VoiOverlayData};
-        let data = VoiOverlayData::default();
-        VoiDebugOverlay::new(&data).render(area, frame);
+        use ftui_widgets::voi_debug_overlay::{
+            VoiDebugOverlay, VoiOverlayData, VoiOverlayStyle, VoiPosteriorSummary,
+        };
+        let data = VoiOverlayData {
+            title: "VOI".to_string(),
+            tick: Some(1),
+            source: Some("test".to_string()),
+            posterior: VoiPosteriorSummary {
+                alpha: 1.0,
+                beta: 1.0,
+                mean: 0.5,
+                variance: 0.08,
+                expected_variance_after: 0.05,
+                voi_gain: 0.03,
+            },
+            decision: None,
+            observation: None,
+            ledger: Vec::new(),
+        };
+        VoiDebugOverlay::new(data)
+            .with_style(VoiOverlayStyle {
+                border: styled_blue,
+                text: styled_red,
+                background: Some(PackedRgba::rgb(10, 20, 30)),
+                ..Default::default()
+            })
+            .render(area, frame);
     });
 }
 
