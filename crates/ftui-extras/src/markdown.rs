@@ -1292,10 +1292,10 @@ impl MarkdownRenderer {
                 Event::Text(t) | Event::Code(t) | Event::InlineMath(t) if in_heading => {
                     current.push_str(&t);
                 }
-                Event::SoftBreak | Event::HardBreak if in_heading => {
-                    if !current.ends_with(' ') && !current.is_empty() {
-                        current.push(' ');
-                    }
+                Event::SoftBreak | Event::HardBreak
+                    if in_heading && !current.ends_with(' ') && !current.is_empty() =>
+                {
+                    current.push(' ');
                 }
                 _ => {}
             }
