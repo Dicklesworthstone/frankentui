@@ -43,7 +43,7 @@ def validate_jsonl(path: Path) -> dict[str, dict]:
     return by_check
 
 
-def build_fixture(name: str) -> tuple[Path, Path]:
+def build_fixture(name: str, include_perf_dir: bool = True) -> tuple[Path, Path, Path]:
     fx = test_root / name
     fx.mkdir(parents=True)
     subprocess.run(["git", "init", "-b", "main", str(fx)], check=True, capture_output=True)
@@ -84,6 +84,12 @@ def build_fixture(name: str) -> tuple[Path, Path]:
         "| kitty | silent | 20/20 | 20/20 | yes | no | ok |\n",
         encoding="utf-8",
     )
+    if include_perf_dir:
+        (fx / "docs/perf").mkdir(parents=True)
+        (fx / "docs/perf/regression_report_fixture.jsonl").write_text(
+            '{"event":"summary","passed":1,"failed":0,"incomplete":0}\n',
+            encoding="utf-8",
+        )
     (fx / "CHANGELOG.md").write_text(
         "# Changelog\n\n## Version Timeline\n\n"
         "| Version | Kind | Date | Summary |\n|---|---|---|---|\n"
@@ -158,6 +164,19 @@ def run_case(name: str, fx: Path, crates_fixture: Path, extra_args=(), dsr_recei
 fx_a, cf_a, rcpt_a = build_fixture("case_a_all_pass")
 rc, rows, _ = run_case("case_a_all_pass", fx_a, cf_a, ("--strict",), dsr_receipt=rcpt_a)
 assert rc == 0, f"case (a) expected exit 0, got {rc}: {rows}"
+
+# (a2) perf_gate fails closed when docs/perf is absent or JSONL rows are malformed/non-object
+fx_p1, cf_p1, rcpt_p1 = build_fixture("case_a2_missing_perf_dir", include_perf_dir=False)
+rc_p1, rows_p1, _ = run_case("case_a2_missing_perf_dir", fx_p1, cf_p1, ("--strict",), dsr_receipt=rcpt_p1)
+assert rc_p1 == 1 and rows_p1["perf_gate"]["status"] == "fail", f"missing docs/perf must fail: {rows_p1['perf_gate']}"
+
+fx_p2, cf_p2, rcpt_p2 = build_fixture("case_a2_bad_perf_rows")
+(fx_p2 / "docs/perf/regression_report_fixture.jsonl").write_text(
+    '[]\n{"event":"summary","failed":"bad","incomplete":false}\n',
+    encoding="utf-8",
+)
+rc_p2, rows_p2, _ = run_case("case_a2_bad_perf_rows", fx_p2, cf_p2, ("--strict",), dsr_receipt=rcpt_p2)
+assert rc_p2 == 1 and rows_p2["perf_gate"]["status"] == "fail", f"malformed perf rows must fail cleanly: {rows_p2['perf_gate']}"
 assert all(r["status"] == "pass" for r in rows.values()), f"case (a) non-pass rows: {rows}"
 print("PASS: (a) all-pass fixture")
 
