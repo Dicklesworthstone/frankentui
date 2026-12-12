@@ -906,11 +906,11 @@ pub(crate) fn form_arrow_keys(form: &Form, focused: usize, event: &Event) -> Opt
     Some(Event::Key(KeyEvent { code, ..*key }))
 }
 
-/// Unicode NFC-normalized, case-folded search with an ASCII fast path.
+/// Unicode NFKC-normalized, case-folded search with an ASCII fast path.
 ///
-/// Treats composed/decomposed Unicode forms (`"cafe\u{0301}"` vs `"caf\u{00e9}"`)
-/// and non-ASCII case variants (`"Übung"` vs `"übung"`) as equal while keeping
-/// pure ASCII queries on the fast SIMD-friendly byte path.
+/// Treats composed/decomposed Unicode forms (`"cafe\u{0301}"` vs `"caf\u{00e9}"`),
+/// compatibility forms, and non-ASCII case variants (`"Übung"` vs `"übung"`) as equal
+/// while keeping pure ASCII queries on the fast SIMD-friendly byte path.
 pub fn search_unicode_case_insensitive(
     haystack: &str,
     needle: &str,
@@ -931,20 +931,20 @@ pub fn search_unicode_case_insensitive(
     .collect()
 }
 
-/// Check if a line contains a query string (case-insensitive, Unicode NFC-aware).
+/// Check if a line contains a query string (case-insensitive, Unicode NFKC-aware).
 ///
-/// Callers may pass a pre-lowercased ASCII query string to keep pure ASCII lines
-/// allocation-free; non-ASCII lines or queries automatically fall back to
-/// Unicode-normalized case-folded matching.
-pub fn line_contains_ignore_case(line: &str, query_lower: &str) -> bool {
-    if query_lower.is_empty() {
+/// Pure ASCII lines and queries stay allocation-free (ASCII case-folding both sides);
+/// non-ASCII lines or queries automatically fall back to Unicode-normalized
+/// case-folded matching.
+pub fn line_contains_ignore_case(line: &str, query: &str) -> bool {
+    if query.is_empty() {
         return true;
     }
-    if !line.is_ascii() || !query_lower.is_ascii() {
-        return !search_unicode_case_insensitive(line, query_lower).is_empty();
+    if !line.is_ascii() || !query.is_ascii() {
+        return !search_unicode_case_insensitive(line, query).is_empty();
     }
     let line_bytes = line.as_bytes();
-    let query_bytes = query_lower.as_bytes();
+    let query_bytes = query.as_bytes();
 
     if query_bytes.len() > line_bytes.len() {
         return false;
@@ -953,7 +953,7 @@ pub fn line_contains_ignore_case(line: &str, query_lower: &str) -> bool {
     for i in 0..=line_bytes.len() - query_bytes.len() {
         let mut match_found = true;
         for j in 0..query_bytes.len() {
-            if line_bytes[i + j].to_ascii_lowercase() != query_bytes[j] {
+            if line_bytes[i + j].to_ascii_lowercase() != query_bytes[j].to_ascii_lowercase() {
                 match_found = false;
                 break;
             }
