@@ -30,13 +30,10 @@ ftui-web = { path = "../ftui-web", version = "0.11.1", features = ["input-parser
 #   screen-mermaid -> ftui-extras/markdown-diagram (mermaid_showcase,
 #                     mermaid_mega_showcase) - the two screens the web build
 #                     used to be missing entirely.
-#   clipboard/image/logging -> previously dropped for wasm binary size, not
-#                     because they fail to build. Parity is worth the bytes.
+#   Unused showcase passthroughs (clipboard/image/logging) have zero callers in
+#   ftui-demo-showcase and are omitted to keep the WASM bundle lean.
 ftui-demo-showcase = { path = "../ftui-demo-showcase", version = "0.11.1", default-features = false, features = [
   "caps-probe",
-  "clipboard",
-  "image",
-  "logging",
   "screen-mermaid",
 ] }
 ftui-layout = { path = "../ftui-layout", version = "0.11.1" }

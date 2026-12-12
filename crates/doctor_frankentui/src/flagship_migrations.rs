@@ -1,9 +1,16 @@
 //! Flagship example migrations with before/after evidence packs (bd-3bxhj.9.4).
 //!
-//! Rollout trust is earned with worked examples, not promises. This module
-//! materializes three flagship OpenTUI -> FrankenTUI migration exemplars —
-//! low, medium, and high complexity, each with an explicit risk profile — as
-//! reproducible evidence packs:
+//! **Synthetic reference corpus note:** The built-in exemplars (`otui-counter`,
+//! `otui-dashboard`, `otui-editor`) are **illustrative synthetic fixtures**
+//! used to exercise the evidence-pack schema, claim-linkage validator, and
+//! deterministic artifact materializer. Their embedded source/generated excerpts,
+//! parity scores, and baseline numbers are fixture targets — not live measured
+//! migrations or runtime benchmarks (see `docs/perf/baseline_2026-10-19.md` for
+//! measured FrankenTUI performance).
+//!
+//! This module materializes those three exemplars — low, medium, and high
+//! complexity, each with an explicit risk profile — as reproducible evidence
+//! packs:
 //!
 //! - **Complexity + risk coverage** (AC1): the exemplar corpus spans
 //!   [`Complexity::Low`] / [`Complexity::Medium`] / [`Complexity::High`], and
@@ -516,7 +523,7 @@ impl FlagshipMigrations {
             gains,
             gains_measured,
             reproduction_command: format!(
-                "cargo run -p doctor_frankentui -- flagship-migrations --label '{}' # run {} exemplar {}",
+                "cargo run -p doctor_frankentui --features experimental -- flagship-migrations --label '{}' # run {} exemplar {}",
                 self.label, self.run_id, exemplar.exemplar_id
             ),
         }
@@ -546,7 +553,7 @@ impl FlagshipMigrations {
         let gate_passes = summary.gate_passes;
         let exported_json_stats = export_json_stats(&report_id, &summary, &records);
         let replay_command = format!(
-            "cargo run -p doctor_frankentui -- flagship-migrations --label '{}' # run {}",
+            "cargo run -p doctor_frankentui --features experimental -- flagship-migrations --label '{}' # run {}",
             self.label, self.run_id
         );
 
@@ -628,7 +635,7 @@ impl FlagshipMigrations {
             gains_measured,
             gate_passes,
             replay_command: format!(
-                "cargo run -p doctor_frankentui -- flagship-migrations --label '{}' # run {}",
+                "cargo run -p doctor_frankentui --features experimental -- flagship-migrations --label '{}' # run {}",
                 self.label, self.run_id
             ),
         }
@@ -719,8 +726,8 @@ fn main() -> std::io::Result<()> {\n\
             ],
         },
         repro_commands: vec![
-            "cargo run -p doctor_frankentui -- flagship-migrations --run-name counter".to_string(),
-            "cargo test -p doctor_frankentui --lib flagship_migrations".to_string(),
+            "cargo run -p doctor_frankentui --features experimental -- flagship-migrations --run-name counter".to_string(),
+            "cargo test -p doctor_frankentui --features experimental --lib flagship_migrations".to_string(),
         ],
         rollback_notes: vec![
             "redeploy the baseline OpenTUI bundle; no state migration to unwind".to_string(),
@@ -778,8 +785,8 @@ export function Dashboard({ feed }) {\n\
 render(<Dashboard feed={connect()} />, { fullscreen: true });\n"
             .to_string(),
         generated_project: "\
-// generated: otui-dashboard -> ftui (excerpt)\n\
-use ftui_layout::Flex;\n\
+// synthetic illustrative excerpt: otui-dashboard -> ftui\n\
+use ftui_layout::{Constraint, Flex};\n\
 use ftui_widgets::{sparkline::Sparkline, table::Table};\n\
 impl Model for Dashboard {\n\
     type Message = Msg;\n\
@@ -787,9 +794,11 @@ impl Model for Dashboard {\n\
         vec![tick_every(Duration::from_millis(250))]\n\
     }\n\
     fn view(&self, frame: &mut Frame) {\n\
-        let cols = Flex::row().split(frame.area());\n\
+        let cols = Flex::horizontal()\n\
+            .constraints([Constraint::Percentage(40.0), Constraint::Percentage(60.0)])\n\
+            .split(frame.area());\n\
         Sparkline::new(&self.latency).render(cols[0], frame);\n\
-        Table::new(&self.jobs).striped(true).render(cols[1], frame);\n\
+        Table::new(&self.jobs, [Constraint::Fill]).render(cols[1], frame);\n\
     }\n\
 }\n"
         .to_string(),
@@ -811,7 +820,7 @@ impl Model for Dashboard {\n\
         },
         demo_manifest: DemoManifest {
             demo_id: "demo-dashboard".to_string(),
-            demo_command: "FTUI_HARNESS_VIEW=dashboard cargo run -p ftui-demo-showcase".to_string(),
+            demo_command: "cargo run -p ftui-demo-showcase -- --screen=2".to_string(),
             claims: vec![
                 DemoClaim {
                     claim_id: "claim-dashboard-parity".to_string(),
@@ -834,10 +843,11 @@ impl Model for Dashboard {\n\
             ],
         },
         repro_commands: vec![
-            "cargo run -p doctor_frankentui -- flagship-migrations --run-name dashboard"
+            "cargo run -p doctor_frankentui --features experimental -- flagship-migrations --run-name dashboard"
                 .to_string(),
-            "FTUI_HARNESS_VIEW=dashboard cargo run -p ftui-demo-showcase".to_string(),
-            "cargo test -p doctor_frankentui --lib flagship_migrations".to_string(),
+            "cargo run -p ftui-demo-showcase -- --screen=2".to_string(),
+            "cargo test -p doctor_frankentui --features experimental --lib flagship_migrations"
+                .to_string(),
         ],
         rollback_notes: vec![
             "flip the canary cohort back to the baseline bundle (policy pol-rollout-canary)"
@@ -942,8 +952,7 @@ impl Model for MarkdownEditor {\n\
         },
         demo_manifest: DemoManifest {
             demo_id: "demo-editor".to_string(),
-            demo_command: "FTUI_HARNESS_VIEW=advanced_text_editor cargo run -p ftui-demo-showcase"
-                .to_string(),
+            demo_command: "cargo run -p ftui-demo-showcase -- --screen=25".to_string(),
             claims: vec![
                 DemoClaim {
                     claim_id: "claim-editor-parity".to_string(),
@@ -972,9 +981,11 @@ impl Model for MarkdownEditor {\n\
             ],
         },
         repro_commands: vec![
-            "cargo run -p doctor_frankentui -- flagship-migrations --run-name editor".to_string(),
-            "FTUI_HARNESS_VIEW=advanced_text_editor cargo run -p ftui-demo-showcase".to_string(),
-            "cargo test -p doctor_frankentui --lib flagship_migrations".to_string(),
+            "cargo run -p doctor_frankentui --features experimental -- flagship-migrations --run-name editor"
+                .to_string(),
+            "cargo run -p ftui-demo-showcase -- --screen=25".to_string(),
+            "cargo test -p doctor_frankentui --features experimental --lib flagship_migrations"
+                .to_string(),
         ],
         rollback_notes: vec![
             "holdback cohort never left baseline; promote-back is a policy flip".to_string(),

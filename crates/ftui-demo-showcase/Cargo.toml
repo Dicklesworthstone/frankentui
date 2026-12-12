@@ -37,18 +37,14 @@ tracing = "0.1.41"
 ftui-extras = { path = "../ftui-extras", version = "0.11.1", features = [
     "canvas",
     "charts",
-    "console",
     "doom",
     "quake",
-    "export",
     "filesize",
     "filepicker",
     "forms",
     "help",
-    "live",
     "markdown",
     "sinkhorn-morph",
-    "stopwatch",
     "syntax",
     "text-effects",
     "timer",
@@ -71,13 +67,13 @@ caps-probe = ["ftui-core/caps-probe"]
 native-backend = ["ftui-runtime/native-backend"]
 # Legacy Crossterm backend (fallback when native-backend is disabled).
 crossterm-compat = ["ftui-runtime/crossterm-compat"]
-# Heavy optional features (excluded from WASM builds for binary size).
+# Optional heavy ftui-extras passthroughs (not enabled by default; no showcase callers).
 clipboard = ["ftui-extras/clipboard"]
 image = ["ftui-extras/image"]
 logging = ["ftui-extras/logging"]
 # Mermaid/diagram screens (mermaid_showcase, mermaid_mega_showcase).
 screen-mermaid = ["ftui-extras/markdown-diagram"]
-default = ["caps-probe", "native-backend", "crossterm-compat", "clipboard", "image", "logging", "screen-mermaid"]
+default = ["caps-probe", "native-backend", "crossterm-compat", "screen-mermaid"]
 # Compiles internal research modules not reachable from the public API. Not supported. See README.
 experimental = ["ftui-runtime/experimental"]
 # Enable test-support to expose test infrastructure (locks, guards) to integration tests

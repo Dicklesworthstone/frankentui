@@ -10,12 +10,15 @@
 //!   demo, expected output artifacts with checksums, and a replay scenario.
 //!   The file is rendered as deterministic YAML and parsed back with a strict
 //!   schema parser; the round-trip must reproduce the contract exactly.
-//! - **CI execution hooks** (AC1/AC2): each demo scenario executes the real
-//!   in-process migration pipelines through three independent materializations
-//!   (golden -> verify -> replay). The verify run must reproduce the golden
-//!   artifact hashes (`checksum_verdict`), and the replay run must reproduce
-//!   the verify run byte-for-byte (`scenario_replay_status`). Any regression
-//!   fails the gate with per-artifact diagnostics and a replay command.
+//! - **Deterministic self-materialization hooks** (AC1/AC2): each synthetic demo
+//!   scenario executes the in-process fixture pipelines through three
+//!   independent materializations (golden -> verify -> replay) to verify
+//!   deterministic artifact generation and `demo.yaml` schema round-trip
+//!   stability (this does not diff against an external codebase). The verify
+//!   run must reproduce the golden artifact hashes (`checksum_verdict`), and
+//!   the replay run must reproduce the verify run byte-for-byte
+//!   (`scenario_replay_status`). Any divergence fails the gate with
+//!   per-artifact diagnostics and a replay command.
 //! - **Provenance + logs** (AC3): the deterministic ledger records `demo_id`,
 //!   `claim_id`, `checksum_verdict`, and `scenario_replay_status` per demo,
 //!   while the execution log adds measured `duration_ms` against the sub-60s
@@ -620,10 +623,11 @@ impl KillerDemos {
             max_duration_seconds: spec.max_duration_seconds,
             commands: vec![
                 format!(
-                    "cargo run -p doctor_frankentui -- killer-demo --run-name {}",
+                    "cargo run -p doctor_frankentui --features experimental -- killer-demo --run-name {}",
                     spec.demo_id
                 ),
-                "cargo test -p doctor_frankentui --lib killer_demo".to_string(),
+                "cargo test -p doctor_frankentui --features experimental --lib killer_demo"
+                    .to_string(),
             ],
             replay_scenario: ReplayScenario {
                 scenario_id: format!("replay-{}", spec.demo_id),
@@ -683,7 +687,7 @@ impl KillerDemos {
             scenario_replay_status: scenario_replay_status.to_string(),
             within_budget,
             reproduction_command: format!(
-                "cargo run -p doctor_frankentui -- killer-demo --label '{}' # run {} demo {}",
+                "cargo run -p doctor_frankentui --features experimental -- killer-demo --label '{}' # run {} demo {}",
                 self.label, self.run_id, spec.demo_id
             ),
         };
@@ -798,7 +802,7 @@ impl KillerDemos {
             diagnostics_actionable,
             gate_passes,
             replay_command: format!(
-                "cargo run -p doctor_frankentui -- killer-demo --label '{}' # run {}",
+                "cargo run -p doctor_frankentui --features experimental -- killer-demo --label '{}' # run {}",
                 self.label, self.run_id
             ),
         }

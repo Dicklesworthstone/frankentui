@@ -148,10 +148,6 @@ use ftui_render::render_certificate::{
 use ftui_render::sanitize::{SanitizeMode, Text, sanitize, sanitize_with};
 use tracing::{debug_span, info, info_span, trace, warn};
 
-/// Size of the internal write buffer (64KB).
-#[allow(dead_code)] // Used by Presenter::new; kept here for reference.
-const BUFFER_CAPACITY: usize = 64 * 1024;
-
 /// DEC cursor save (ESC 7) - more portable than CSI s.
 const CURSOR_SAVE: &[u8] = b"\x1b7";
 
@@ -218,7 +214,6 @@ const ERASE_LINE: &[u8] = b"\x1b[2K";
 const SGR_BG_DEFAULT: &[u8] = b"\x1b[49m";
 
 /// How often to probe with a real diff when FullRedraw is selected.
-#[allow(dead_code)] // API for future diff strategy integration
 const FULL_REDRAW_PROBE_INTERVAL: u64 = 60;
 
 // CountingWriter is re-used from ftui_render::counting_writer::CountingWriter.
@@ -252,7 +247,6 @@ fn ui_anchor_str(anchor: UiAnchor) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 #[inline]
 fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -273,7 +267,6 @@ fn json_escape(value: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
 fn estimate_diff_scan_cost(
     strategy: DiffStrategy,
     dirty_rows: usize,
@@ -405,14 +398,12 @@ struct DiffDecision {
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 struct EmitStats {
     diff_cells: usize,
     diff_runs: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 struct FrameEmitStats {
     diff_strategy: DiffStrategy,
     diff_cells: usize,
@@ -775,20 +766,17 @@ pub struct TerminalWriter<W: Write> {
     /// full redraw is presented.
     last_full_redraw_at: Option<Instant>,
     /// Runtime diff configuration.
-    #[allow(dead_code)] // runtime toggles wired up in follow-up work
     diff_config: RuntimeDiffConfig,
     /// Evidence JSONL sink for diff decisions.
     evidence_sink: Option<EvidenceSink>,
     /// Capability decision ledger from the live probe, held until an evidence
     /// sink is attached and then written out once (drained).
     capability_decisions: Vec<CapabilityDecision>,
-    /// Run identifier for diff decision evidence.
-    #[allow(dead_code)]
     /// The explicit skip certificate for the most recent diff decision.
     last_certificate: Option<RenderCertificate>,
+    /// Run identifier for diff decision evidence.
     diff_evidence_run_id: String,
     /// Monotonic event index for diff decision evidence.
-    #[allow(dead_code)]
     diff_evidence_idx: u64,
     /// Last diff strategy selected during present.
     last_diff_strategy: Option<DiffStrategy>,
@@ -1003,7 +991,6 @@ impl<W: Write> TerminalWriter<W> {
     }
 
     /// Reset diff strategy state on terminal resize.
-    #[allow(dead_code)] // used by upcoming resize-aware diff strategy work
     fn reset_diff_on_resize(&mut self) {
         if self.diff_config.reset_on_resize {
             self.diff_strategy.reset();
@@ -2899,12 +2886,6 @@ impl<W: Write> TerminalWriter<W> {
 
     // emit_diff, emit_full_redraw, and emit_style_flags have been removed
     // in favor of delegating to the Presenter for all emission paths.
-
-    /// Create a full-screen diff (marks all cells as changed).
-    #[allow(dead_code)] // API for future diff strategy integration
-    fn create_full_diff(&self, buffer: &Buffer) -> BufferDiff {
-        BufferDiff::full(buffer.width(), buffer.height())
-    }
 
     /// Write log output (goes to the log region in inline mode).
     ///

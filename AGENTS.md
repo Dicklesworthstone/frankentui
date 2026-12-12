@@ -336,7 +336,7 @@ Every component crate includes inline `#[cfg(test)]` unit tests alongside the im
 - Error conditions
 
 Cross-component integration tests live in each crate's own `tests/`
-directory -- <!-- fact:integration_test_files -->311<!-- /fact --> files across the workspace, the largest being `ftui-runtime`
+directory -- <!-- fact:integration_test_files -->312<!-- /fact --> files across the workspace, the largest being `ftui-runtime`
 (<!-- fact:integration_tests_runtime -->56<!-- /fact -->), `ftui-harness` (<!-- fact:integration_tests_harness -->49<!-- /fact -->) and `ftui-demo-showcase` (<!-- fact:integration_tests_showcase -->47<!-- /fact -->).
 
 **Not** in the repository-root `tests/`. That directory holds fixtures,
@@ -378,7 +378,7 @@ cargo test -p ftui-harness
 
 | Crate | Focus Areas |
 |-------|-------------|
-| `doctor_frankentui` | Verification core (23 default modules, 9 subcommands + 4 aliases: `replay`/`capture`, `seed-demo`, `migrate`/`suite`, `report`, `certify`/`doctor`, `plan`/`import`, `list-profiles`, `performance-diff`, `visual-diff`; 23 experimental product subcommands across 101 modules behind `--features experimental`) |
+| `doctor_frankentui` | Verification core (20 default modules, 9 subcommands + 4 aliases: `replay`/`capture`, `seed-demo`, `migrate`/`suite`, `report`, `certify`/`doctor`, `plan`/`import`, `list-profiles`, `performance-diff`, `visual-diff`; 23 experimental product subcommands across 94 experimental public modules + 10 `#[cfg(test)]` test suites behind `--features experimental`) |
 | `ftui` | Public facade, prelude, `agent_shell`, README snippet & consumer tests |
 | `ftui-a11y` | Accessibility tree, roles, states, diff tracking |
 | `ftui-backend` | Backend traits (`BackendEventSource`, `BackendPresenter`, `BackendFeatures`) |

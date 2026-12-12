@@ -31,8 +31,9 @@
 
 /// Fenwick tree (Binary Indexed Tree) for prefix sum queries over `u32` values.
 ///
-/// Designed for virtualized list height layout: each entry `i` stores the height
-/// of item `i`, and `prefix(i)` gives the y-offset of item `i+1`.
+/// Prefer [`FenwickTree64`] for new code (including `VirtualizedStorage`, which
+/// uses `FenwickTree64` for overflow-safe `u64` cumulative offsets). This 32-bit
+/// variant is retained for compact-storage callers and property-test parity.
 #[derive(Debug, Clone)]
 pub struct FenwickTree {
     /// 1-indexed tree storage. `tree[0]` is unused.

@@ -154,12 +154,14 @@ pub mod adaptive_schedule;
 pub mod adversarial_fixtures;
 #[cfg(feature = "experimental")]
 pub mod alien_kernel_tests;
-#[cfg(feature = "experimental")]
-pub mod alien_kernel_unit_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod alien_kernel_unit_tests;
 #[cfg(feature = "experimental")]
 pub mod archetype_scoreboard;
-#[cfg(feature = "experimental")]
-pub mod artifact_coding_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod artifact_coding_tests;
 #[cfg(feature = "experimental")]
 pub mod backend_capability;
 #[cfg(feature = "experimental")]
@@ -180,8 +182,9 @@ pub mod chaos_drill;
 #[cfg(feature = "experimental")]
 pub mod ci_outputs;
 pub mod cli;
-#[cfg(feature = "experimental")]
-pub mod cli_explain_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod cli_explain_tests;
 #[cfg(feature = "experimental")]
 pub mod code_emission;
 #[cfg(feature = "experimental")]
@@ -196,8 +199,9 @@ pub mod concolic_differential;
 pub mod controller_composition;
 #[cfg(feature = "experimental")]
 pub mod corpus;
-#[cfg(feature = "experimental")]
-pub mod corpus_integrity_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod corpus_integrity_tests;
 #[cfg(feature = "experimental")]
 pub mod counterfactual_audit;
 #[cfg(feature = "experimental")]
@@ -242,10 +246,12 @@ pub mod galaxy_brain_ux;
 pub mod gap_triage;
 #[cfg(feature = "experimental")]
 pub mod golden_isomorphism;
-#[cfg(feature = "experimental")]
-pub mod governance_validator_tests;
-#[cfg(feature = "experimental")]
-pub mod graveyard_control_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod governance_validator_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod graveyard_control_tests;
 #[cfg(feature = "experimental")]
 pub mod graveyard_gauntlet;
 #[cfg(feature = "experimental")]
@@ -256,12 +262,14 @@ pub mod graveyardctl;
 pub mod guarantee_assumption_registry;
 #[cfg(feature = "experimental")]
 pub mod guarantee_layer;
+#[cfg(feature = "experimental")]
 pub mod harness;
 #[cfg(feature = "experimental")]
 pub mod hazard_regime_model;
 #[cfg(feature = "experimental")]
 pub mod hierarchical_fusion;
 pub mod import;
+#[cfg(feature = "experimental")]
 pub mod intent_inference;
 #[cfg(feature = "experimental")]
 pub mod ir_explainer;
@@ -280,6 +288,7 @@ pub mod mapping_atlas;
 pub mod metamorphic_oracle;
 #[cfg(feature = "experimental")]
 pub mod migration_config;
+#[cfg(feature = "experimental")]
 pub mod migration_ir;
 #[cfg(feature = "experimental")]
 pub mod milestone_policy;
@@ -297,17 +306,20 @@ pub mod one_lever_policy;
 pub mod operator_workflows;
 #[cfg(feature = "experimental")]
 pub mod opportunity_scorer;
-#[cfg(feature = "experimental")]
-pub mod optimization_control_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod optimization_control_tests;
 #[cfg(feature = "experimental")]
 pub mod optimization_gauntlet;
-#[cfg(feature = "experimental")]
-pub mod optimization_model_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod optimization_model_tests;
 #[cfg(feature = "experimental")]
 pub mod paper_verification;
 pub mod performance_diff;
-#[cfg(feature = "experimental")]
-pub mod portfolio_governance_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod portfolio_governance_tests;
 #[cfg(feature = "experimental")]
 pub mod portfolio_scheduler;
 #[cfg(feature = "experimental")]
@@ -356,8 +368,9 @@ pub mod tape;
 pub mod test_budget_allocator;
 #[cfg(feature = "experimental")]
 pub mod tier_escalator;
-#[cfg(feature = "experimental")]
-pub mod tier_escalator_tests;
+#[allow(dead_code)]
+#[cfg(all(test, feature = "experimental"))]
+mod tier_escalator_tests;
 pub mod trace;
 #[cfg(feature = "experimental")]
 pub mod translation_planner;
@@ -372,7 +385,9 @@ pub mod voi_probe_planner;
 
 pub use cli::run_from_env;
 pub use error::{DoctorError, Result};
+#[cfg(feature = "experimental")]
 pub use harness::{BaselineResult, FixtureRunner, Harness, HarnessConfig, ScriptedEvent};
+#[cfg(feature = "experimental")]
 pub use intent_inference::{IntentInferenceResult, infer_intents};
 
 #[cfg(test)]
@@ -388,11 +403,8 @@ mod tests {
         "cli",
         "doctor",
         "error",
-        "harness",
         "import",
-        "intent_inference",
         "keyseq",
-        "migration_ir",
         "performance_diff",
         "profile",
         "redact",
@@ -415,9 +427,7 @@ mod tests {
         "adaptive_schedule",
         "adversarial_fixtures",
         "alien_kernel_tests",
-        "alien_kernel_unit_tests",
         "archetype_scoreboard",
-        "artifact_coding_tests",
         "backend_capability",
         "baseline_capture",
         "benchmark_harness",
@@ -427,7 +437,6 @@ mod tests {
         "certification_report",
         "chaos_drill",
         "ci_outputs",
-        "cli_explain_tests",
         "code_emission",
         "codegen_optimize",
         "composition_matrix",
@@ -435,7 +444,6 @@ mod tests {
         "concolic_differential",
         "controller_composition",
         "corpus",
-        "corpus_integrity_tests",
         "counterfactual_audit",
         "coverage_prioritizer",
         "decision_loss_policy",
@@ -457,15 +465,15 @@ mod tests {
         "galaxy_brain_ux",
         "gap_triage",
         "golden_isomorphism",
-        "governance_validator_tests",
-        "graveyard_control_tests",
         "graveyard_gauntlet",
         "graveyard_verify",
         "graveyardctl",
         "guarantee_assumption_registry",
         "guarantee_layer",
+        "harness",
         "hazard_regime_model",
         "hierarchical_fusion",
+        "intent_inference",
         "ir_explainer",
         "ir_normalize",
         "ir_versioning",
@@ -474,6 +482,7 @@ mod tests {
         "mapping_atlas",
         "metamorphic_oracle",
         "migration_config",
+        "migration_ir",
         "milestone_policy",
         "module_graph",
         "multi_round_drill",
@@ -482,11 +491,8 @@ mod tests {
         "one_lever_policy",
         "operator_workflows",
         "opportunity_scorer",
-        "optimization_control_tests",
         "optimization_gauntlet",
-        "optimization_model_tests",
         "paper_verification",
-        "portfolio_governance_tests",
         "portfolio_scheduler",
         "posterior_core",
         "profile_orchestrator",
@@ -506,11 +512,23 @@ mod tests {
         "symptom_router",
         "test_budget_allocator",
         "tier_escalator",
-        "tier_escalator_tests",
         "translation_planner",
         "tsx_parser",
         "view_layout_translator",
         "voi_probe_planner",
+    ];
+
+    const EXPERIMENTAL_TEST_ONLY_MODULES: &[&str] = &[
+        "alien_kernel_unit_tests",
+        "artifact_coding_tests",
+        "cli_explain_tests",
+        "corpus_integrity_tests",
+        "governance_validator_tests",
+        "graveyard_control_tests",
+        "optimization_control_tests",
+        "optimization_model_tests",
+        "portfolio_governance_tests",
+        "tier_escalator_tests",
     ];
 
     #[test]
@@ -520,6 +538,7 @@ mod tests {
 
         let mut doc_core = BTreeSet::new();
         let mut doc_experimental = BTreeSet::new();
+        let mut doc_experimental_test = BTreeSet::new();
 
         let mut in_module_table = false;
         for line in products_doc.lines() {
@@ -542,13 +561,17 @@ mod tests {
                     assert_eq!(gate, "default", "core module {module} must be default");
                     doc_core.insert(module.to_string());
                 }
-                "migrate" | "graveyard" | "gates" => {
-                    assert_eq!(
-                        gate, "experimental",
-                        "non-core module {module} must be experimental"
-                    );
-                    doc_experimental.insert(module.to_string());
-                }
+                "migrate" | "graveyard" | "gates" => match gate {
+                    "experimental" => {
+                        doc_experimental.insert(module.to_string());
+                    }
+                    "experimental-test" => {
+                        doc_experimental_test.insert(module.to_string());
+                    }
+                    other => panic!(
+                        "non-core module {module} must be experimental or experimental-test, got '{other}'"
+                    ),
+                },
                 other => panic!("unexpected product classification '{other}' for {module}"),
             }
         }
@@ -559,42 +582,72 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
+        let expected_experimental_test: BTreeSet<String> = EXPERIMENTAL_TEST_ONLY_MODULES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
 
         assert_eq!(doc_core, expected_core, "core module set mismatch");
         assert_eq!(
             doc_experimental, expected_experimental,
             "experimental module set mismatch"
         );
+        assert_eq!(
+            doc_experimental_test, expected_experimental_test,
+            "experimental test-only module set mismatch"
+        );
 
-        // Also parse lib.rs declarations directly so any ungated experimental pub mod fails.
-        let mut prev_cfg_experimental = false;
+        // Also parse lib.rs declarations directly so any ungated experimental pub mod
+        // or exported pure test-suite module fails immediately.
+        let mut prev_cfg = "";
         let mut declared_core = BTreeSet::new();
         let mut declared_experimental = BTreeSet::new();
+        let mut declared_experimental_test = BTreeSet::new();
         for line in lib_src.lines() {
             let trimmed = line.trim();
             if trimmed == "#[cfg(test)]" {
                 break;
             }
             if trimmed == "#[cfg(feature = \"experimental\")]" {
-                prev_cfg_experimental = true;
+                prev_cfg = "experimental";
+                continue;
+            }
+            if trimmed == "#[cfg(all(test, feature = \"experimental\"))]" {
+                prev_cfg = "experimental-test";
                 continue;
             }
             if let Some(rest) = trimmed.strip_prefix("pub mod ")
                 && let Some(mod_name) = rest.strip_suffix(';')
             {
-                if prev_cfg_experimental {
-                    declared_experimental.insert(mod_name.to_string());
-                } else {
-                    declared_core.insert(mod_name.to_string());
+                match prev_cfg {
+                    "experimental" => {
+                        declared_experimental.insert(mod_name.to_string());
+                    }
+                    "experimental-test" => {
+                        panic!("test-only module `{mod_name}` must be private `mod`, not `pub mod`")
+                    }
+                    _ => {
+                        declared_core.insert(mod_name.to_string());
+                    }
                 }
-                prev_cfg_experimental = false;
+                prev_cfg = "";
+            } else if let Some(rest) = trimmed.strip_prefix("mod ")
+                && let Some(mod_name) = rest.strip_suffix(';')
+            {
+                assert_eq!(
+                    prev_cfg, "experimental-test",
+                    "private module `{mod_name}` must be gated with #[cfg(all(test, feature = \"experimental\"))]"
+                );
+                declared_experimental_test.insert(mod_name.to_string());
+                prev_cfg = "";
             } else if !trimmed.is_empty() {
-                prev_cfg_experimental = false;
+                prev_cfg = "";
             }
         }
 
         assert_eq!(declared_core, doc_core);
         assert_eq!(declared_experimental, doc_experimental);
+        assert_eq!(declared_experimental_test, doc_experimental_test);
     }
 
     #[test]
