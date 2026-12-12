@@ -36,7 +36,6 @@ use ftui_core::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ftui_core::geometry::Rect;
-use ftui_render::cell::Cell;
 use ftui_render::frame::{Frame, HitData, HitId, HitRegion};
 use ftui_style::{Style, StyleFlags};
 use ftui_text::display_width;

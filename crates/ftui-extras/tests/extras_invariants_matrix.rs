@@ -456,6 +456,8 @@ fn mermaid_a11y_ids_stay_stable_under_scissor_and_skip_frame_is_noop() {
         parse_with_diagnostics,
     };
     use ftui_extras::mermaid_render::push_mermaid_a11y_nodes;
+    use ftui_render::frame::Frame;
+    use ftui_render::grapheme_pool::GraphemePool;
 
     let config = MermaidConfig::default();
     let parsed = parse_with_diagnostics("graph LR\n  A[Start] --> B[End]\n");
@@ -475,7 +477,7 @@ fn mermaid_a11y_ids_stay_stable_under_scissor_and_skip_frame_is_noop() {
     push_mermaid_a11y_nodes(&ir, area, &mut f1);
     f1.finish_a11y();
     drop(f1);
-    let root1 = b1.build().root();
+    let root1 = b1.build().root().map(|n| n.id);
 
     let mut b2 = A11yTreeBuilder::new();
     let mut f2 = Frame::new(40, 12, &mut pool);
@@ -485,7 +487,8 @@ fn mermaid_a11y_ids_stay_stable_under_scissor_and_skip_frame_is_noop() {
     f2.buffer.pop_scissor();
     f2.finish_a11y();
     drop(f2);
-    let root2 = b2.build().root();
+    let root2 = b2.build().root().map(|n| n.id);
+    assert!(root1.is_some());
     assert_eq!(root1, root2, "scissor clipping must not churn Mermaid a11y root ID");
 
     let mut b3 = A11yTreeBuilder::new();

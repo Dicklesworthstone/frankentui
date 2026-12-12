@@ -58,7 +58,6 @@ use ftui_core::geometry::Rect;
 use ftui_render::cell::Cell;
 use ftui_render::cell::PackedRgba;
 use ftui_render::frame::Frame;
-use ftui_style::Style;
 
 // ---------------------------------------------------------------------------
 // KeyboardDragMode
