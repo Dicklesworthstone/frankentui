@@ -402,6 +402,7 @@ impl DragDropDemo {
         }
         if self.mode == DemoMode::SortableList {
             self.lock_lists().focused_list = 0;
+            self.layout_right.set(Rect::default());
         }
         self.normalize_selection();
         self.sync_focus_manager();
@@ -422,6 +423,7 @@ impl DragDropDemo {
     pub fn sync_after_history_mutation(&mut self) {
         if self.mode == DemoMode::SortableList {
             self.lock_lists().focused_list = 0;
+            self.layout_right.set(Rect::default());
         }
         self.normalize_selection();
         self.sync_focus_manager();
@@ -869,22 +871,67 @@ impl DragDropDemo {
                 return true;
             }
 
-            // Map keys to active keyboard drag actions.
+            // Map keys to active keyboard drag actions (include vim j/k/h/l so
+            // they navigate targets instead of falling through and mutating
+            // underlying list selection behind an active drag).
             let key = match (code, modifiers.contains(Modifiers::SHIFT)) {
                 (KeyCode::Char(' '), false) | (KeyCode::Enter, false) => {
                     Some(KeyboardDragKey::Activate)
                 }
                 (KeyCode::Escape, _) => Some(KeyboardDragKey::Cancel),
-                (KeyCode::Up, _) => Some(KeyboardDragKey::Navigate(Direction::Up)),
-                (KeyCode::Down, _) => Some(KeyboardDragKey::Navigate(Direction::Down)),
-                (KeyCode::Left, _) => Some(KeyboardDragKey::Navigate(Direction::Left)),
-                (KeyCode::Right, _) => Some(KeyboardDragKey::Navigate(Direction::Right)),
+                (KeyCode::Up | KeyCode::Char('k'), _) => {
+                    Some(KeyboardDragKey::Navigate(Direction::Up))
+                }
+                (KeyCode::Down | KeyCode::Char('j'), _) => {
+                    Some(KeyboardDragKey::Navigate(Direction::Down))
+                }
+                (KeyCode::Left | KeyCode::Char('h'), _) => {
+                    Some(KeyboardDragKey::Navigate(Direction::Left))
+                }
+                (KeyCode::Right | KeyCode::Char('l'), _) => {
+                    Some(KeyboardDragKey::Navigate(Direction::Right))
+                }
                 _ => None,
             };
 
             if let Some(key) = key {
                 let targets = self.build_drop_targets();
                 match key {
+                    KeyboardDragKey::Navigate(dir @ (Direction::Left | Direction::Right)) => {
+                        let (left_slots, right_slots, focused_list, selected_index) = {
+                            let lists = self.lock_lists();
+                            (
+                                lists.left_list.len().max(1),
+                                lists.right_list.len().max(1),
+                                lists.focused_list,
+                                lists.selected_index,
+                            )
+                        };
+                        let (cur_list, cur_row) = match self
+                            .keyboard_drag
+                            .state()
+                            .and_then(|s| s.selected_target_index)
+                        {
+                            Some(idx) if idx < left_slots => (0usize, idx),
+                            Some(idx) => (1usize, idx - left_slots),
+                            None => (focused_list, selected_index),
+                        };
+                        let target_list = match dir {
+                            Direction::Left => 0usize,
+                            Direction::Right => 1usize,
+                            _ => cur_list,
+                        };
+                        let target_idx = if target_list == 0 {
+                            cur_row.min(left_slots.saturating_sub(1))
+                        } else {
+                            left_slots + cur_row.min(right_slots.saturating_sub(1))
+                        };
+                        if self.keyboard_drag.select_target(target_idx, &targets)
+                            && let Some(target) = targets.get(target_idx)
+                        {
+                            self.announcements.push(format!("Target: {}", target.name));
+                        }
+                    }
                     KeyboardDragKey::Navigate(dir) => {
                         if let Some(target) = self.keyboard_drag.navigate_targets(dir, &targets) {
                             self.announcements.push(format!("Target: {}", target.name));

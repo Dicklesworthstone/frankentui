@@ -6362,6 +6362,13 @@ impl AppModel {
                 UndoAction::Redo => self.screens.layout_lab.redo(),
             },
             ScreenId::DragDrop => {
+                let can_apply = match action {
+                    UndoAction::Undo => self.history.can_undo(),
+                    UndoAction::Redo => self.history.can_redo(),
+                };
+                if !can_apply {
+                    return false;
+                }
                 self.screens.drag_drop.cancel_active_drags();
                 let changed = match action {
                     UndoAction::Undo => self.history.undo().is_some_and(|r| r.is_ok()),
