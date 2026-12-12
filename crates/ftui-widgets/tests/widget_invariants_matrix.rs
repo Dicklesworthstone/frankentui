@@ -875,3 +875,35 @@ fn clear_content_rect_clipped_cleans_wide_char_boundaries() {
         "orphaned continuation tail at x=6 must be cleared when head at x=5 is cleared"
     );
 }
+
+#[test]
+fn scrollbar_wide_unicode_buttons_do_not_duplicate_under_simple_borders() {
+    use ftui_widgets::scrollbar::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+    let mut pool = GraphemePool::new();
+    let mut frame = Frame::new(12, 1, &mut pool);
+    frame.set_degradation(DegradationLevel::SimpleBorders);
+    let sb = Scrollbar::new(ScrollbarOrientation::HorizontalBottom)
+        .begin_symbol(Some("««"))
+        .end_symbol(Some("»»"));
+    let mut state = ScrollbarState::new(100, 50, 12);
+    StatefulWidget::render(&sb, Rect::new(0, 0, 12, 1), &mut frame, &mut state);
+
+    let row: String = (0..12)
+        .map(|x| {
+            frame
+                .buffer
+                .get(x, 0)
+                .and_then(|c| c.content.as_char())
+                .unwrap_or(' ')
+        })
+        .collect();
+    assert!(
+        !row.contains("<<") && !row.contains(">>"),
+        "wide Unicode scrollbar buttons downgraded to 1-cell ASCII must not draw duplicate arrows: {row:?}"
+    );
+    assert!(
+        row.starts_with('<'),
+        "expected single '<' begin arrow: {row:?}"
+    );
+    assert!(row.ends_with('>'), "expected single '>' end arrow: {row:?}");
+}

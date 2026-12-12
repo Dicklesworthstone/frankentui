@@ -438,25 +438,9 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
             return;
         }
 
-        // Calculate layout
-        let start_offset = if let Some(s) = self.begin_symbol {
-            if is_vertical { 1 } else { display_width(s) }
-        } else {
-            0
-        };
-        let end_offset = if let Some(s) = self.end_symbol {
-            if is_vertical { 1 } else { display_width(s) }
-        } else {
-            0
-        };
-
-        // Effective track excludes buttons
-        let track_len = length.saturating_sub(start_offset + end_offset);
-
-        // Calculate thumb size and position within the effective track
-        let (thumb_offset, thumb_size) = state.calc_thumb_geometry(track_len);
-
-        // Symbols
+        // Symbols (resolve ASCII degradation BEFORE layout offset computation so
+        // wide Unicode button symbols downgraded to 1-cell ASCII never allocate
+        // extra columns or draw duplicate ASCII arrows).
         let mirror_rtl_arrow = |sym: &'a str| -> &'a str {
             match sym {
                 "◄" => "►",
@@ -509,6 +493,32 @@ impl<'a> StatefulWidget for Scrollbar<'a> {
         } else {
             sanitize_sym(self.end_symbol, ">", "►")
         };
+
+        // Calculate layout using the effective (post-degradation) button symbols.
+        let start_offset = if self.begin_symbol.is_some() {
+            if is_vertical {
+                1
+            } else {
+                display_width(begin_char)
+            }
+        } else {
+            0
+        };
+        let end_offset = if self.end_symbol.is_some() {
+            if is_vertical {
+                1
+            } else {
+                display_width(end_char)
+            }
+        } else {
+            0
+        };
+
+        // Effective track excludes buttons
+        let track_len = length.saturating_sub(start_offset + end_offset);
+
+        // Calculate thumb size and position within the effective track
+        let (thumb_offset, thumb_size) = state.calc_thumb_geometry(track_len);
 
         // Update track layout for mouse interaction fallback
         let max_w = display_width(track_char)
