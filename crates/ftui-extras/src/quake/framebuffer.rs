@@ -132,7 +132,7 @@ impl QuakeFramebuffer {
             return;
         }
 
-        let stride = stride.max(1) as u32;
+        let stride = u32::try_from(stride.max(1)).unwrap_or(u32::MAX);
         let pw_usize = pw as usize;
         let fb_width = self.width as usize;
 
@@ -159,11 +159,11 @@ impl QuakeFramebuffer {
             for py in (0..ph).step_by(step) {
                 let fb_y = (py * self.height) / ph;
                 let fb_row_start = fb_y as usize * fb_width;
-                let y_end = (py + stride).min(ph);
+                let y_end = py.saturating_add(stride).min(ph);
                 for px in (0..pw).step_by(step) {
                     let fb_x = ((px * self.width) / pw) as usize;
                     let color = self.pixels[fb_row_start + fb_x];
-                    let x_end = (px + stride).min(pw);
+                    let x_end = px.saturating_add(stride).min(pw);
                     for by in py..y_end {
                         let painter_row_start = by as usize * pw_usize;
                         for bx in px..x_end {

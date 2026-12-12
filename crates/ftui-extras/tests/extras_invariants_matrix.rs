@@ -509,3 +509,41 @@ fn mermaid_a11y_ids_stay_stable_under_scissor_and_skip_frame_is_noop() {
         "SkipFrame must not push Mermaid a11y nodes"
     );
 }
+
+#[cfg(all(feature = "markdown", feature = "diagram"))]
+#[test]
+fn markdown_mermaid_error_panel_downgrades_borders_to_ascii_under_simple_borders() {
+    use ftui_extras::markdown::MarkdownRenderer;
+    let renderer = MarkdownRenderer::new();
+    let bad_md = "```mermaid\nthis is not valid mermaid syntax !!!\n```\n";
+    for level in [DegradationLevel::SimpleBorders, DegradationLevel::NoStyling] {
+        let text = renderer.render_with_degradation(bad_md, level);
+        let plain = text.to_plain_text();
+        assert!(
+            !plain.contains('╔') && !plain.contains('╗') && !plain.contains('═'),
+            "Mermaid error panel under {level:?} must use ASCII borders, got:\n{plain}"
+        );
+    }
+}
+
+#[cfg(all(feature = "canvas", feature = "doom", feature = "quake"))]
+#[test]
+fn doom_and_quake_framebuffer_blit_handles_huge_stride_without_panic() {
+    use ftui_extras::canvas::Painter;
+    use ftui_extras::doom::DoomFramebuffer;
+    use ftui_extras::quake::QuakeFramebuffer;
+
+    let mut doom_fb = DoomFramebuffer::new(32, 24);
+    doom_fb.clear(PackedRgba::rgb(12, 34, 56));
+    let mut p1 = Painter::new(16, 12, ftui_extras::canvas::Mode::HalfBlock);
+    #[cfg(target_pointer_width = "64")]
+    doom_fb.blit_to_painter(&mut p1, 1usize << 32);
+    doom_fb.blit_to_painter(&mut p1, usize::MAX);
+
+    let mut quake_fb = QuakeFramebuffer::new(32, 24);
+    quake_fb.clear(PackedRgba::rgb(56, 34, 12));
+    let mut p2 = Painter::new(16, 12, ftui_extras::canvas::Mode::HalfBlock);
+    #[cfg(target_pointer_width = "64")]
+    quake_fb.blit_to_painter(&mut p2, 1usize << 32);
+    quake_fb.blit_to_painter(&mut p2, usize::MAX);
+}

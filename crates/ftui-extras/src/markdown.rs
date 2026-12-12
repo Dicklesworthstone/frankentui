@@ -2743,9 +2743,12 @@ impl<'t> RenderState<'t> {
 
     #[cfg(feature = "diagram")]
     fn render_mermaid_block(&mut self, source: &str) -> bool {
-        let config = MermaidConfig::from_env();
+        let mut config = MermaidConfig::from_env();
         if !config.enabled {
             return false;
+        }
+        if !self.use_unicode {
+            config.glyph_mode = crate::mermaid::MermaidGlyphMode::Ascii;
         }
 
         let matrix = MermaidCompatibilityMatrix::default();

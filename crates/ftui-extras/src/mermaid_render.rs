@@ -5771,7 +5771,10 @@ fn split_error_sections(area: Rect) -> (Rect, Rect) {
     )
 }
 
-fn error_border_chars(config: &MermaidConfig) -> BorderChars {
+fn error_border_chars(config: &MermaidConfig, use_unicode: bool) -> BorderChars {
+    if !use_unicode {
+        return BorderChars::ASCII;
+    }
     match config.glyph_mode {
         MermaidGlyphMode::Ascii => BorderChars::ASCII,
         MermaidGlyphMode::Unicode => BorderChars::DOUBLE,
@@ -5807,11 +5810,19 @@ fn render_error_panel_section(
         return;
     }
 
-    let border = error_border_chars(config);
-    let border_cell = make_cell(PackedRgba::rgb(220, 80, 80), PackedRgba::rgb(32, 12, 12));
-    let fill_cell = make_cell(PackedRgba::rgb(240, 220, 220), PackedRgba::rgb(32, 12, 12));
-    let header_cell = make_cell(PackedRgba::rgb(255, 140, 140), PackedRgba::rgb(32, 12, 12));
-    let text_cell = make_cell(PackedRgba::rgb(240, 220, 220), PackedRgba::rgb(32, 12, 12));
+    let border = error_border_chars(config, buf.degradation.use_unicode_borders());
+    let apply_styling = buf.degradation.apply_styling();
+    let cell_with = |fg, bg| {
+        if apply_styling {
+            make_cell(fg, bg)
+        } else {
+            Cell::from_char(' ')
+        }
+    };
+    let border_cell = cell_with(PackedRgba::rgb(220, 80, 80), PackedRgba::rgb(32, 12, 12));
+    let fill_cell = cell_with(PackedRgba::rgb(240, 220, 220), PackedRgba::rgb(32, 12, 12));
+    let header_cell = cell_with(PackedRgba::rgb(255, 140, 140), PackedRgba::rgb(32, 12, 12));
+    let text_cell = cell_with(PackedRgba::rgb(240, 220, 220), PackedRgba::rgb(32, 12, 12));
 
     buf.draw_box(area, border, border_cell, fill_cell);
 
@@ -5874,13 +5885,21 @@ fn render_error_raw_section(
         return;
     }
 
-    let border = error_border_chars(config);
-    let border_cell = make_cell(PackedRgba::rgb(160, 160, 160), PackedRgba::rgb(18, 18, 18));
-    let fill_cell = make_cell(PackedRgba::rgb(220, 220, 220), PackedRgba::rgb(18, 18, 18));
-    let header_cell = make_cell(PackedRgba::rgb(200, 200, 200), PackedRgba::rgb(18, 18, 18));
-    let line_cell = make_cell(PackedRgba::rgb(220, 220, 220), PackedRgba::rgb(18, 18, 18));
-    let line_no_cell = make_cell(PackedRgba::rgb(160, 160, 160), PackedRgba::rgb(18, 18, 18));
-    let error_cell = make_cell(PackedRgba::rgb(255, 220, 220), PackedRgba::rgb(64, 18, 18));
+    let border = error_border_chars(config, buf.degradation.use_unicode_borders());
+    let apply_styling = buf.degradation.apply_styling();
+    let cell_with = |fg, bg| {
+        if apply_styling {
+            make_cell(fg, bg)
+        } else {
+            Cell::from_char(' ')
+        }
+    };
+    let border_cell = cell_with(PackedRgba::rgb(160, 160, 160), PackedRgba::rgb(18, 18, 18));
+    let fill_cell = cell_with(PackedRgba::rgb(220, 220, 220), PackedRgba::rgb(18, 18, 18));
+    let header_cell = cell_with(PackedRgba::rgb(200, 200, 200), PackedRgba::rgb(18, 18, 18));
+    let line_cell = cell_with(PackedRgba::rgb(220, 220, 220), PackedRgba::rgb(18, 18, 18));
+    let line_no_cell = cell_with(PackedRgba::rgb(160, 160, 160), PackedRgba::rgb(18, 18, 18));
+    let error_cell = cell_with(PackedRgba::rgb(255, 220, 220), PackedRgba::rgb(64, 18, 18));
 
     buf.draw_box(area, border, border_cell, fill_cell);
 
