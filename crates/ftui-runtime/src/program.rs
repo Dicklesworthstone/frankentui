@@ -4263,7 +4263,6 @@ impl<M: Send + 'static> AsupersyncTaskExecutor<M> {
             );
             return;
         }
-        crate::effect_system::record_queue_enqueue(self.handles.len() as u64 + 1);
         let sender = self.result_sender.clone();
         let evidence_sink = self.evidence_sink.clone();
         let Some(handle) = self.runtime.spawn_blocking(move || {
@@ -4287,6 +4286,7 @@ impl<M: Send + 'static> AsupersyncTaskExecutor<M> {
             );
             return;
         };
+        crate::effect_system::record_queue_enqueue(self.handles.len() as u64 + 1);
         self.handles.push(handle);
     }
 
@@ -5960,9 +5960,11 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
     where
         M::Message: Send + 'static,
     {
-        config
-            .evidence_sink
-            .check_terminal_ui_stdout(io::IsTerminal::is_terminal(&io::stdout()))?;
+        // Do NOT reject `EvidenceSinkDestination::Stdout` here: generic
+        // `with_event_source` callers (e.g. `Program::new_headless`, WASM, or
+        // custom in-memory presenters) do not write terminal UI bytes to
+        // process stdout. Stdout-backed constructors (`open_crossterm_*` and
+        // `open_native_*`) enforce `check_terminal_ui_stdout` directly.
         let evidence_sink = EvidenceSink::from_config(&config.evidence_sink)?;
         Self::with_event_source_and_evidence(
             model,

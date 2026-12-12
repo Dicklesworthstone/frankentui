@@ -197,3 +197,45 @@ fn evidence_sink_stdout_write_serializes_with_terminal_output_lock() {
         .expect("stdout evidence write under terminal_output_lock");
     sink.flush().expect("flush");
 }
+
+#[test]
+fn partial_drain_write_error_preserves_has_pending_and_remaining_messages() {
+    let _serial = serial();
+    let capture = StdioCapture::install().expect("install capture");
+    assert!(ftui_runtime::stdio_capture::try_capture(b"first-msg\n"));
+    assert!(ftui_runtime::stdio_capture::try_capture(b"second-msg\n"));
+    assert!(capture.has_pending());
+
+    struct FailingWriter;
+    impl io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "injected write error"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let err = capture
+        .drain(&mut FailingWriter)
+        .expect_err("failing writer must surface error");
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(
+        capture.has_pending(),
+        "partial drain error must keep has_pending() true while unread messages remain"
+    );
+    let remaining = capture.drain_to_string();
+    assert!(remaining.contains("second-msg"));
+}
+
+#[test]
+fn headless_program_allows_stdout_evidence_sink_even_on_tty() {
+    let config =
+        ProgramConfig::default().with_evidence_sink(EvidenceSinkConfig::enabled_stdout());
+    let program = Program::new_headless(QuitModel, config);
+    assert!(
+        program.is_ok(),
+        "Program::new_headless does not write UI to stdout and must allow stdout evidence sink: {:?}",
+        program.err()
+    );
+}

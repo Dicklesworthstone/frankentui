@@ -542,6 +542,7 @@ fn parse_all_da1_responses(bytes: &[u8]) -> Vec<Vec<u32>> {
 }
 
 /// Parse a DA1 response into a list of attribute codes.
+#[cfg(any(unix, test))]
 fn parse_da1_response(bytes: &[u8]) -> Option<Vec<u32>> {
     parse_all_da1_responses(bytes).into_iter().next()
 }
@@ -614,6 +615,7 @@ fn parse_all_da2_responses(bytes: &[u8]) -> Vec<(u32, u32)> {
 }
 
 /// Parse a DA2 response into (terminal_type, version).
+#[cfg(any(unix, test))]
 fn parse_da2_response(bytes: &[u8]) -> Option<(u32, u32)> {
     parse_all_da2_responses(bytes).into_iter().next()
 }

@@ -53,6 +53,7 @@ struct RenderThreadShared {
     latest_layout_epoch: AtomicU64,
     worker_buffer_bytes: AtomicUsize,
     last_worker_present_us: AtomicU64,
+    pool_resync_needed: AtomicBool,
     shutdown_panicking: AtomicBool,
     shutdown_cancelled: AtomicBool,
     telemetry: Mutex<RenderThreadTelemetry>,
@@ -342,10 +343,17 @@ fn sync_shared_state<W: Write>(
     }
 }
 
+#[inline]
+fn should_abort_worker(shared: &RenderThreadShared) -> bool {
+    shared.shutdown_cancelled.load(Ordering::Acquire)
+        || shared.shutdown_panicking.load(Ordering::Acquire)
+}
+
 fn discard_pending_render<W: Write>(
     latest_render: &mut Option<PendingRender>,
     writer: &mut TerminalWriter<W>,
     apply_links: bool,
+    shared: Option<&RenderThreadShared>,
     recycle_tx: Option<&mpsc::SyncSender<Buffer>>,
 ) {
     if let Some(pending) = latest_render.take() {
@@ -354,6 +362,11 @@ fn discard_pending_render<W: Write>(
         }
         if apply_links && let Some(links) = pending.links {
             *writer.links_mut() = links;
+        }
+        if pending.seq != 0
+            && let Some(shared) = shared
+        {
+            shared.presented_seq.fetch_max(pending.seq, Ordering::Release);
         }
         recycle_buffer(recycle_tx, pending.buffer);
     }
@@ -383,11 +396,6 @@ fn present_pending_borrowed<W: Write>(
 ) -> io::Result<()> {
     apply_pending_tables(writer, pending);
     if is_stale_epoch(pending.epoch, shared) {
-        if pending.seq != 0
-            && let Some(shared) = shared
-        {
-            shared.presented_seq.store(pending.seq, Ordering::Release);
-        }
         sync_shared_state(
             writer,
             shared,
@@ -404,9 +412,9 @@ fn present_pending_borrowed<W: Write>(
             shared
                 .last_worker_present_us
                 .store(elapsed_us, Ordering::Release);
-            if pending.seq != 0 {
-                shared.presented_seq.store(pending.seq, Ordering::Release);
-            }
+            // Do NOT advance `presented_seq` here: `pending` remains borrowed
+            // in `latest_render` across intermediate log chunks and will be
+            // finalized (and advance `presented_seq`) in `present_pending_owned`.
         }
     }
     sync_shared_state(
@@ -429,7 +437,7 @@ fn present_pending_owned<W: Write>(
         if pending.seq != 0
             && let Some(shared) = shared
         {
-            shared.presented_seq.store(pending.seq, Ordering::Release);
+            shared.presented_seq.fetch_max(pending.seq, Ordering::Release);
         }
         recycle_buffer(recycle_tx, pending.buffer);
         sync_shared_state(writer, shared, false, 0);
@@ -447,7 +455,7 @@ fn present_pending_owned<W: Write>(
                 .last_worker_present_us
                 .store(elapsed_us, Ordering::Release);
             if pending.seq != 0 {
-                shared.presented_seq.store(pending.seq, Ordering::Release);
+                shared.presented_seq.fetch_max(pending.seq, Ordering::Release);
             }
         }
     }
@@ -484,7 +492,7 @@ fn render_loop<W: Write + Send>(
     sync_shared_state(&mut writer, Some(&shared), false, 0);
 
     loop {
-        if shared.shutdown_cancelled.load(Ordering::Acquire) {
+        if should_abort_worker(&shared) {
             finish_worker_exit(&mut writer, &shared);
             return;
         }
@@ -496,6 +504,10 @@ fn render_loop<W: Write + Send>(
                 return;
             }
         };
+        if should_abort_worker(&shared) {
+            finish_worker_exit(&mut writer, &shared);
+            return;
+        }
 
         logs.clear();
         let mut latest_render: Option<PendingRender> = None;
@@ -514,14 +526,14 @@ fn render_loop<W: Write + Send>(
             recycle_tx.as_ref(),
             &mut pending_control_flush,
         );
-        if io_failed || shared.shutdown_cancelled.load(Ordering::Acquire) {
+        if io_failed || should_abort_worker(&shared) {
             finish_worker_exit(&mut writer, &shared);
             return;
         }
 
         if !shutdown {
             while let Ok(msg) = rx.try_recv() {
-                if shared.shutdown_cancelled.load(Ordering::Acquire) {
+                if should_abort_worker(&shared) {
                     finish_worker_exit(&mut writer, &shared);
                     return;
                 }
@@ -537,7 +549,7 @@ fn render_loop<W: Write + Send>(
                     recycle_tx.as_ref(),
                     &mut pending_control_flush,
                 );
-                if io_failed || shared.shutdown_cancelled.load(Ordering::Acquire) {
+                if io_failed || should_abort_worker(&shared) {
                     finish_worker_exit(&mut writer, &shared);
                     return;
                 }
@@ -555,7 +567,7 @@ fn render_loop<W: Write + Send>(
 
         if logs.is_empty() {
             if let Some(pending) = latest_render.take() {
-                if shared.shutdown_cancelled.load(Ordering::Acquire) {
+                if should_abort_worker(&shared) {
                     recycle_buffer(recycle_tx.as_ref(), pending.buffer);
                     finish_worker_exit(&mut writer, &shared);
                     return;
@@ -573,7 +585,7 @@ fn render_loop<W: Write + Send>(
         } else {
             let chunks_len = logs.chunks(LOG_CHUNK_LIMIT).len();
             for (i, chunk) in logs.chunks(LOG_CHUNK_LIMIT).enumerate() {
-                if shared.shutdown_cancelled.load(Ordering::Acquire) {
+                if should_abort_worker(&shared) {
                     finish_worker_exit(&mut writer, &shared);
                     return;
                 }
@@ -581,7 +593,7 @@ fn render_loop<W: Write + Send>(
 
                 // Write chunk
                 for (log_bytes, mode, logical_line) in chunk {
-                    if shared.shutdown_cancelled.load(Ordering::Acquire) {
+                    if should_abort_worker(&shared) {
                         finish_worker_exit(&mut writer, &shared);
                         return;
                     }
@@ -601,6 +613,10 @@ fn render_loop<W: Write + Send>(
                     || now.saturating_duration_since(last_render_time).as_millis() >= 33;
 
                 if should_render {
+                    if should_abort_worker(&shared) {
+                        finish_worker_exit(&mut writer, &shared);
+                        return;
+                    }
                     if is_last_chunk {
                         if let Some(pending) = latest_render.take() {
                             if let Err(e) = present_pending_owned(
@@ -639,7 +655,7 @@ fn render_loop<W: Write + Send>(
             && latest_render.is_none()
             && (writer.has_pending_logs() || pending_control_flush)
         {
-            if shared.shutdown_cancelled.load(Ordering::Acquire) {
+            if should_abort_worker(&shared) {
                 finish_worker_exit(&mut writer, &shared);
                 return;
             }
@@ -651,9 +667,16 @@ fn render_loop<W: Write + Send>(
             pending_control_flush = false;
         }
 
-        // Periodic grapheme pool GC
+        // Periodic grapheme pool GC. If the worker evicts slots independently
+        // of main-thread GC, signal `pool_resync_needed` so `take_pool_payload`
+        // re-syncs even if main-thread `GraphemePool::intern` later hits its
+        // cache without bumping `pool.generation()`.
         if loop_count.is_multiple_of(1000) {
+            let before = writer.pool_mut().len();
             writer.gc(latest_render.as_ref().map(|pending| &pending.buffer));
+            if writer.pool_mut().len() < before {
+                shared.pool_resync_needed.store(true, Ordering::Release);
+            }
         }
 
         if shutdown {
@@ -772,7 +795,7 @@ fn process_msg_with_shared<W: Write>(
                 if seq != 0
                     && let Some(shared) = shared
                 {
-                    shared.presented_seq.store(seq, Ordering::Release);
+                    shared.presented_seq.fetch_max(seq, Ordering::Release);
                 }
                 sync_shared_state(writer, shared, false, 0);
                 return;
@@ -802,7 +825,7 @@ fn process_msg_with_shared<W: Write>(
                     || pending.buffer.width() != w
                     || pending.buffer.height() != target_h
             }) {
-                discard_pending_render(latest_render, writer, true, recycle_tx);
+                discard_pending_render(latest_render, writer, true, shared, recycle_tx);
             }
             sync_shared_state(
                 writer,
@@ -836,7 +859,7 @@ fn process_msg_with_shared<W: Write>(
                 return;
             }
             if writer.screen_mode() != mode {
-                discard_pending_render(latest_render, writer, true, recycle_tx);
+                discard_pending_render(latest_render, writer, true, shared, recycle_tx);
             }
             writer.set_screen_mode(mode);
             sync_shared_state(
@@ -868,7 +891,7 @@ fn process_msg_with_shared<W: Write>(
                 .as_ref()
                 .is_some_and(|pending| pending.buffer.height() != target_h)
             {
-                discard_pending_render(latest_render, writer, true, recycle_tx);
+                discard_pending_render(latest_render, writer, true, shared, recycle_tx);
             }
             sync_shared_state(
                 writer,
@@ -880,7 +903,7 @@ fn process_msg_with_shared<W: Write>(
             );
         }
         OutMsg::SetHyperlinkLimit(limit) => {
-            discard_pending_render(latest_render, writer, false, recycle_tx);
+            discard_pending_render(latest_render, writer, false, shared, recycle_tx);
             writer.set_hyperlink_limit(limit);
             sync_shared_state(writer, shared, false, 0);
         }
@@ -955,7 +978,7 @@ fn process_msg_with_shared<W: Write>(
         }
         OutMsg::Suspend(ack) => {
             let log_err = flush_queued_logs(logs, writer).err();
-            discard_pending_render(latest_render, writer, true, recycle_tx);
+            discard_pending_render(latest_render, writer, true, shared, recycle_tx);
             // Always release terminal state best-effort before SIGTSTP even if
             // queued logs failed, matching TerminalPresenter::suspend().
             writer.release_for_suspend();
@@ -1235,7 +1258,11 @@ impl RenderThreadPresenter {
 
     fn take_pool_payload(&mut self) -> Option<Box<GraphemePool>> {
         let generation = self.pool.generation();
-        if generation == self.synced_pool_gen {
+        let worker_evicted = self
+            .shared
+            .pool_resync_needed
+            .swap(false, Ordering::AcqRel);
+        if !worker_evicted && generation == self.synced_pool_gen {
             return None;
         }
         if !self.pool.is_empty() {
@@ -2947,5 +2974,115 @@ mod tests {
             "OSC 52 must flush at end of batch without waiting for another frame: {out:?}"
         );
         presenter.begin_shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn worker_pool_eviction_forces_resync_even_when_main_generation_unchanged() {
+        let tw = TestWriter::new();
+        let mut writer = TerminalWriter::new(
+            tw,
+            ScreenMode::AltScreen,
+            crate::terminal_writer::UiAnchor::Bottom,
+            TerminalCapabilities::basic(),
+        );
+        writer.set_size(10, 4);
+        let mut presenter = RenderThreadPresenter::start(writer).expect("start");
+
+        // Intern once and sync so `synced_pool_gen == pool.generation()`.
+        let _id = presenter.pool_mut().intern("👨‍👩‍👧‍👦", 2);
+        assert!(presenter.take_pool_payload().is_some());
+        assert!(presenter.take_pool_payload().is_none());
+
+        // Simulate worker-side periodic GC evicting a grapheme slot.
+        presenter
+            .shared
+            .pool_resync_needed
+            .store(true, Ordering::Release);
+
+        // Next cache-hit intern does NOT bump `pool.generation()`, yet
+        // `take_pool_payload()` MUST still re-sync the authoritative pool!
+        let _hit = presenter.pool_mut().intern("👨‍👩‍👧‍👦", 2);
+        let resynced = presenter.take_pool_payload();
+        assert!(
+            resynced.as_ref().is_some_and(|p| !p.is_empty()),
+            "worker GC eviction must trigger one-shot pool resync on next frame"
+        );
+        assert!(presenter.take_pool_payload().is_none());
+        presenter.begin_shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn shutdown_panicking_skips_queued_channel_logs_and_frames() {
+        let tw = TestWriter::new();
+        let mut writer = TerminalWriter::new(
+            tw.clone(),
+            ScreenMode::Inline { ui_height: 2 },
+            crate::terminal_writer::UiAnchor::Bottom,
+            TerminalCapabilities::basic(),
+        );
+        writer.set_size(20, 6);
+        let shared = Arc::new(RenderThreadShared::default());
+        shared.shutdown_panicking.store(true, Ordering::SeqCst);
+
+        let (tx, rx) = mpsc::sync_channel::<OutMsg>(16);
+        let (err_tx, _err_rx) = mpsc::sync_channel::<io::Error>(4);
+        let mut buf = Buffer::new(20, 2);
+        buf.set(0, 0, Cell::from_char('Z'));
+        tx.send(OutMsg::Log {
+            bytes: b"SHOULD_NOT_APPEAR_LOG\n".to_vec(),
+            mode: SanitizeMode::Strip,
+        })
+        .expect("enqueue log");
+        tx.send(OutMsg::RenderFrame {
+            seq: 1,
+            epoch: 0,
+            buffer: Box::new(buf),
+            pool: None,
+            links: None,
+            cursor: None,
+            cursor_visible: false,
+            full_repaint: false,
+        })
+        .expect("enqueue frame");
+        tx.send(OutMsg::Shutdown).expect("enqueue shutdown");
+        drop(tx);
+
+        render_loop(writer, rx, err_tx, Arc::clone(&shared), None);
+
+        let out = String::from_utf8_lossy(&tw.output()).into_owned();
+        assert!(
+            !out.contains("SHOULD_NOT_APPEAR_LOG"),
+            "panicking shutdown must not flush queued OutMsg::Log: {out:?}"
+        );
+        assert!(
+            !out.contains('Z'),
+            "panicking shutdown must not present queued OutMsg::RenderFrame: {out:?}"
+        );
+    }
+
+    #[test]
+    fn discard_pending_render_advances_presented_seq() {
+        let tw = TestWriter::new();
+        let mut writer = TerminalWriter::new(
+            tw,
+            ScreenMode::AltScreen,
+            crate::terminal_writer::UiAnchor::Bottom,
+            TerminalCapabilities::basic(),
+        );
+        writer.set_size(10, 4);
+        let shared = RenderThreadShared::default();
+        let mut latest_render = Some(PendingRender {
+            seq: 42,
+            epoch: 1,
+            buffer: Buffer::new(10, 4),
+            pool: None,
+            links: None,
+            cursor: None,
+            cursor_visible: false,
+            full_repaint: false,
+        });
+        discard_pending_render(&mut latest_render, &mut writer, true, Some(&shared), None);
+        assert!(latest_render.is_none());
+        assert_eq!(shared.presented_seq.load(Ordering::Acquire), 42);
     }
 }

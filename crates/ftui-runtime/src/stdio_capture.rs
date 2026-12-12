@@ -166,7 +166,7 @@ impl StdioCapture {
         let id = NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed);
         DROPPED_MESSAGES.store(0, Ordering::Release);
         DROPPED_BYTES.store(0, Ordering::Release);
-        CAPTURE_PENDING.store(false, Ordering::Release);
+        CAPTURE_PENDING.store(false, Ordering::SeqCst);
         *guard = Some(CaptureSlot {
             id,
             tx,
@@ -193,7 +193,7 @@ impl StdioCapture {
     #[inline]
     #[must_use]
     pub fn has_pending(&self) -> bool {
-        CAPTURE_PENDING.load(Ordering::Acquire)
+        CAPTURE_PENDING.load(Ordering::SeqCst)
     }
 
     /// Number of captured messages dropped due to channel backpressure since
@@ -229,10 +229,15 @@ impl StdioCapture {
     /// [`TerminalWriter`](crate::TerminalWriter), so captured output flows
     /// through sanitization and the one-writer rule.
     pub fn drain<W: Write>(&self, sink: &mut W) -> io::Result<usize> {
-        CAPTURE_PENDING.store(false, Ordering::Release);
+        CAPTURE_PENDING.store(false, Ordering::SeqCst);
         let mut total = 0;
         while let Ok(bytes) = self.rx.try_recv() {
-            sink.write_all(&bytes)?;
+            if let Err(err) = sink.write_all(&bytes) {
+                // Preserve pending status when a partial drain fails so callers
+                // still observe unread messages remaining in `self.rx`.
+                CAPTURE_PENDING.store(true, Ordering::SeqCst);
+                return Err(err);
+            }
             total += bytes.len();
         }
         Ok(total)
@@ -262,9 +267,9 @@ impl Drop for StdioCapture {
                 .unwrap_or_else(|poison| poison.into_inner());
             if guard.as_ref().is_some_and(|slot| slot.id == self.id) {
                 *guard = None;
+                CAPTURE_PENDING.store(false, Ordering::SeqCst);
             }
         }
-        CAPTURE_PENDING.store(false, Ordering::Release);
         // Drain any remaining messages to prevent channel leak.
         while self.rx.try_recv().is_ok() {}
     }
@@ -297,7 +302,7 @@ pub fn try_capture(bytes: &[u8]) -> bool {
 
     match slot.tx.try_send(bytes.to_vec()) {
         Ok(()) => {
-            CAPTURE_PENDING.store(true, Ordering::Release);
+            CAPTURE_PENDING.store(true, Ordering::SeqCst);
             if let Some(wakeup) = slot.wakeup {
                 wakeup();
             }
@@ -306,7 +311,7 @@ pub fn try_capture(bytes: &[u8]) -> bool {
         Err(mpsc::TrySendError::Full(dropped)) => {
             DROPPED_MESSAGES.fetch_add(1, Ordering::Relaxed);
             DROPPED_BYTES.fetch_add(dropped.len() as u64, Ordering::Relaxed);
-            CAPTURE_PENDING.store(true, Ordering::Release);
+            CAPTURE_PENDING.store(true, Ordering::SeqCst);
             if let Some(wakeup) = slot.wakeup {
                 wakeup();
             }
@@ -322,8 +327,8 @@ pub fn try_capture(bytes: &[u8]) -> bool {
                 .unwrap_or_else(|poison| poison.into_inner());
             if guard.as_ref().is_some_and(|cur| cur.id == slot.id) {
                 *guard = None;
+                CAPTURE_PENDING.store(false, Ordering::SeqCst);
             }
-            CAPTURE_PENDING.store(false, Ordering::Release);
             false
         }
     }

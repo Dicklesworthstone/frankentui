@@ -489,6 +489,11 @@ impl TerminalSession {
         let options = sanitize_session_options(options, &capabilities);
 
         let session_lock = SessionLock::acquire()?;
+        // Pre-claim the process-global kitty pop latch BEFORE spawning the
+        // signal watcher so a signal arriving during startup (or whenever
+        // `options.kitty_keyboard` is false) cannot emit an unpaired `CSI < u`.
+        // `enable_kitty_keyboard` releases the latch right before pushing.
+        let _ = KittyPopLatch::try_claim();
 
         // Create signal guard before raw mode so that a failure here
         // does not leave the terminal in raw mode (the struct would never
@@ -571,11 +576,6 @@ impl TerminalSession {
             Self::enable_kitty_keyboard(&mut stdout)?;
             #[cfg(feature = "tracing")]
             tracing::info!("kitty keyboard enabled");
-        } else {
-            // No kitty keyboard push occurred in this session: pre-claim the
-            // process-global pop latch so best-effort panic/signal cleanup
-            // cannot emit an unpaired `CSI < u` onto an enclosing terminal.
-            let _ = KittyPopLatch::try_claim();
         }
 
         Ok(session)
@@ -1066,7 +1066,11 @@ impl TerminalSession {
         // Transition Active -> Suspended BEFORE emitting teardown so a
         // termination signal or panic while suspended sees Suspended and emits
         // zero escape bytes or raw-mode changes against the foreground shell.
-        let was_active = SESSION_LIFECYCLE.try_suspend();
+        // If the session is no longer Active (e.g. a termination signal already
+        // claimed teardown), do not emit duplicate teardown bytes.
+        if !SESSION_LIFECYCLE.try_suspend() {
+            return Ok(false);
+        }
         let features = SuspendedFeatures {
             alternate_screen: self.alternate_screen_enabled,
             mouse: self.mouse_enabled,
@@ -1095,23 +1099,26 @@ impl TerminalSession {
             .write_for_backend(&mut stdout, "crossterm")
             .and_then(|()| stdout.flush())
         {
-            if was_active {
-                let _ = SESSION_LIFECYCLE.try_resume();
-            }
+            let _ = SESSION_LIFECYCLE.try_resume();
             return Err(err);
         }
         if features.kitty_keyboard {
             let _ = KittyPopLatch::try_claim();
         }
-        // Recorded before the mode change, so a failure below still leaves
-        // resume (or drop) with an accurate picture of what is off.
-        self.suspended = Some(features);
+        // Escape teardown succeeded, so these modes are now off.
         self.alternate_screen_enabled = false;
         self.mouse_enabled = false;
         self.bracketed_paste_enabled = false;
         self.focus_events_enabled = false;
         self.kitty_keyboard_enabled = false;
-        crossterm::terminal::disable_raw_mode()?;
+        // Only mark `self.suspended` after raw mode is actually disabled: if
+        // `disable_raw_mode()` fails, roll back lifecycle to `Active` so Drop
+        // still attempts raw-mode restore instead of leaking raw mode.
+        if let Err(err) = crossterm::terminal::disable_raw_mode() {
+            let _ = SESSION_LIFECYCLE.try_resume();
+            return Err(err);
+        }
+        self.suspended = Some(features);
         Ok(true)
     }
 

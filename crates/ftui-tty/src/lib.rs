@@ -297,6 +297,10 @@ mod unix_impl {
             return;
         }
         let caps = TerminalCapabilities::with_overrides();
+        // Hold `terminal_output_lock()` across BOTH escape flush and termios
+        // restore so `TtyBackend::drop` cannot race `RawModeGuard::drop`
+        // (`tcsetattr`) mid-flush or prematurely release lifecycle state.
+        let _output_guard = terminal_output_lock();
         termination_cleanup_to(&mut io::stdout(), &caps);
         restore_raw_mode_snapshot();
         let _ = write_deferred_panic_reports(&mut io::stderr());
@@ -443,6 +447,12 @@ mod unix_impl {
             store_raw_mode_snapshot(&self.original_termios);
             self.disarmed.store(false, Ordering::Release);
             Ok(())
+        }
+
+        /// Disarm `Drop`'s `tcsetattr` restoration because another path
+        /// (e.g. best-effort signal/panic cleanup) has already restored termios.
+        pub(crate) fn disarm(&self) {
+            self.disarmed.store(true, Ordering::Release);
         }
     }
 
@@ -1690,11 +1700,14 @@ mod unix_impl {
                 alt_screen: self.alt_screen_active,
             };
             let _output_guard = terminal_output_lock();
-            // Mark session inactive before emitting teardown & handing the
+            // Mark session Suspended before emitting teardown & handing the
             // terminal back to the shell so a termination signal delivered while
             // suspended does not scribble teardown escapes or restore termios
-            // over the foreground shell.
-            let was_active = TTY_SESSION_LIFECYCLE.try_suspend();
+            // over the foreground shell. If the session is no longer Active
+            // (already torn down by signal/panic), do not re-emit teardown.
+            if !TTY_SESSION_LIFECYCLE.try_suspend() {
+                return Ok(false);
+            }
             let mut stdout = io::stdout();
             let mouse_disable_seq =
                 mouse_disable_sequence_for_capabilities(self.events.capabilities);
@@ -1710,20 +1723,20 @@ mod unix_impl {
             )
             .and_then(|()| stdout.flush())
             {
-                if was_active {
-                    let _ = TTY_SESSION_LIFECYCLE.try_resume();
-                }
+                let _ = TTY_SESSION_LIFECYCLE.try_resume();
                 return Err(err);
             }
             if session.features.kitty_keyboard {
                 let _ = KittyPopLatch::try_claim();
             }
-            // Recorded before termios, so a failure below still leaves `resume`
-            // (or `drop`) with an accurate picture of what is switched off.
-            self.suspended = Some(session);
+            // Escape teardown succeeded, so these modes are now off.
             self.alt_screen_active = false;
             self.events.apply_feature_state(BackendFeatures::default());
-            raw_mode.restore_original()?;
+            if let Err(err) = raw_mode.restore_original() {
+                let _ = TTY_SESSION_LIFECYCLE.try_resume();
+                return Err(err);
+            }
+            self.suspended = Some(session);
             Ok(true)
         }
 
@@ -1738,14 +1751,22 @@ mod unix_impl {
             let Some(raw_mode) = self.raw_mode.as_ref() else {
                 return Ok(());
             };
-            raw_mode.reenter_raw()?;
-            self.suspended = None;
             let _output_guard = terminal_output_lock();
+            // Transition Suspended -> Active atomically under the output lock
+            // BEFORE re-entering raw mode so a termination signal cannot miss
+            // restoring raw mode or resurrect a `TornDown` session.
+            if !TTY_SESSION_LIFECYCLE.try_resume() {
+                return Err(io::Error::other(
+                    "cannot resume TTY session: lifecycle is not suspended",
+                ));
+            }
+            if let Err(err) = raw_mode.reenter_raw() {
+                let _ = TTY_SESSION_LIFECYCLE.try_suspend();
+                return Err(err);
+            }
+            self.suspended = None;
             if !session.features.kitty_keyboard {
                 let _ = KittyPopLatch::try_claim();
-            }
-            if !TTY_SESSION_LIFECYCLE.try_resume() {
-                TTY_SESSION_LIFECYCLE.mark_active();
             }
             let mut stdout = io::stdout();
             let restore: io::Result<()> = (|| {
@@ -1806,11 +1827,24 @@ mod unix_impl {
             // Only run cleanup if we have an active session.
             #[cfg(unix)]
             if self.raw_mode.is_some() {
-                if self.suspended.is_some() || !TTY_SESSION_LIFECYCLE.try_claim_teardown() {
-                    // Suspended (foreground shell owns termios and output) or
-                    // already torn down by signal/panic handler: emit 0 bytes
-                    // and leave `RawModeGuard` disarmed so `tcsetattr` is NOT
-                    // called over the foreground shell.
+                if self.suspended.is_some() {
+                    // Suspended (foreground shell owns termios and output):
+                    // `RawModeGuard` was already disarmed by `restore_original`,
+                    // so emit 0 bytes and release lifecycle back to Inactive.
+                    TTY_SESSION_LIFECYCLE.release_to_inactive();
+                    return;
+                }
+                if !TTY_SESSION_LIFECYCLE.try_claim_teardown() {
+                    // Already claimed by signal/panic handler: wait for its
+                    // `terminal_output_lock()` critical section (flush +
+                    // `restore_raw_mode_snapshot()`) to finish, then disarm
+                    // `RawModeGuard` so `tcsetattr` is NOT called a second time
+                    // or mid-flush, before releasing lifecycle state.
+                    let _output_guard = terminal_output_lock();
+                    if let Some(raw_mode) = self.raw_mode.as_ref() {
+                        raw_mode.disarm();
+                    }
+                    self.raw_mode = None;
                     TTY_SESSION_LIFECYCLE.release_to_inactive();
                     return;
                 }
