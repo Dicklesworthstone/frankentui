@@ -229,20 +229,37 @@ impl NumberFormatter {
             raw_digits
         };
 
+        let use_arab = self.config.numbering_system == NumberingSystem::Arab;
+        let use_arab_native = use_arab && self.config.native_separators;
+        let group_sep = if use_arab_native {
+            "٬"
+        } else {
+            self.symbols.group_sep
+        };
+        let decimal_sep = if use_arab_native {
+            "٫"
+        } else {
+            self.symbols.decimal_sep
+        };
+        let percent_sign = if use_arab_native {
+            "٪"
+        } else {
+            self.symbols.percent_sign
+        };
+
         let mut grouped = if self.config.use_grouping {
-            group_digits(
-                &padded_digits,
-                self.symbols.group_sep,
-                self.symbols.group_size,
-            )
+            group_digits(&padded_digits, group_sep, self.symbols.group_size)
         } else {
             padded_digits
         };
         // Every style, as in `format_float`: only Decimal padded, so a
         // two-digit currency format printed `5` as `$5` here and `$5.00` there.
         if self.config.min_fraction_digits > 0 {
-            grouped.push_str(self.symbols.decimal_sep);
+            grouped.push_str(decimal_sep);
             grouped.extend(std::iter::repeat_n('0', self.config.min_fraction_digits));
+        }
+        if use_arab {
+            grouped = convert_to_arab_digits(&grouped);
         }
 
         let mut out = String::with_capacity(grouped.len() + 8);
@@ -256,17 +273,17 @@ impl NumberFormatter {
             }
             NumberStyle::Percent => match self.symbols.percent_placement {
                 PercentPlacement::Prefix => {
-                    out.push_str(self.symbols.percent_sign);
+                    out.push_str(percent_sign);
                     out.push_str(&grouped);
                 }
                 PercentPlacement::Suffix => {
                     out.push_str(&grouped);
-                    out.push_str(self.symbols.percent_sign);
+                    out.push_str(percent_sign);
                 }
                 PercentPlacement::SuffixWithSpace => {
                     out.push_str(&grouped);
                     out.push(' ');
-                    out.push_str(self.symbols.percent_sign);
+                    out.push_str(percent_sign);
                 }
             },
             NumberStyle::Currency { code, symbol } => {
@@ -274,11 +291,7 @@ impl NumberFormatter {
             }
         }
 
-        if self.config.numbering_system == NumberingSystem::Arab {
-            convert_to_arab_digits(&out, self.config.native_separators)
-        } else {
-            out
-        }
+        out
     }
 
     /// Format a floating-point value according to the locale's conventions.
@@ -334,8 +347,26 @@ impl NumberFormatter {
             int_str
         };
 
+        let use_arab = self.config.numbering_system == NumberingSystem::Arab;
+        let use_arab_native = use_arab && self.config.native_separators;
+        let group_sep = if use_arab_native {
+            "٬"
+        } else {
+            self.symbols.group_sep
+        };
+        let decimal_sep = if use_arab_native {
+            "٫"
+        } else {
+            self.symbols.decimal_sep
+        };
+        let percent_sign = if use_arab_native {
+            "٪"
+        } else {
+            self.symbols.percent_sign
+        };
+
         let grouped_int = if self.config.use_grouping {
-            group_digits(&padded_int, self.symbols.group_sep, self.symbols.group_size)
+            group_digits(&padded_int, group_sep, self.symbols.group_size)
         } else {
             padded_int
         };
@@ -343,8 +374,11 @@ impl NumberFormatter {
         let mut num_str = String::with_capacity(grouped_int.len() + frac_str.len() + 4);
         num_str.push_str(&grouped_int);
         if !frac_str.is_empty() {
-            num_str.push_str(self.symbols.decimal_sep);
+            num_str.push_str(decimal_sep);
             num_str.push_str(&frac_str);
+        }
+        if use_arab {
+            num_str = convert_to_arab_digits(&num_str);
         }
 
         let mut out = String::with_capacity(num_str.len() + 8);
@@ -358,17 +392,17 @@ impl NumberFormatter {
             }
             NumberStyle::Percent => match self.symbols.percent_placement {
                 PercentPlacement::Prefix => {
-                    out.push_str(self.symbols.percent_sign);
+                    out.push_str(percent_sign);
                     out.push_str(&num_str);
                 }
                 PercentPlacement::Suffix => {
                     out.push_str(&num_str);
-                    out.push_str(self.symbols.percent_sign);
+                    out.push_str(percent_sign);
                 }
                 PercentPlacement::SuffixWithSpace => {
                     out.push_str(&num_str);
                     out.push(' ');
-                    out.push_str(self.symbols.percent_sign);
+                    out.push_str(percent_sign);
                 }
             },
             NumberStyle::Currency { code, symbol } => {
@@ -376,11 +410,7 @@ impl NumberFormatter {
             }
         }
 
-        if self.config.numbering_system == NumberingSystem::Arab {
-            Ok(convert_to_arab_digits(&out, self.config.native_separators))
-        } else {
-            Ok(out)
-        }
+        Ok(out)
     }
 
     /// Append `number` marked as the currency the style names.
@@ -574,8 +604,12 @@ fn round_float_parts(
     (int_str, frac_str)
 }
 
-/// Convert ASCII digits in a string to Eastern Arabic numerals.
-fn convert_to_arab_digits(s: &str, native_separators: bool) -> String {
+/// Convert ASCII digits in a numeric string to Eastern Arabic numerals.
+///
+/// Separators and currency markers are chosen before calling this helper so
+/// currency abbreviations (e.g. `ر.س`) and locale-specific punctuation are
+/// never corrupted or swapped.
+fn convert_to_arab_digits(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             '0' => '٠',
@@ -588,9 +622,6 @@ fn convert_to_arab_digits(s: &str, native_separators: bool) -> String {
             '7' => '٧',
             '8' => '٨',
             '9' => '٩',
-            '.' if native_separators => '٫',
-            ',' if native_separators => '٬',
-            '%' if native_separators => '٪',
             _ => c,
         })
         .collect()

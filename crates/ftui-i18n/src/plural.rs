@@ -134,14 +134,17 @@ impl PluralRule {
         let primary = lang.split(['-', '_']).next().unwrap_or(lang);
 
         match primary.to_ascii_lowercase().as_str() {
-            "en" | "de" | "nl" | "sv" | "da" | "no" | "nb" | "nn" | "it" | "el" | "hu" | "fi"
+            "en" | "de" | "nl" | "sv" | "da" | "no" | "nb" | "nn" | "el" | "hu" | "fi"
             | "et" | "he" | "tr" | "bg" => Self::English,
-            "es" => Self::Spanish,
-            // `pt` belongs here, not with `en`: CLDR gives Portuguese
-            // `one: i = 0..1`, the same integer behaviour as `fr`, `hi` and
-            // `bn`. Under the English rule a Portuguese zero selected `other`,
-            // so a catalog's `one` form was skipped for count 0.
-            "fr" | "pt" | "hi" | "bn" => Self::French,
+            // CLDR 45: Spanish and Italian share `one` (n == 1), `many` (exact
+            // multiples of 1_000_000), and `other`.
+            "es" | "it" => Self::Spanish,
+            // CLDR 45: French and Portuguese share `one` (n <= 1), `many` (exact
+            // non-zero multiples of 1_000_000), and `other`.
+            "fr" | "pt" => Self::French,
+            // CLDR 45: Hindi and Bengali have `one` (n <= 1) and `other` only
+            // (no `many` category for millions).
+            "hi" | "bn" => Self::Custom(zero_one_rule),
             "ru" | "uk" | "hr" | "sr" | "bs" => Self::Russian,
             "pl" => Self::Polish,
             "ar" => Self::Arabic,
@@ -170,6 +173,14 @@ impl fmt::Debug for PluralRule {
 
 fn english_rule(n: u64) -> PluralCategory {
     if n == 1 {
+        PluralCategory::One
+    } else {
+        PluralCategory::Other
+    }
+}
+
+fn zero_one_rule(n: i64) -> PluralCategory {
+    if n.unsigned_abs() <= 1 {
         PluralCategory::One
     } else {
         PluralCategory::Other

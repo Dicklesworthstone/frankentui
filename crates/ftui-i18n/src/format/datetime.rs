@@ -306,11 +306,10 @@ impl DateTimeFormatter {
         let dow_idx = date.day_of_week() as usize;
         let day_full = self.symbols.days_full[dow_idx];
 
-        let mut parts = self.locale_tag.split(['-', '_']);
-        let base_tag = parts.next().unwrap_or("en");
-        let region_tag = parts.next();
+        let (base_tag, region_tag) = super::data::parse_bcp47_base_region(&self.locale_tag)
+            .unwrap_or_else(|| ("en".to_string(), None));
 
-        match (base_tag, region_tag) {
+        match (base_tag.as_str(), region_tag.as_deref()) {
             ("en", Some("GB")) => match style {
                 DateFormatStyle::Short => {
                     format!("{:02}/{:02}/{:04}", date.day(), date.month(), date.year())

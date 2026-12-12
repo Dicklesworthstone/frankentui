@@ -587,13 +587,10 @@ const DATA_FR_CA: LocaleData = LocaleData {
     date: DATA_FR.date,
 };
 
-/// Lookup formatting data for a given locale tag.
-///
-/// Matches exact BCP-47 language-region tags (e.g. `en-GB`, `es-MX`, `fr-CA`)
-/// before falling back to base language (e.g. `en`, `es`, `fr`).
-/// Returns `None` if the locale is not supported in the pinned data matrix.
+/// Parse canonical `(base_language_lower, optional_region_upper)` from a BCP-47
+/// locale tag, stopping before extension or private-use singletons (`-u-`, `-t-`, `-x-`).
 #[must_use]
-pub fn lookup_locale_data(locale_tag: &str) -> Option<&'static LocaleData> {
+pub(crate) fn parse_bcp47_base_region(locale_tag: &str) -> Option<(String, Option<String>)> {
     let trimmed = locale_tag.trim();
     if trimmed.is_empty() {
         return None;
@@ -602,8 +599,20 @@ pub fn lookup_locale_data(locale_tag: &str) -> Option<&'static LocaleData> {
     let mut parts = trimmed.split(['-', '_']);
     let base = parts.next()?.to_ascii_lowercase();
     let region = parts
+        .take_while(|seg| seg.len() > 1)
         .find(|seg| seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_alphabetic()))
         .map(str::to_ascii_uppercase);
+    Some((base, region))
+}
+
+/// Lookup formatting data for a given locale tag.
+///
+/// Matches exact BCP-47 language-region tags (e.g. `en-GB`, `es-MX`, `fr-CA`)
+/// before falling back to base language (e.g. `en`, `es`, `fr`).
+/// Returns `None` if the locale is not supported in the pinned data matrix.
+#[must_use]
+pub fn lookup_locale_data(locale_tag: &str) -> Option<&'static LocaleData> {
+    let (base, region) = parse_bcp47_base_region(locale_tag)?;
 
     match (base.as_str(), region.as_deref()) {
         ("en", Some("GB")) => Some(&DATA_EN_GB),

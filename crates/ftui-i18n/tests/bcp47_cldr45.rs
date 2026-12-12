@@ -186,7 +186,90 @@ fn cldr45_spanish_and_french_many_plural_rule() {
     assert_eq!(fr.categorize(0), PluralCategory::One);
     assert_eq!(fr.categorize(1), PluralCategory::One);
 
+    // CLDR 45: Italian shares Spanish's `Many` rule for exact millions, while
+    // Hindi and Bengali have `one` (n <= 1) and `other` only (no `many`).
+    let it = PluralRule::for_locale("it");
+    assert_eq!(it.categorize(1), PluralCategory::One);
+    assert_eq!(it.categorize(1_000_000), PluralCategory::Many);
+    assert_eq!(it.categorize(1_000_001), PluralCategory::Other);
+
+    for tag in ["hi", "bn"] {
+        let rule = PluralRule::for_locale(tag);
+        assert_eq!(rule.categorize(0), PluralCategory::One);
+        assert_eq!(rule.categorize(1), PluralCategory::One);
+        assert_eq!(
+            rule.categorize(1_000_000),
+            PluralCategory::Other,
+            "{tag} has no CLDR `many` category"
+        );
+    }
+
     eprintln!(
-        "{{\"scenario\":\"cldr45_many_plurals\",\"seed\":0,\"mutations_verified\":8,\"pass\":true}}"
+        "{{\"scenario\":\"cldr45_many_plurals\",\"seed\":0,\"mutations_verified\":14,\"pass\":true}}"
+    );
+}
+
+#[test]
+fn arab_native_separators_preserve_currency_symbol_and_non_english_order() {
+    // Arabic currency symbol `ر.س` must keep its literal ASCII dot, never `ر٫س`.
+    let ar_cur = NumberFormatter::with_config(
+        "ar",
+        NumberFormat::new()
+            .style(NumberStyle::Currency {
+                code: Some("SAR"),
+                symbol: None,
+            })
+            .numbering_system(NumberingSystem::Arab)
+            .native_separators(true)
+            .fraction_digits(2, 2),
+    )
+    .expect("ar currency");
+    let formatted_ar = ar_cur.format_float(1234.56).expect("format ar currency");
+    assert!(
+        formatted_ar.contains("ر.س") && !formatted_ar.contains("ر٫س"),
+        "Arabic native_separators must not corrupt currency symbol `ر.س`: {formatted_ar}"
+    );
+    assert!(
+        formatted_ar.contains("١٬٢٣٤٫٥٦"),
+        "Arabic native_separators must format digits & numeric separators: {formatted_ar}"
+    );
+
+    // Non-English locale (`de` uses `.` grouping, `,` decimal): native_separators
+    // must NOT swap decimal and thousands separators!
+    let de_arab = NumberFormatter::with_config(
+        "de",
+        NumberFormat::new()
+            .numbering_system(NumberingSystem::Arab)
+            .native_separators(true)
+            .fraction_digits(2, 2),
+    )
+    .expect("de arab");
+    let formatted_de = de_arab.format_float(1234.56).expect("format de arab");
+    assert_eq!(
+        formatted_de, "١٬٢٣٤٫٥٦",
+        "native_separators must never swap grouping and decimal in comma-decimal locales"
+    );
+}
+
+#[test]
+fn bcp47_lookup_stops_before_extension_and_private_use_singletons() {
+    use ftui_i18n::lookup_locale_data;
+
+    // `-u-ca-gregory` has extension key `ca` (calendar), NOT region `CA` (Canada)!
+    assert_eq!(lookup_locale_data("fr-u-ca-gregory").unwrap().tag, "fr");
+    assert_eq!(
+        lookup_locale_data("fr-Latn-u-ca-iso8601").unwrap().tag,
+        "fr"
+    );
+    assert_eq!(lookup_locale_data("en-x-gb").unwrap().tag, "en");
+    assert_eq!(lookup_locale_data("es-x-mx").unwrap().tag, "es");
+    // Real region BEFORE extension still resolves properly:
+    assert_eq!(
+        lookup_locale_data("fr-CA-u-ca-gregory").unwrap().tag,
+        "fr-CA"
+    );
+    assert_eq!(
+        lookup_locale_data("en-Latn-GB-u-hc-h23").unwrap().tag,
+        "en-GB"
     );
 }
