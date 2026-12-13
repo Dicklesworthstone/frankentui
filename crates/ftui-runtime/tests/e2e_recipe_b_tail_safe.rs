@@ -394,23 +394,42 @@ fn e_process_crosses_threshold_during_drift() {
     let mut ctrl = RecipeBController::new();
 
     phase_steady(&mut ctrl);
+    let steady_end_wealth = ctrl.events.last().unwrap().e_process_value;
+
     phase_drift(&mut ctrl);
+    let gradual_drift_max = ctrl
+        .events
+        .iter()
+        .filter(|e| e.phase == "drift")
+        .map(|e| e.e_process_value)
+        .fold(0.0_f64, f64::max);
+
+    // During the gradual 8ms -> 18ms ramp, the Gaussian e-process starts from
+    // its steady-state under-budget floor and must grow once frames cross 16ms.
+    assert!(
+        gradual_drift_max > steady_end_wealth,
+        "e-process wealth should rise above steady-state floor during gradual drift \
+         (steady_end={steady_end_wealth:.4e}, gradual_max={gradual_drift_max:.4e})"
+    );
+
+    // Continuing drift past 18ms -> 22ms drives the production BudgetController
+    // e-process all the way across its 1/alpha (= 20.0) degradation threshold.
+    for i in 0..25 {
+        let frame_time = 18.0 + (i as f64 / 25.0) * 4.0;
+        ctrl.tick(frame_time, "drift");
+    }
 
     let drift_events: Vec<_> = ctrl.events.iter().filter(|e| e.phase == "drift").collect();
-
-    // As frame times exceed the 16ms budget during drift, the e-process
-    // should accumulate evidence. At least some e-process crossing should occur.
     let max_wealth = drift_events
         .iter()
         .map(|e| e.e_process_value)
         .fold(0.0_f64, f64::max);
+    let crossed = drift_events.iter().any(|e| e.e_process_crossed);
 
-    // E-process may not cross threshold if drift is gradual, but wealth should
-    // increase substantially from baseline (1.0).
     assert!(
-        max_wealth > 1.0,
-        "e-process wealth should increase during drift phase (max: {:.4})",
-        max_wealth
+        max_wealth > 1.0 / ctrl.budget_eprocess_alpha && crossed,
+        "production BudgetController e-process should cross 1/alpha during sustained drift \
+         (max={max_wealth:.4}, crossed={crossed})"
     );
 }
 
@@ -690,6 +709,27 @@ fn degradation_cascade_triggers_during_sustained_drift() {
     assert_ne!(
         last_overload.degradation_level, "Full",
         "should not be at Full quality after sustained overload"
+    );
+
+    // Subsequent sustained under-budget frames should recover back to Full
+    for _ in 0..50 {
+        ctrl.tick(10.0, "recovery");
+    }
+    let recovery_events: Vec<_> = ctrl
+        .events
+        .iter()
+        .filter(|e| e.phase == "recovery")
+        .collect();
+    assert!(
+        recovery_events
+            .iter()
+            .any(|e| e.cascade_decision == "recover"),
+        "budget controller should emit recover after overload clears"
+    );
+    assert_eq!(
+        recovery_events.last().unwrap().degradation_level,
+        "Full",
+        "budget controller should return to Full quality after sustained recovery"
     );
 }
 
