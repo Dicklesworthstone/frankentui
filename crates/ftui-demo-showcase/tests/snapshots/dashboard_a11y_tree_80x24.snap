@@ -1,5 +1,6 @@
 Label "FRANKENTUI DASHBOARD" [] @0,0 20x1
 Group "Plasma" [] @0,1 20x13
+Label "Plasma visual preview" [] @1,2 18x11
 Group "Charts · Pulse" [] @20,1 32x13
 Label "g:cycle · sparklines + mini bars · CPU  46% · MEM  41% · EPS 1150" [] @21,2 30x1
 Label "Sparkline" [] @25,3 22x1
