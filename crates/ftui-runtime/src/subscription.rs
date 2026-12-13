@@ -1065,11 +1065,14 @@ mod tests {
 
         event_tx.send(TestMsg::Value(1)).unwrap();
         event_tx.send(TestMsg::Value(2)).unwrap();
-        thread::sleep(Duration::from_millis(10));
+        let timeout = Duration::from_secs(2) * ftui_core::cx::test_time_scale();
+        let mut msgs = vec![
+            rx.recv_timeout(timeout).unwrap(),
+            rx.recv_timeout(timeout).unwrap(),
+        ];
         trigger.stop();
         handle.join().unwrap();
-
-        let msgs: Vec<_> = rx.try_iter().collect();
+        msgs.extend(rx.try_iter());
         assert_eq!(msgs, vec![TestMsg::Value(1), TestMsg::Value(2)]);
     }
 
@@ -1083,12 +1086,15 @@ mod tests {
             sub.run(SubscriptionSender::new(tx, signal.clone()), signal);
         });
 
-        // Wait for a few ticks
-        thread::sleep(Duration::from_millis(50));
+        let timeout = Duration::from_secs(2) * ftui_core::cx::test_time_scale();
+        let first = rx
+            .recv_timeout(timeout)
+            .expect("Should have received at least one tick");
         trigger.stop();
         handle.join().unwrap();
 
-        let msgs: Vec<_> = rx.try_iter().collect();
+        let mut msgs = vec![first];
+        msgs.extend(rx.try_iter());
         assert!(!msgs.is_empty(), "Should have received at least one tick");
         assert!(msgs.iter().all(|m| *m == TestMsg::Tick));
     }
@@ -1222,7 +1228,7 @@ mod tests {
         min_count: usize,
         timeout: Duration,
     ) -> Vec<M> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + timeout * ftui_core::cx::test_time_scale();
         let mut collected = Vec::new();
         while collected.len() < min_count && Instant::now() < deadline {
             collected.extend(mgr.drain_messages());

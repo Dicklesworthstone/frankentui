@@ -2698,22 +2698,27 @@ mod tests {
         let handle = thread::spawn(move || {
             sub.run(SubscriptionSender::new(sender, stop.clone()), stop);
         });
-        let ProcessEvent::Stdout(ready) = receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+        let scale = ftui_core::cx::test_time_scale();
+        let ProcessEvent::Stdout(ready) = receiver
+            .recv_timeout(Duration::from_secs(5) * scale)
+            .unwrap()
         else {
             panic!("missing actual child readiness");
         };
         let pid: u32 = ready.strip_prefix("READY ").unwrap().parse().unwrap();
         assert_eq!(
             observed_receiver
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(5) * scale)
                 .unwrap(),
             ProcessEvent::Stdout("out:256".to_owned())
         );
         // The only stdout reader reached conversion of line 257 after putting
         // exactly 256 lines into the undrained channel. The child never reads
-        // stdin; a maximum-sized write plus LF cannot finish in its pipe.
+        // stdin; a maximum-sized write plus LF cannot finish in its pipe,
+        // though pipes larger than 64 KiB can absorb multiple lines before
+        // blocking the writer thread.
         let mut input_full = false;
-        for _ in 0..PROCESS_INPUT_CAPACITY + 2 {
+        for _ in 0..PROCESS_INPUT_CAPACITY + 32 {
             match input.try_send_line(payload.clone()) {
                 Ok(()) => {}
                 Err(ProcessInputError::Full(line)) => {
@@ -2729,11 +2734,11 @@ mod tests {
         control.request_interrupt().unwrap();
         assert_eq!(
             observed_receiver
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(2) * scale)
                 .unwrap(),
             ProcessEvent::Stderr("INT-ACK".to_owned())
         );
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(2) * scale;
         while control.status().interrupt == ProcessInterruptStatus::Pending
             && Instant::now() < deadline
         {
@@ -2742,7 +2747,7 @@ mod tests {
         assert_eq!(control.status().interrupt, ProcessInterruptStatus::Sent);
         // This is a distinct request after the first handler acknowledgment.
         control.request_interrupt().unwrap();
-        let terminal = observed_receiver.recv_timeout(Duration::from_secs(2));
+        let terminal = observed_receiver.recv_timeout(Duration::from_secs(2) * scale);
         let status_before_drain = control.status();
         let elapsed_before_drain = requested_at.elapsed();
         let reaped_before_drain = std::fs::metadata(format!("/proc/{pid}"))
@@ -3063,7 +3068,10 @@ mod tests {
         let (stop, trigger) = StopSignal::new();
         let handle =
             thread::spawn(move || sub.run(SubscriptionSender::new(sender, stop.clone()), stop));
-        let ProcessEvent::Stdout(pid) = receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+        let scale = ftui_core::cx::test_time_scale();
+        let ProcessEvent::Stdout(pid) = receiver
+            .recv_timeout(Duration::from_secs(5) * scale)
+            .unwrap()
         else {
             panic!("missing live child PID")
         };
@@ -3071,7 +3079,10 @@ mod tests {
         let payload = "x".repeat(MAX_PROCESS_LINE_BYTES);
         let started = Instant::now();
         let mut full = false;
-        for _ in 0..PROCESS_INPUT_CAPACITY + 2 {
+        // A pipe larger than 64 KiB (e.g., 16x64K pages or active worker drain
+        // during scheduling) can absorb multiple lines before the writer blocks
+        // and the bounded input queue reaches Full.
+        for _ in 0..PROCESS_INPUT_CAPACITY + 32 {
             match input.try_send_line(payload.clone()) {
                 Ok(()) => {}
                 Err(ProcessInputError::Full(unsent)) => {
@@ -3110,7 +3121,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn await_pipe_wait(task: &std::path::Path) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(3) * ftui_core::cx::test_time_scale();
         loop {
             let state = std::fs::read_to_string(task.join("wchan")).unwrap();
             // Observe an actual kernel pipe/readiness wait before cancellation.
