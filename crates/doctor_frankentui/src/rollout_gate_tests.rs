@@ -38,10 +38,10 @@
 //! `rubric_id`, `signal_vector_hash`, `decision_output`, `violated_rule`, and a
 //! `replay_cmd` (AC3).
 //!
-//! Like the [`crate::tier_escalator_tests`] and [`crate::portfolio_governance_tests`]
-//! precedents, this is a `pub mod` compiled into the lib; all `proptest` usage is
-//! confined to the `#[cfg(test)]` block so the dev-only dependency never leaks into
-//! the library build. The diagnostic is **float-free** (every ratio is a
+//! Like the `tier_escalator_tests` and `portfolio_governance_tests`
+//! precedents, this module keeps all `proptest` usage confined to the
+//! `#[cfg(test)]` block so the dev-only dependency never leaks into the
+//! library build. The diagnostic is **float-free** (every ratio is a
 //! fixed-decimal string via `fmt6`), so it derives [`Eq`] and the report replays
 //! byte-identically.
 

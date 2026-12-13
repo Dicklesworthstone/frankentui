@@ -1012,7 +1012,7 @@ impl Buffer {
     ///
     /// When `preserve_style` is `true`, existing cell `fg`, `bg`, and `attrs`
     /// inside the cleared region are preserved and content is set to
-    /// [`CellContent::EMPTY`]. When `false`, each cleared cell is reset to a
+    /// [`crate::cell::CellContent::EMPTY`]. When `false`, each cleared cell is reset to a
     /// space `' '` while preserving only its existing `bg` (for backdrop-tinted
     /// overlays such as dialogs).
     ///
