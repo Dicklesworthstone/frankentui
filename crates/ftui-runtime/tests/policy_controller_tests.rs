@@ -607,6 +607,17 @@ fn default_cascade_config_matches_hardcoded() {
 }
 
 #[test]
+fn default_budget_controller_config_matches_hardcoded() {
+    use ftui_render::budget::BudgetControllerConfig;
+
+    let policy = PolicyConfig::default();
+    let from_policy = policy.to_budget_controller_config();
+    let hardcoded = BudgetControllerConfig::default();
+
+    assert_eq!(from_policy, hardcoded);
+}
+
+#[test]
 fn default_evidence_sink_config_matches_hardcoded() {
     use ftui_runtime::evidence_sink::EvidenceSinkConfig;
 

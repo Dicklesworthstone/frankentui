@@ -29,6 +29,8 @@
 //! in each decision component, so `PolicyConfig::default()` produces the same
 //! behavior as the existing code.
 
+use std::time::Duration;
+
 #[cfg(feature = "policy-config")]
 use std::path::Path;
 
@@ -42,7 +44,7 @@ use crate::degradation_cascade::CascadeConfig;
 use crate::eprocess_throttle::ThrottleConfig;
 use crate::evidence_sink::{EvidenceSinkConfig, EvidenceSinkDestination};
 use crate::voi_sampling::VoiConfig;
-use ftui_render::budget::{DegradationLevel, EProcessConfig, PidGains};
+use ftui_render::budget::{BudgetControllerConfig, DegradationLevel, EProcessConfig, PidGains};
 
 #[cfg(feature = "policy-config")]
 const STANDALONE_POLICY_TOML: &str = "ftui-policy.toml";
@@ -420,6 +422,35 @@ impl PolicyConfig {
             max_degradation: self.cascade.max_degradation,
             min_trigger_level: self.cascade.min_trigger_level,
             degradation_floor: self.cascade.degradation_floor,
+        }
+    }
+
+    /// Build a production [`BudgetControllerConfig`] from this policy.
+    ///
+    /// Maps `pid`, `eprocess_budget`, `frame_guard.fallback_budget_us` (target
+    /// frame duration), and `cascade.degradation_floor` onto the unified
+    /// [`ftui_render::budget::BudgetController`] configuration.
+    #[must_use]
+    pub fn to_budget_controller_config(&self) -> BudgetControllerConfig {
+        let defaults = BudgetControllerConfig::default();
+        let target = if self.frame_guard.fallback_budget_us.is_finite()
+            && self.frame_guard.fallback_budget_us > 0.0
+        {
+            let micros = self
+                .frame_guard
+                .fallback_budget_us
+                .round()
+                .clamp(1.0, u64::MAX as f64) as u64;
+            Duration::from_micros(micros)
+        } else {
+            defaults.target
+        };
+        BudgetControllerConfig {
+            pid: self.to_pid_gains(),
+            eprocess: self.to_eprocess_budget_config(),
+            target,
+            degradation_floor: self.cascade.degradation_floor,
+            ..defaults
         }
     }
 
@@ -1022,6 +1053,12 @@ mod tests {
         assert_eq!(cascade.max_degradation, expected_cc.max_degradation);
         assert_eq!(cascade.min_trigger_level, expected_cc.min_trigger_level);
         assert_eq!(cascade.degradation_floor, expected_cc.degradation_floor);
+
+        // Production BudgetControllerConfig
+        assert_eq!(
+            policy.to_budget_controller_config(),
+            BudgetControllerConfig::default()
+        );
 
         // PID
         let pid = policy.to_pid_gains();

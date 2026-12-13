@@ -8,23 +8,11 @@
 //! JSONL structured logging for every decision point.
 
 use std::io::Write;
+use std::time::Duration;
 
-use ftui_runtime::conformal_predictor::{BucketKey, DiffBucket, ModeBucket};
-use ftui_runtime::degradation_cascade::DegradationCascade;
+use ftui_render::budget::BudgetController;
 use ftui_runtime::policy_config::PolicyConfig;
 use ftui_runtime::policy_registry::{PolicyRegistry, STANDARD_POLICY};
-
-// ── Constants ───────────────────────────────────────────────────────────────
-
-const BUDGET_US: f64 = 16_000.0;
-
-fn make_key() -> BucketKey {
-    BucketKey {
-        mode: ModeBucket::AltScreen,
-        diff: DiffBucket::Full,
-        size_bucket: 2,
-    }
-}
 
 // ── JSONL Event ─────────────────────────────────────────────────────────────
 
@@ -134,10 +122,10 @@ struct RecipeFController {
     stage: DeliveryStage,
     artifact: PolicyArtifact,
     fallback_active: bool,
-    /// Cascade for the loaded policy.
-    cascade_loaded: DegradationCascade,
-    /// Cascade for the baked-in policy (shadow).
-    cascade_baked_in: DegradationCascade,
+    /// Production budget controller for the loaded policy.
+    budget_loaded: BudgetController,
+    /// Production budget controller for the baked-in policy (shadow).
+    budget_baked_in: BudgetController,
 }
 
 impl RecipeFController {
@@ -149,9 +137,9 @@ impl RecipeFController {
             .register("loaded", artifact.config.clone())
             .expect("register loaded policy");
 
-        // Build cascade configs
-        let loaded_cascade_config = artifact.config.to_cascade_config();
-        let baked_in_cascade_config = PolicyConfig::default().to_cascade_config();
+        // Build production budget controller configs
+        let loaded_budget_config = artifact.config.to_budget_controller_config();
+        let baked_in_budget_config = PolicyConfig::default().to_budget_controller_config();
 
         Self {
             registry,
@@ -160,10 +148,8 @@ impl RecipeFController {
             stage: DeliveryStage::Shadow,
             artifact,
             fallback_active: false,
-            cascade_loaded: DegradationCascade::new(loaded_cascade_config)
-                .expect("valid loaded cascade config"),
-            cascade_baked_in: DegradationCascade::new(baked_in_cascade_config)
-                .expect("valid baked-in cascade config"),
+            budget_loaded: BudgetController::new(loaded_budget_config),
+            budget_baked_in: BudgetController::new(baked_in_budget_config),
         }
     }
 
@@ -178,8 +164,8 @@ impl RecipeFController {
 
     fn tick(&mut self, frame_time_ms: f64) {
         self.frame_id += 1;
-        let frame_time_us = frame_time_ms * 1000.0;
-        let key = make_key();
+        let frame_duration =
+            Duration::from_micros((frame_time_ms * 1000.0).round().max(0.0) as u64);
 
         // Check signature validity
         let sig_valid = self.artifact.verify_signature();
@@ -188,16 +174,12 @@ impl RecipeFController {
             let _ = self.registry.set_active(STANDARD_POLICY);
         }
 
-        // Feed observations to both cascades
-        self.cascade_loaded.post_render(frame_time_us, key);
-        self.cascade_baked_in.post_render(frame_time_us, key);
+        // Feed observations to both production budget controllers
+        let loaded_decision = self.budget_loaded.update(frame_duration);
+        let baked_in_decision = self.budget_baked_in.update(frame_duration);
 
-        // Get decisions from both
-        let loaded_result = self.cascade_loaded.pre_render(BUDGET_US, key);
-        let baked_in_result = self.cascade_baked_in.pre_render(BUDGET_US, key);
-
-        let loaded_action = loaded_result.decision.as_str().to_string();
-        let baked_in_action = baked_in_result.decision.as_str().to_string();
+        let loaded_action = loaded_decision.as_str().to_string();
+        let baked_in_action = baked_in_decision.as_str().to_string();
 
         let divergence = loaded_action != baked_in_action;
         let divergence_reason = if divergence {
@@ -221,7 +203,7 @@ impl RecipeFController {
             frame_id: self.frame_id,
             policy_source,
             delivery_stage: self.stage.as_str().to_string(),
-            decision_point: "cascade_decision",
+            decision_point: "budget_decision",
             loaded_action,
             baked_in_action,
             divergence,
@@ -497,31 +479,30 @@ fn default_policy_matches_baked_in_behavior() {
 
 #[test]
 fn loaded_policy_divergence_logged() {
-    // Create a policy with very different recovery threshold
+    // Create a policy with faster overload detection (shorter warmup + higher PID gain + higher alpha)
     let mut loaded = PolicyConfig::default();
-    loaded.cascade.recovery_threshold = 1; // Very fast recovery vs default 10
+    loaded.pid.kp = 1.2;
+    loaded.eprocess_budget.alpha = 0.2;
+    loaded.eprocess_budget.warmup_frames = 3;
 
     let artifact = PolicyArtifact::new(loaded, "v2.0.0-aggressive");
     let mut ctrl = RecipeFController::new(artifact);
 
     ctrl.set_stage(DeliveryStage::Shadow);
 
-    // Feed slow frames then fast frames to trigger recovery divergence
+    // Feed slow frames then fast frames so aggressive loaded policy degrades earlier than baked-in
     for _ in 0..25 {
-        ctrl.tick(20.0);
+        ctrl.tick(22.0);
     }
     for _ in 0..25 {
         ctrl.tick(8.0);
     }
 
-    // With threshold=1 vs threshold=10, loaded recovers faster → divergence
     let divergences = ctrl.events.iter().filter(|e| e.divergence).count();
-    // At least some divergences should occur during recovery phase
-    // (exact count depends on cascade internals)
-    // Divergence count is non-negative by definition.
-    // During recovery phase, loaded (threshold=1) may recover faster than
-    // baked-in (threshold=10), producing divergence events.
-    let _ = divergences; // used for verification only
+    assert!(
+        divergences > 0,
+        "aggressive loaded policy should diverge from baked-in defaults during overload/recovery"
+    );
 }
 
 #[test]

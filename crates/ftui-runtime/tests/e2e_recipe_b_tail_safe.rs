@@ -3,8 +3,9 @@
 
 //! E2E integration test for Recipe B: Tail-Safe Adaptive Controller.
 //!
-//! Validates the full composition of conformal frame guard, degradation cascade,
-//! BOCPD changepoint detection, and e-process sequential testing under a
+//! Validates the full composition of conformal frame guard, production
+//! [`BudgetController`] (PID + GRAPA e-process + degradation ladder),
+//! BOCPD changepoint detection, and SOS barrier evaluation under a
 //! four-phase scenario: steady → drift → fallback → recovery.
 //!
 //! Each frame emits structured JSONL evidence for auditing.
@@ -12,12 +13,12 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use ftui_render::budget::DegradationLevel;
+use ftui_render::budget::{
+    BudgetController, BudgetControllerConfig, BudgetDecision, DegradationLevel,
+};
 use ftui_runtime::bocpd::{BocpdConfig, BocpdDetector};
-use ftui_runtime::conformal_frame_guard::ConformalFrameGuardConfig;
+use ftui_runtime::conformal_frame_guard::{ConformalFrameGuard, ConformalFrameGuardConfig};
 use ftui_runtime::conformal_predictor::{BucketKey, ConformalConfig, DiffBucket, ModeBucket};
-use ftui_runtime::degradation_cascade::{CascadeConfig, CascadeDecision, DegradationCascade};
-use ftui_runtime::eprocess_throttle::{EProcessThrottle, ThrottleConfig};
 use ftui_runtime::sos_barrier;
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -132,9 +133,10 @@ impl CoverageTracker {
 // ── Unified Controller ──────────────────────────────────────────────────────
 
 struct RecipeBController {
-    cascade: DegradationCascade,
+    guard: ConformalFrameGuard,
+    budget: BudgetController,
+    budget_eprocess_alpha: f64,
     bocpd: BocpdDetector,
-    eprocess: EProcessThrottle,
     p99_tracker: P99Tracker,
     coverage: CoverageTracker,
     frame_id: u64,
@@ -146,22 +148,24 @@ struct RecipeBController {
 
 impl RecipeBController {
     fn new() -> Self {
-        let cascade_config = CascadeConfig {
-            guard: ConformalFrameGuardConfig {
-                conformal: ConformalConfig {
-                    alpha: 0.05,
-                    min_samples: 10,
-                    window_size: 128,
-                    q_default: 10_000.0,
-                },
-                time_series_window: 256,
-                nonconformity_window: 128,
-                ..Default::default()
+        let guard_config = ConformalFrameGuardConfig {
+            conformal: ConformalConfig {
+                alpha: 0.05,
+                min_samples: 10,
+                window_size: 128,
+                q_default: 10_000.0,
             },
-            recovery_threshold: 15,
+            time_series_window: 256,
+            nonconformity_window: 128,
+            ..Default::default()
+        };
+
+        let budget_config = BudgetControllerConfig {
+            target: Duration::from_millis(16),
             degradation_floor: DegradationLevel::SimpleBorders,
             ..Default::default()
         };
+        let budget_eprocess_alpha = budget_config.eprocess.alpha;
 
         let bocpd_config = BocpdConfig {
             mu_steady_ms: 200.0,
@@ -174,23 +178,13 @@ impl RecipeBController {
             ..Default::default()
         };
 
-        let throttle_config = ThrottleConfig {
-            mu_0: 0.05,
-            alpha: 0.05,
-            initial_lambda: 0.5,
-            grapa_eta: 0.01,
-            hard_deadline_ms: 30000, // 30s to avoid deadline resets during test
-            min_observations_between: 5,
-            rate_window_size: 50,
-            enable_logging: false,
-        };
-
         let now = Instant::now();
 
         Self {
-            cascade: DegradationCascade::new(cascade_config).expect("valid cascade config"),
+            guard: ConformalFrameGuard::new(guard_config).expect("valid frame guard config"),
+            budget: BudgetController::new(budget_config),
+            budget_eprocess_alpha,
             bocpd: BocpdDetector::new(bocpd_config),
-            eprocess: EProcessThrottle::new_at(throttle_config, now),
             p99_tracker: P99Tracker::new(200),
             coverage: CoverageTracker::new(),
             frame_id: 0,
@@ -204,13 +198,16 @@ impl RecipeBController {
     fn tick(&mut self, frame_time_ms: f64, phase: &'static str) {
         self.frame_id += 1;
         let frame_time_us = frame_time_ms * 1000.0;
+        let frame_duration = Duration::from_micros(frame_time_us.round().max(0.0) as u64);
         let key = make_key();
 
-        // 1. Feed observation to cascade (conformal guard)
-        self.cascade.post_render(frame_time_us, key);
+        // 1. Feed observation to conformal guard and get prediction
+        self.guard.observe(frame_time_us, key);
+        let pred = self.guard.predict_p99(BUDGET_US, key);
 
-        // 2. Pre-render prediction
-        let pre = self.cascade.pre_render(BUDGET_US, key);
+        // 2. Drive production BudgetController (PID + GRAPA e-process + degradation ladder)
+        let budget_decision = self.budget.update(frame_duration);
+        let current_level = self.budget.level();
 
         // 3. Track p99
         self.p99_tracker.push(frame_time_ms);
@@ -219,19 +216,11 @@ impl RecipeBController {
         // 4. Retrospective fit diagnostic: this point was already observed above.
         // Unavailable bounds contribute no observations and are serialized as null.
         // These synthetic adaptive scores do not prove statistical coverage.
-        let (interval_lower, interval_upper) = if let Some(pred) = self
-            .cascade
-            .last_evidence()
-            .and_then(|e| e.prediction.as_ref())
-        {
-            if let Some(upper) = pred.upper_us {
-                self.coverage.record(frame_time_us, upper);
-                // The point estimate is the start of the displayed residual interval,
-                // not a statistical lower bound.
-                (Some(pred.y_hat_us / 1000.0), Some(upper / 1000.0))
-            } else {
-                (None, None)
-            }
+        let (interval_lower, interval_upper) = if let Some(upper) = pred.upper_us {
+            self.coverage.record(frame_time_us, upper);
+            // The point estimate is the start of the displayed residual interval,
+            // not a statistical lower bound.
+            (Some(pred.y_hat_us / 1000.0), Some(upper / 1000.0))
         } else {
             (None, None)
         };
@@ -239,7 +228,7 @@ impl RecipeBController {
         // 5. BOCPD: simulate inter-arrival events at frame rate
         // Advance clock by frame_time_ms
         self.bocpd_interval_ms = frame_time_ms;
-        self.bocpd_clock += Duration::from_micros(frame_time_us as u64);
+        self.bocpd_clock += frame_duration;
         let _regime = self.bocpd.observe_event(self.bocpd_clock);
         let bocpd_changepoint_prob = self.bocpd.p_burst();
         let bocpd_run_length = self
@@ -250,30 +239,30 @@ impl RecipeBController {
             .map(|(i, &p)| i as f64 * p)
             .sum::<f64>();
 
-        // 6. E-process: match = frame exceeds budget
-        let matched = frame_time_ms > BUDGET_MS;
-        let decision = self.eprocess.observe_at(matched, self.bocpd_clock);
-        let e_process_crossed = decision.should_recompute;
+        // 6. E-process: read directly from production BudgetController
+        let e_process_value = self.budget.e_value();
+        let e_process_crossed = e_process_value > 1.0 / self.budget_eprocess_alpha;
 
         // 7. SOS barrier: budget_remaining = 1 - frame_time/budget, change_rate from p99 ratio
         let budget_remaining = (1.0 - frame_time_ms / BUDGET_MS).clamp(0.0, 1.0);
         let change_rate = (p99_ms / P99_CEILING_MS).clamp(0.0, 1.0);
         let barrier = sos_barrier::evaluate(budget_remaining, change_rate);
 
-        // 8. Safe mode: active when cascade is degraded OR barrier is unsafe
-        self.safe_mode_active = pre.level > DegradationLevel::Full || !barrier.is_safe;
+        // 8. Safe mode: active when controller is degraded OR barrier is unsafe
+        self.safe_mode_active = current_level > DegradationLevel::Full || !barrier.is_safe;
 
-        // 9. Expected loss action
-        let expected_loss_action = match pre.decision {
-            CascadeDecision::Degrade => "degrade",
-            CascadeDecision::Recover => "recover",
-            CascadeDecision::Hold => {
+        // 9. Expected loss action & decision string
+        let (expected_loss_action, cascade_decision) = match budget_decision {
+            BudgetDecision::Degrade => ("degrade", "degrade"),
+            BudgetDecision::Upgrade => ("recover", "recover"),
+            BudgetDecision::Hold => (
                 if self.safe_mode_active {
                     "hold_safe_mode"
                 } else {
                     "hold_normal"
-                }
-            }
+                },
+                "hold",
+            ),
         };
 
         // 10. p99 bounded check
@@ -286,7 +275,7 @@ impl RecipeBController {
             conformal_interval_lower: interval_lower,
             conformal_interval_upper: interval_upper,
             conformal_coverage: self.coverage.coverage(),
-            e_process_value: decision.wealth,
+            e_process_value,
             e_process_crossed,
             bocpd_run_length,
             bocpd_changepoint_prob,
@@ -297,8 +286,8 @@ impl RecipeBController {
             p99_bounded,
             sos_barrier_value: barrier.value,
             sos_barrier_safe: barrier.is_safe,
-            degradation_level: pre.level.as_str().to_string(),
-            cascade_decision: pre.decision.as_str().to_string(),
+            degradation_level: current_level.as_str().to_string(),
+            cascade_decision: cascade_decision.to_string(),
         });
     }
 
@@ -738,7 +727,7 @@ fn conformal_guard_calibrates_during_warmup() {
     }
 
     assert!(
-        !ctrl.cascade.guard().is_calibrated(),
+        !ctrl.guard.is_calibrated(),
         "15 observations cannot support a finite 95% conformal bound"
     );
     assert!(
@@ -749,14 +738,14 @@ fn conformal_guard_calibrates_during_warmup() {
             .is_none(),
         "unavailable bounds must stay absent from evidence"
     );
-    assert_eq!(ctrl.cascade.recovery_streak(), 0);
+    assert_eq!(ctrl.budget.level(), DegradationLevel::Full);
 
     for _ in 15..19 {
         ctrl.tick(10.0, "steady");
     }
 
     assert!(
-        ctrl.cascade.guard().is_calibrated(),
+        ctrl.guard.is_calibrated(),
         "19 observations support the finite rank for alpha=.05"
     );
     assert!(
