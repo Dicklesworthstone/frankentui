@@ -35,8 +35,7 @@ use std::fmt::Write as _;
 use std::io;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -291,6 +290,11 @@ impl A11yBridgeConfig {
     }
 
     /// Create a bridge configuration listening on a local Unix domain socket.
+    ///
+    /// The socket itself is chmodded to `0o600` (owner-only). To avoid a bind
+    /// permission race on shared filesystems such as `/tmp`, production callers
+    /// should place `socket_path` inside an owner-only `0o700` directory (for
+    /// example under `$XDG_RUNTIME_DIR`).
     #[cfg(unix)]
     #[must_use]
     pub fn unix_socket(app_name: impl Into<String>, socket_path: impl Into<PathBuf>) -> Self {
@@ -360,13 +364,33 @@ impl BoundedOutboundQueue {
 
 // ── Shared channel state (used by InProcess & UnixSocket bridge host) ──
 
+fn current_pid() -> u32 {
+    #[cfg(any(unix, windows))]
+    {
+        std::process::id()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedSnapshot {
+    frame_idx: u64,
+    tree: A11yTree,
+    order: Vec<u64>,
+    policy: ScreenReaderPolicy,
+    preferences: AccessibilityPreferences,
+}
+
 #[derive(Debug)]
 struct SharedBridgeInner {
     limits: A11yBridgeLimits,
     app_name: String,
     active_client: bool,
     closed: bool,
-    latest_snapshot: Option<String>,
+    latest_snapshot: Option<CachedSnapshot>,
     outbound: BoundedOutboundQueue,
     inbound: VecDeque<A11yInboundMessage>,
     stats: A11yBridgeStats,
@@ -387,6 +411,21 @@ impl SharedBridgeInner {
         }
     }
 
+    fn encode_clean_snapshot(&self, cached: &CachedSnapshot) -> String {
+        encode_tree_packet(
+            "tree_snapshot",
+            cached.frame_idx,
+            &cached.tree,
+            &cached.order,
+            None,
+            cached.policy,
+            &[],
+            0,
+            self.outbound.dropped,
+            cached.preferences,
+        )
+    }
+
     fn attach_client(&mut self) {
         if self.active_client {
             self.stats.clients_disconnected = self.stats.clients_disconnected.saturating_add(1);
@@ -394,11 +433,15 @@ impl SharedBridgeInner {
         self.active_client = true;
         self.stats.active_client = true;
         self.stats.clients_connected = self.stats.clients_connected.saturating_add(1);
-        // Fresh client starts cleanly with hello + latest full snapshot.
+        // Fresh client starts cleanly: discard stale outbound/inbound traffic
+        // from any previous session and emit hello + latest clean tree_snapshot
+        // (with empty transient announcements so one-shot speech is never replayed).
         self.outbound.clear();
-        let hello = encode_hello(&self.app_name, std::process::id(), &self.limits);
+        self.inbound.clear();
+        let hello = encode_hello(&self.app_name, current_pid(), &self.limits);
         self.outbound.push(hello, true);
-        if let Some(snapshot) = self.latest_snapshot.clone() {
+        if let Some(cached) = self.latest_snapshot.as_ref() {
+            let snapshot = self.encode_clean_snapshot(cached);
             self.outbound.push(snapshot, true);
         }
     }
@@ -409,6 +452,7 @@ impl SharedBridgeInner {
             self.stats.active_client = false;
             self.stats.clients_disconnected = self.stats.clients_disconnected.saturating_add(1);
             self.outbound.clear();
+            self.inbound.clear();
         }
     }
 
@@ -422,6 +466,16 @@ impl SharedBridgeInner {
     }
 
     fn admit_raw_line(&mut self, raw_line: &str) {
+        if raw_line.len() > self.limits.max_line_bytes.saturating_add(2) {
+            self.stats.inbound_rejected = self.stats.inbound_rejected.saturating_add(1);
+            let err_line = encode_action_error(
+                None,
+                A11yBridgeErrorCode::PayloadTooLarge,
+                "inbound line exceeded max_line_bytes",
+            );
+            self.push_outbound(err_line, true);
+            return;
+        }
         let trimmed = raw_line.trim_end_matches(['\r', '\n']);
         match parse_inbound_line(trimmed, &self.limits) {
             Ok(msg) => {
@@ -469,9 +523,23 @@ impl SharedBridgeState {
 }
 
 /// Host-side half of an in-process [`A11yBridgeEndpoint::InProcess`] channel.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct A11yBridgeChannel {
     state: Arc<SharedBridgeState>,
+}
+
+impl std::fmt::Debug for A11yBridgeChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("A11yBridgeChannel")
+            .field("limits", &guard.limits)
+            .field("stats", &guard.stats)
+            .finish()
+    }
 }
 
 impl A11yBridgeChannel {
@@ -494,7 +562,7 @@ impl A11yBridgeChannel {
         self.state
             .inner
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .limits
     }
 }
@@ -505,53 +573,95 @@ impl A11yBridgeChannel {
 /// backpressure, and disconnect/reconnect resync semantics as the Unix socket
 /// transport, while working deterministically on all targets (including Windows
 /// and WASM).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct A11yBridgeClientHandle {
     state: Arc<SharedBridgeState>,
+}
+
+impl std::fmt::Debug for A11yBridgeClientHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("A11yBridgeClientHandle")
+            .field("stats", &self.stats())
+            .finish()
+    }
 }
 
 impl A11yBridgeClientHandle {
     /// Attach (or reconnect) this client to the bridge, triggering an immediate
     /// `hello` + fresh `tree_snapshot` if the host has already rendered a frame.
     pub fn connect(&self) {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return;
+        let should_notify = {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                false
+            } else {
+                guard.attach_client();
+                true
+            }
+        };
+        if should_notify {
+            self.state.outbound_cv.notify_all();
         }
-        guard.attach_client();
-        self.state.outbound_cv.notify_all();
     }
 
     /// Simulate client disconnect; the TUI keeps running uninterrupted until a
     /// client reconnects via [`Self::connect`].
     pub fn disconnect(&self) {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.detach_client();
+        {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.detach_client();
+        }
         self.state.outbound_cv.notify_all();
     }
 
     /// Send a raw NDJSON line from the AT client to the runtime (validated by
     /// the same bounded parser as the Unix socket transport).
     pub fn send_raw_line(&self, line: &str) {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.active_client || guard.closed {
-            return;
+        let admitted = {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !guard.active_client || guard.closed {
+                false
+            } else {
+                guard.admit_raw_line(line);
+                true
+            }
+        };
+        if admitted {
+            self.state.outbound_cv.notify_all();
         }
-        guard.admit_raw_line(line);
-        self.state.outbound_cv.notify_all();
     }
 
     /// Pop the next outbound NDJSON packet if one is queued.
     #[must_use]
     pub fn try_recv_line(&self) -> Option<String> {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         guard.outbound.pop()
     }
 
     /// Drain all currently queued outbound NDJSON packets.
     #[must_use]
     pub fn drain_lines(&self) -> Vec<String> {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
         while let Some(line) = guard.outbound.pop() {
             out.push(line);
@@ -565,7 +675,7 @@ impl A11yBridgeClientHandle {
         self.state
             .inner
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .stats
             .clone()
     }
@@ -574,7 +684,6 @@ impl A11yBridgeClientHandle {
 /// Active runtime-side AT host-adapter bridge owned by `Program`.
 pub struct A11yBridgeHost {
     state: Arc<SharedBridgeState>,
-    stop: Arc<AtomicBool>,
     #[cfg(unix)]
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -589,9 +698,14 @@ impl std::fmt::Debug for A11yBridgeHost {
 
 impl A11yBridgeHost {
     /// Start an assistive-technology bridge host from `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if binding the Unix domain socket, setting owner-only
+    /// `0o600` permissions, configuring non-blocking mode, or spawning the
+    /// background bridge worker thread fails.
     pub fn start(config: A11yBridgeConfig) -> io::Result<Self> {
         let limits = config.limits.normalized();
-        let stop = Arc::new(AtomicBool::new(false));
         match config.endpoint {
             A11yBridgeEndpoint::InProcess(channel) => {
                 {
@@ -599,20 +713,17 @@ impl A11yBridgeHost {
                         .state
                         .inner
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                        .unwrap_or_else(PoisonError::into_inner);
                     guard.limits = limits;
                     guard.outbound.cap = limits.max_outbound_queue;
                     guard.app_name = config.app_name;
                     guard.closed = false;
-                    // Auto-attach the initial in-process client if not already connected.
-                    if !guard.active_client {
-                        guard.attach_client();
-                    }
+                    // Always initialize a clean session with the configured app_name and limits.
+                    guard.attach_client();
                 }
                 channel.state.outbound_cv.notify_all();
                 Ok(Self {
                     state: channel.state,
-                    stop,
                     #[cfg(unix)]
                     worker: None,
                 })
@@ -629,20 +740,18 @@ impl A11yBridgeHost {
 
                 let state = Arc::new(SharedBridgeState::new(limits));
                 {
-                    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.app_name = config.app_name;
                 }
                 let worker_state = Arc::clone(&state);
-                let worker_stop = Arc::clone(&stop);
                 let handle = std::thread::Builder::new()
                     .name("ftui-a11y-bridge".to_owned())
                     .spawn(move || {
-                        run_unix_bridge_worker(listener, worker_state, worker_stop);
+                        run_unix_bridge_worker(listener, worker_state);
                     })?;
 
                 Ok(Self {
                     state,
-                    stop,
                     worker: Some(handle),
                 })
             }
@@ -663,73 +772,194 @@ impl A11yBridgeHost {
         policy_dropped: usize,
         preferences: AccessibilityPreferences,
     ) {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
+        // Read minimal state under lock so expensive mirror/JSON formatting
+        // runs outside the mutex without stalling the Unix socket worker.
+        let (closed, active_client, is_first, projected_dropped) = {
+            let guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let will_evict =
+                guard.active_client && guard.outbound.items.len() >= guard.outbound.cap;
+            let dropped = if will_evict {
+                guard.outbound.dropped.saturating_add(1)
+            } else {
+                guard.outbound.dropped
+            };
+            (
+                guard.closed,
+                guard.active_client,
+                guard.latest_snapshot.is_none(),
+                dropped,
+            )
+        };
+        if closed {
             return;
         }
-        let bridge_dropped = guard.outbound.dropped;
-        let snapshot_line = encode_tree_packet(
-            "tree_snapshot",
-            frame_idx,
-            tree,
-            order,
-            None,
-            policy,
-            announcements,
-            policy_dropped,
-            bridge_dropped,
-            preferences,
-        );
-        let is_first = guard.latest_snapshot.is_none();
-        guard.latest_snapshot = Some(snapshot_line.clone());
-        guard.stats.frames_published = guard.stats.frames_published.saturating_add(1);
 
+        let live_kind = if is_first || diff.is_none() {
+            "tree_snapshot"
+        } else {
+            "tree_update"
+        };
+        let live_diff = if live_kind == "tree_snapshot" {
+            None
+        } else {
+            diff
+        };
+        let pre_encoded = if active_client {
+            Some(encode_tree_packet(
+                live_kind,
+                frame_idx,
+                tree,
+                order,
+                live_diff,
+                policy,
+                announcements,
+                policy_dropped,
+                projected_dropped,
+                preferences,
+            ))
+        } else {
+            None
+        };
+
+        let cached = CachedSnapshot {
+            frame_idx,
+            tree: tree.clone(),
+            order: order.to_vec(),
+            policy,
+            preferences,
+        };
         let has_assertive = announcements
             .iter()
             .any(|a| a.urgency == LiveRegion::Assertive);
-        if guard.active_client {
-            if is_first || diff.is_none() {
-                guard.push_outbound(snapshot_line, has_assertive);
-            } else {
-                let update_line = encode_tree_packet(
-                    "tree_update",
-                    frame_idx,
-                    tree,
-                    order,
-                    diff,
-                    policy,
-                    announcements,
-                    policy_dropped,
-                    bridge_dropped,
-                    preferences,
-                );
-                guard.push_outbound(update_line, has_assertive);
+
+        let notified = {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                return;
             }
+            guard.latest_snapshot = Some(cached);
+            guard.stats.frames_published = guard.stats.frames_published.saturating_add(1);
+            if guard.active_client {
+                let line = pre_encoded.unwrap_or_else(|| {
+                    let dropped = if guard.outbound.items.len() >= guard.outbound.cap {
+                        guard.outbound.dropped.saturating_add(1)
+                    } else {
+                        guard.outbound.dropped
+                    };
+                    encode_tree_packet(
+                        live_kind,
+                        frame_idx,
+                        tree,
+                        order,
+                        live_diff,
+                        policy,
+                        announcements,
+                        policy_dropped,
+                        dropped,
+                        preferences,
+                    )
+                });
+                guard.push_outbound(line, has_assertive);
+                true
+            } else {
+                false
+            }
+        };
+        if notified {
             self.state.outbound_cv.notify_all();
         }
     }
 
-    /// Re-send the latest cached `tree_snapshot` (e.g. for `request_snapshot`).
+    /// Re-send the latest cached `tree_snapshot` (e.g. for `request_snapshot`),
+    /// or an empty `tree_snapshot` if no frame has rendered yet.
     pub fn send_current_snapshot(&mut self) {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
+        let (closed, active_client, cached, bridge_dropped) = {
+            let guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                guard.closed,
+                guard.active_client,
+                guard.latest_snapshot.clone(),
+                guard.outbound.dropped,
+            )
+        };
+        if closed || !active_client {
             return;
         }
-        if let Some(snapshot) = guard.latest_snapshot.clone() {
-            guard.push_outbound(snapshot, true);
+        let snapshot = match cached {
+            Some(c) => encode_tree_packet(
+                "tree_snapshot",
+                c.frame_idx,
+                &c.tree,
+                &c.order,
+                None,
+                c.policy,
+                &[],
+                0,
+                bridge_dropped,
+                c.preferences,
+            ),
+            None => encode_tree_packet(
+                "tree_snapshot",
+                0,
+                &A11yTree::empty(),
+                &[],
+                None,
+                ScreenReaderPolicy::default(),
+                &[],
+                0,
+                bridge_dropped,
+                AccessibilityPreferences::none(),
+            ),
+        };
+        let pushed = {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed || !guard.active_client {
+                false
+            } else {
+                guard.push_outbound(snapshot, true);
+                true
+            }
+        };
+        if pushed {
             self.state.outbound_cv.notify_all();
         }
     }
 
     /// Send an `action_ack` packet back to the active AT client.
     pub fn send_action_ack(&mut self, request_id: u64, target_id: u64, applied: bool) {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return;
-        }
         let line = encode_action_ack(request_id, target_id, applied);
-        guard.push_outbound(line, true);
-        self.state.outbound_cv.notify_all();
+        let pushed = {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed || !guard.active_client {
+                false
+            } else {
+                guard.push_outbound(line, true);
+                true
+            }
+        };
+        if pushed {
+            self.state.outbound_cv.notify_all();
+        }
     }
 
     /// Send an `action_error` packet back to the active AT client.
@@ -739,13 +969,23 @@ impl A11yBridgeHost {
         code: A11yBridgeErrorCode,
         message: &str,
     ) {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.closed {
-            return;
-        }
         let line = encode_action_error(request_id, code, message);
-        guard.push_outbound(line, true);
-        self.state.outbound_cv.notify_all();
+        let pushed = {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.closed || !guard.active_client {
+                false
+            } else {
+                guard.push_outbound(line, true);
+                true
+            }
+        };
+        if pushed {
+            self.state.outbound_cv.notify_all();
+        }
     }
 
     /// Whether inbound AT requests are waiting to be processed by `Program`.
@@ -755,14 +995,18 @@ impl A11yBridgeHost {
             .state
             .inner
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .inbound
             .is_empty()
     }
 
     /// Drain up to `max_items` validated inbound requests for `Program`.
     pub fn drain_inbound(&mut self, max_items: usize) -> Vec<A11yInboundMessage> {
-        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let count = guard.inbound.len().min(max_items);
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
@@ -779,7 +1023,7 @@ impl A11yBridgeHost {
         self.state
             .inner
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .stats
             .clone()
     }
@@ -787,16 +1031,23 @@ impl A11yBridgeHost {
     /// Gracefully shut down the bridge, sending a final `shutdown` packet and
     /// joining the background Unix socket worker thread (if running).
     pub fn shutdown(&mut self) {
-        {
-            let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let should_notify = {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if guard.closed {
-                return;
+                false
+            } else {
+                guard.push_outbound(encode_shutdown(), true);
+                guard.closed = true;
+                true
             }
-            guard.push_outbound(encode_shutdown(), true);
-            guard.closed = true;
+        };
+        if should_notify {
             self.state.outbound_cv.notify_all();
         }
-        self.stop.store(true, Ordering::Release);
         #[cfg(unix)]
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -813,31 +1064,45 @@ impl Drop for A11yBridgeHost {
 // ── Unix Domain Socket transport worker & client ───────────────────────
 
 #[cfg(unix)]
+enum RawInboundItem {
+    Line(String),
+    InvalidUtf8,
+    Oversized,
+}
+
+#[cfg(unix)]
 fn run_unix_bridge_worker(
     listener: std::os::unix::net::UnixListener,
     state: Arc<SharedBridgeState>,
-    stop: Arc<AtomicBool>,
 ) {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
+
+    const MAX_READ_BYTES_PER_TICK: usize = 16 * 1024;
+    const MAX_LINES_PER_TICK: usize = 64;
 
     let mut active_stream: Option<UnixStream> = None;
     let mut read_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut discarding_oversized = false;
 
     loop {
-        let stopping = stop.load(Ordering::Acquire);
+        let (closing, max_line_bytes) = {
+            let guard = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            (guard.closed, guard.limits.max_line_bytes)
+        };
 
-        // 1. Accept a pending client if no client is active (or replace a closed one).
-        if !stopping && active_stream.is_none() {
+        // 1. Accept a pending client only when open and no client is active.
+        if !closing && active_stream.is_none() {
             match listener.accept() {
                 Ok((stream, _addr)) => {
                     let _ = stream.set_nonblocking(true);
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
                     read_buf.clear();
                     discarding_oversized = false;
                     {
-                        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                        if guard.closed {
+                            continue;
+                        }
                         guard.attach_client();
                     }
                     active_stream = Some(stream);
@@ -848,12 +1113,13 @@ fn run_unix_bridge_worker(
         }
 
         // 2. Service active client: flush outbound packets & read bounded inbound lines.
-        let mut disconnect = false;
+        let mut write_failed = false;
+        let mut read_eof = false;
         if let Some(stream) = active_stream.as_mut() {
             // 2a. Drain queued outbound lines with non-blocking write + bounded retry.
             loop {
                 let next_line = {
-                    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.outbound.pop()
                 };
                 let Some(line) = next_line else {
@@ -862,27 +1128,33 @@ fn run_unix_bridge_worker(
                 let mut payload = line.into_bytes();
                 payload.push(b'\n');
                 if write_all_bounded(stream, &payload, Duration::from_millis(50)).is_err() {
-                    disconnect = true;
+                    write_failed = true;
                     break;
                 }
             }
 
-            // 2b. Read available inbound bytes up to max_line_bytes without unbounded growth.
-            if !disconnect && !stopping {
-                let max_line_bytes = state
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .limits
-                    .max_line_bytes;
+            // 2b. Read bounded inbound bytes/lines so a flooding client cannot starve
+            //     outbound flushes or hang `shutdown()`.
+            if !write_failed && !closing {
                 let mut chunk = [0u8; 4096];
-                loop {
-                    match io::Read::read(stream, &mut chunk) {
+                let mut bytes_read_this_tick = 0usize;
+                let mut batch: Vec<RawInboundItem> = Vec::new();
+                // Allow one extra byte for optional trailing '\r' before '\n'.
+                let raw_cap = max_line_bytes.saturating_add(1);
+
+                while bytes_read_this_tick < MAX_READ_BYTES_PER_TICK
+                    && batch.len() < MAX_LINES_PER_TICK
+                {
+                    let to_read = chunk
+                        .len()
+                        .min(MAX_READ_BYTES_PER_TICK - bytes_read_this_tick);
+                    match io::Read::read(stream, &mut chunk[..to_read]) {
                         Ok(0) => {
-                            disconnect = true;
+                            read_eof = true;
                             break;
                         }
                         Ok(n) => {
+                            bytes_read_this_tick += n;
                             for &b in &chunk[..n] {
                                 if discarding_oversized {
                                     if b == b'\n' {
@@ -892,35 +1164,14 @@ fn run_unix_bridge_worker(
                                     continue;
                                 }
                                 if b == b'\n' {
-                                    let line_str = String::from_utf8(std::mem::take(&mut read_buf));
-                                    let mut guard =
-                                        state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                    match line_str {
-                                        Ok(s) => guard.admit_raw_line(&s),
-                                        Err(_) => {
-                                            guard.stats.inbound_rejected =
-                                                guard.stats.inbound_rejected.saturating_add(1);
-                                            let err_line = encode_action_error(
-                                                None,
-                                                A11yBridgeErrorCode::MalformedJson,
-                                                "inbound line is not valid UTF-8",
-                                            );
-                                            guard.push_outbound(err_line, true);
-                                        }
+                                    match String::from_utf8(std::mem::take(&mut read_buf)) {
+                                        Ok(s) => batch.push(RawInboundItem::Line(s)),
+                                        Err(_) => batch.push(RawInboundItem::InvalidUtf8),
                                     }
-                                } else if read_buf.len() >= max_line_bytes {
+                                } else if read_buf.len() >= raw_cap {
                                     discarding_oversized = true;
                                     read_buf.clear();
-                                    let mut guard =
-                                        state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.stats.inbound_rejected =
-                                        guard.stats.inbound_rejected.saturating_add(1);
-                                    let err_line = encode_action_error(
-                                        None,
-                                        A11yBridgeErrorCode::PayloadTooLarge,
-                                        "inbound line exceeded max_line_bytes",
-                                    );
-                                    guard.push_outbound(err_line, true);
+                                    batch.push(RawInboundItem::Oversized);
                                 } else {
                                     read_buf.push(b);
                                 }
@@ -929,18 +1180,50 @@ fn run_unix_bridge_worker(
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => {
-                            disconnect = true;
+                            write_failed = true;
                             break;
+                        }
+                    }
+                }
+
+                if !batch.is_empty() {
+                    let mut guard = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !guard.closed {
+                        for item in batch {
+                            match item {
+                                RawInboundItem::Line(s) => guard.admit_raw_line(&s),
+                                RawInboundItem::InvalidUtf8 => {
+                                    guard.stats.inbound_rejected =
+                                        guard.stats.inbound_rejected.saturating_add(1);
+                                    let err_line = encode_action_error(
+                                        None,
+                                        A11yBridgeErrorCode::MalformedJson,
+                                        "inbound line is not valid UTF-8",
+                                    );
+                                    guard.push_outbound(err_line, true);
+                                }
+                                RawInboundItem::Oversized => {
+                                    guard.stats.inbound_rejected =
+                                        guard.stats.inbound_rejected.saturating_add(1);
+                                    let err_line = encode_action_error(
+                                        None,
+                                        A11yBridgeErrorCode::PayloadTooLarge,
+                                        "inbound line exceeded max_line_bytes",
+                                    );
+                                    guard.push_outbound(err_line, true);
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // Flush any immediate ack/error packets generated while reading.
-            if !disconnect {
+            // 2c. Flush any immediate ack/error/shutdown packets (including before
+            //     closing a half-closed client that sent lines then SHUT_WR).
+            if !write_failed {
                 loop {
                     let next_line = {
-                        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.outbound.pop()
                     };
                     let Some(line) = next_line else {
@@ -949,27 +1232,28 @@ fn run_unix_bridge_worker(
                     let mut payload = line.into_bytes();
                     payload.push(b'\n');
                     if write_all_bounded(stream, &payload, Duration::from_millis(50)).is_err() {
-                        disconnect = true;
+                        write_failed = true;
                         break;
                     }
                 }
-                let _ = stream.flush();
+                if !write_failed {
+                    let _ = stream.flush();
+                }
             }
         }
 
-        if disconnect {
+        if write_failed || read_eof {
             active_stream = None;
             read_buf.clear();
             discarding_oversized = false;
-            let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
             guard.detach_client();
         }
 
-        if stopping {
+        let guard = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.closed && (active_stream.is_none() || guard.outbound.items.is_empty()) {
             break;
         }
-
-        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.outbound.items.is_empty() && !guard.closed {
             let _ = state
                 .outbound_cv
@@ -1022,6 +1306,11 @@ pub struct UnixA11yBridgeClient {
 #[cfg(unix)]
 impl UnixA11yBridgeClient {
     /// Connect to a running FrankenTUI local AT bridge Unix socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if connecting to `path`, configuring socket
+    /// timeouts, or cloning the underlying stream fails.
     pub fn connect(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
         let stream = std::os::unix::net::UnixStream::connect(path)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -1034,11 +1323,19 @@ impl UnixA11yBridgeClient {
     }
 
     /// Configure the client read timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if setting the underlying socket read timeout fails.
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.reader.get_ref().set_read_timeout(timeout)
     }
 
     /// Send a raw NDJSON line to the bridge host (appending `\n` if absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if writing or flushing the Unix socket fails.
     pub fn send_raw_line(&mut self, line: &str) -> io::Result<()> {
         use std::io::Write;
         self.writer.write_all(line.as_bytes())?;
@@ -1049,6 +1346,10 @@ impl UnixA11yBridgeClient {
     }
 
     /// Read the next outbound NDJSON line (trimmed of trailing newline).
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading from the Unix socket fails or times out.
     pub fn read_line(&mut self) -> io::Result<Option<String>> {
         use std::io::BufRead;
         let mut line = String::new();
@@ -1108,6 +1409,13 @@ fn push_opt_id(out: &mut String, id: Option<u64>) {
     }
 }
 
+const fn live_region_str(lr: LiveRegion) -> &'static str {
+    match lr {
+        LiveRegion::Polite => "polite",
+        LiveRegion::Assertive => "assertive",
+    }
+}
+
 fn announcement_reason_str(reason: AnnouncementReason) -> &'static str {
     match reason {
         AnnouncementReason::FocusChanged => "focus_changed",
@@ -1160,7 +1468,7 @@ fn push_node_json(out: &mut String, node: &A11yNodeInfo, max_text_chars: usize) 
     }
     out.push_str(r#"],"live_region":"#);
     match node.live_region {
-        Some(lr) => push_json_str(out, &lr.to_string()),
+        Some(lr) => push_json_str(out, live_region_str(lr)),
         None => out.push_str("null"),
     }
     out.push_str(r#","state":"#);
@@ -1293,7 +1601,7 @@ pub fn encode_tree_packet(
         out.push_str(r#"{"node_id":"#);
         push_opt_id(&mut out, ann.node_id);
         out.push_str(r#","urgency":"#);
-        push_json_str(&mut out, &ann.urgency.to_string());
+        push_json_str(&mut out, live_region_str(ann.urgency));
         out.push_str(r#","reason":"#);
         push_json_str(&mut out, announcement_reason_str(ann.reason));
         out.push_str(r#","text":"#);
@@ -1388,9 +1696,14 @@ enum FlatJsonValue {
     Uint(u64),
     Bool(bool),
     Null,
+    /// Valid RFC 8259 signed/fractional number, array, or nested object.
+    Other,
 }
 
+const MAX_SKIP_JSON_DEPTH: usize = 8;
+
 struct JsonCursor<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -1398,6 +1711,7 @@ struct JsonCursor<'a> {
 impl<'a> JsonCursor<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -1488,10 +1802,13 @@ impl<'a> JsonCursor<'a> {
                     }
                     _ => return None,
                 }
+            } else if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
             } else {
-                // Safe UTF-8 slice: `self.bytes` originated from `&str`.
-                let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
-                let ch = rest.chars().next()?;
+                // `self.pos` is always on a UTF-8 boundary because `self.input` is valid UTF-8
+                // and every increment advances by full UTF-8 character lengths or ASCII bytes.
+                let ch = self.input[self.pos..].chars().next()?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -1499,34 +1816,152 @@ impl<'a> JsonCursor<'a> {
         None
     }
 
-    fn parse_uint(&mut self) -> Option<u64> {
+    fn parse_number(&mut self) -> Option<FlatJsonValue> {
         let start = self.pos;
-        if self.peek()? == b'0' {
+        let negative = if self.peek() == Some(b'-') {
             self.pos += 1;
-            if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            true
+        } else {
+            false
+        };
+        match self.peek()? {
+            b'0' => {
+                self.pos += 1;
+                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
                 return None;
             }
-            return Some(0);
         }
-        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+        if self.peek().is_some_and(|b| matches!(b, b'e' | b'E')) {
+            is_float = true;
             self.pos += 1;
+            if self.peek().is_some_and(|b| matches!(b, b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return None;
+            }
         }
-        if self.pos == start {
+        if negative || is_float {
+            Some(FlatJsonValue::Other)
+        } else {
+            let slice = &self.input[start..self.pos];
+            match slice.parse::<u64>() {
+                Ok(n) => Some(FlatJsonValue::Uint(n)),
+                Err(_) => Some(FlatJsonValue::Other),
+            }
+        }
+    }
+
+    fn skip_nested_value(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_SKIP_JSON_DEPTH {
             return None;
         }
-        // Reject floats/exponents where unsigned integer fields are required.
-        if self.peek().is_some_and(|b| matches!(b, b'.' | b'e' | b'E')) {
-            return None;
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                let _ = self.parse_string()?;
+                Some(())
+            }
+            b'-' | b'0'..=b'9' => {
+                let _ = self.parse_number()?;
+                Some(())
+            }
+            b't' => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
+                    self.pos += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") {
+                    self.pos += 5;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'n' => {
+                if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
+                    self.pos += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_nested_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.next_byte()? {
+                        b',' => continue,
+                        b']' => return Some(()),
+                        _ => return None,
+                    }
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_ws();
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    if self.next_byte()? != b':' {
+                        return None;
+                    }
+                    self.skip_nested_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.next_byte()? {
+                        b',' => continue,
+                        b'}' => return Some(()),
+                        _ => return None,
+                    }
+                }
+            }
+            _ => None,
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
-        slice.parse::<u64>().ok()
     }
 
     fn parse_value(&mut self) -> Option<FlatJsonValue> {
         self.skip_ws();
         match self.peek()? {
             b'"' => self.parse_string().map(FlatJsonValue::Str),
-            b'0'..=b'9' => self.parse_uint().map(FlatJsonValue::Uint),
+            b'-' | b'0'..=b'9' => self.parse_number(),
             b't' => {
                 if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
                     self.pos += 4;
@@ -1550,6 +1985,10 @@ impl<'a> JsonCursor<'a> {
                 } else {
                     None
                 }
+            }
+            b'[' | b'{' => {
+                self.skip_nested_value(1)?;
+                Some(FlatJsonValue::Other)
             }
             _ => None,
         }
@@ -1611,6 +2050,13 @@ fn parse_u64_field(val: &FlatJsonValue) -> Option<u64> {
 
 /// Strictly parse and validate a single inbound NDJSON request line from an AT
 /// host adapter under `limits`.
+///
+/// # Errors
+///
+/// Returns an [`A11yBridgeParseError`] carrying a bounded, static diagnostic
+/// (never echoing untrusted input) when the line exceeds `limits`, is not a
+/// valid JSON object, uses an unsupported schema/kind/action, or fails field
+/// validation.
 pub fn parse_inbound_line(
     line: &str,
     limits: &A11yBridgeLimits,
@@ -1872,6 +2318,74 @@ mod tests {
         let huge_line = "x".repeat(300);
         let too_large = parse_inbound_line(&huge_line, &limits).unwrap_err();
         assert_eq!(too_large.code, A11yBridgeErrorCode::PayloadTooLarge);
+
+        // Negative numbers and unknown nested metadata preserve request_id correlation.
+        let neg_anchor = parse_inbound_line(
+            r#"{"schema_version":"ftui-a11y-bridge-v1","kind":"action","request_id":42,"target_id":9,"action":"set_selection","anchor":-1,"focus":0,"meta":{"client":"orca","tags":[1,2]}}"#,
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(neg_anchor.code, A11yBridgeErrorCode::InvalidField);
+        assert_eq!(neg_anchor.request_id, Some(42));
+    }
+
+    #[test]
+    fn reconnect_snapshot_does_not_replay_transient_announcements_or_stale_inbound() {
+        let (chan, client) = A11yBridgeChannel::pair(A11yBridgeLimits::default());
+        let mut host = A11yBridgeHost::start(A11yBridgeConfig::in_process("resync-test", chan))
+            .expect("start bridge");
+
+        let mut b = A11yTreeBuilder::new();
+        b.add_node(
+            A11yNodeInfo::new(1, A11yRole::Button, Rect::new(0, 0, 10, 1)).with_name("Save"),
+        );
+        b.set_root(1);
+        b.set_focused(Some(1));
+        let tree = b.build();
+
+        let one_shot = vec![ScreenReaderAnnouncement {
+            node_id: Some(1),
+            urgency: LiveRegion::Assertive,
+            reason: AnnouncementReason::LiveRegionAdded,
+            text: "ONE-SHOT ALERT".to_owned(),
+        }];
+        host.publish_frame(
+            0,
+            &tree,
+            &[1],
+            None,
+            ScreenReaderPolicy::default(),
+            &one_shot,
+            0,
+            AccessibilityPreferences::none(),
+        );
+        let initial = client.drain_lines();
+        assert!(initial.iter().any(|l| l.contains("ONE-SHOT ALERT")));
+
+        // Queue an inbound action from client 1, then disconnect before runtime drains it.
+        client.send_raw_line(
+            r#"{"schema_version":"ftui-a11y-bridge-v1","kind":"action","request_id":99,"target_id":1,"action":"focus"}"#,
+        );
+        client.disconnect();
+        assert!(
+            !host.has_pending_inbound(),
+            "disconnect must discard stale inbound actions from prior client"
+        );
+
+        // Reconnect: fresh tree_snapshot must NOT replay the transient ONE-SHOT ALERT.
+        client.connect();
+        let reconnected = client.drain_lines();
+        assert_eq!(reconnected.len(), 2);
+        assert!(reconnected[0].contains(r#""kind":"hello""#));
+        assert!(reconnected[1].contains(r#""kind":"tree_snapshot""#));
+        assert!(
+            !reconnected[1].contains("ONE-SHOT ALERT"),
+            "reconnect snapshot must not replay transient announcements: {}",
+            reconnected[1]
+        );
+        assert!(reconnected[1].contains(r#""announcements":[]"#));
+
+        host.shutdown();
     }
 
     #[test]

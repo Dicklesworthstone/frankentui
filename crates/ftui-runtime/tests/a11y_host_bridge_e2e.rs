@@ -19,7 +19,7 @@
 //!    100% absent from captured tracing events, terminal log bytes, and default evidence JSONL.
 
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ftui_a11y::node::{A11yNodeInfo, A11yRole, LiveRegion};
@@ -31,8 +31,8 @@ use ftui_render::frame::Frame;
 use ftui_runtime::{
     A11Y_BRIDGE_SCHEMA_VERSION, A11yAction, A11yActionOutcome, A11yActionRequest,
     A11yBridgeChannel, A11yBridgeConfig, A11yBridgeErrorCode, A11yBridgeLimits,
-    AccessibilityPreferences, BackendFeatures, Cmd, EvidenceSinkConfig, HeadlessEventSource, Model,
-    Program, ProgramConfig, ScreenMode, TerminalPresenter, TerminalWriter, UiAnchor,
+    AccessibilityPreferences, Cmd, EvidenceSinkConfig, Model, Program, ProgramConfig, ScreenMode,
+    TerminalPresenter, TerminalWriter, UiAnchor,
 };
 use serde_json::Value;
 
@@ -350,7 +350,7 @@ impl io::Write for SharedWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -676,7 +676,7 @@ fn secret_canary_stays_isolated_to_bridge_and_never_leaks_to_tracing_terminal_or
             event.record(&mut visitor);
             self.0
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .push(visitor.0);
         }
     }
@@ -739,7 +739,7 @@ fn secret_canary_stays_isolated_to_bridge_and_never_leaks_to_tracing_terminal_or
     let traced = captured_tracing
         .0
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .join("\n");
     assert!(
         !traced.contains(CANARY),
@@ -747,9 +747,13 @@ fn secret_canary_stays_isolated_to_bridge_and_never_leaks_to_tracing_terminal_or
     );
 
     // 3. Terminal writer bytes MUST NOT contain the canary (node was never drawn to screen cells).
-    let term_output =
-        String::from_utf8_lossy(&terminal_bytes.0.lock().unwrap_or_else(|e| e.into_inner()))
-            .into_owned();
+    let term_output = String::from_utf8_lossy(
+        &terminal_bytes
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    )
+    .into_owned();
     assert!(
         !term_output.contains(CANARY),
         "secret canary leaked into terminal output bytes"
@@ -766,11 +770,11 @@ fn secret_canary_stays_isolated_to_bridge_and_never_leaks_to_tracing_terminal_or
 #[cfg(unix)]
 #[test]
 fn real_unix_socket_bridge_roundtrip_reconnect_resync_and_malformed_rejection() {
-    use ftui_runtime::UnixA11yBridgeClient;
+    use ftui_runtime::{BackendFeatures, HeadlessEventSource, UnixA11yBridgeClient};
     use std::os::unix::fs::PermissionsExt;
 
     let socket_path = std::env::temp_dir().join(format!(
-        "ftui_a11y_bridge_{}_{}.sock",
+        "ftui_a11y_{:x}_{:x}.sock",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -182,7 +182,7 @@ fn main() -> ExitCode {
 
     let inline_auto_remeasure = matches!(screen_mode, ScreenMode::InlineAuto { .. })
         .then(ftui_runtime::InlineAutoRemeasureConfig::default);
-    let mut config = ProgramConfig {
+    let config = ProgramConfig {
         screen_mode,
         inline_auto_remeasure,
         mouse_capture_policy: mouse_policy,
@@ -192,13 +192,13 @@ fn main() -> ExitCode {
         gestures: enable_gestures.then(ftui_core::gesture::GestureConfig::default),
         ..ProgramConfig::default()
     };
-    if let Some(socket_path) = opts.a11y_bridge_socket.as_deref() {
+    let config = if let Some(socket_path) = opts.a11y_bridge_socket.as_deref() {
         #[cfg(unix)]
         {
-            config = config.with_a11y_bridge(ftui_runtime::A11yBridgeConfig::unix_socket(
+            config.with_a11y_bridge(ftui_runtime::A11yBridgeConfig::unix_socket(
                 "ftui-demo-showcase",
                 socket_path,
-            ));
+            ))
         }
         #[cfg(not(unix))]
         {
@@ -208,7 +208,9 @@ fn main() -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-    }
+    } else {
+        config
+    };
     let config = apply_evidence_config(config);
     if let Err(e) = run_program(model, config) {
         if let Some(signal) = ftui_runtime::signal_termination_from_error(&e) {

@@ -118,7 +118,9 @@ disabled by default (zero sockets and zero worker threads when unset):
 
 - **Transports:**
   - `A11yBridgeEndpoint::UnixSocket(PathBuf)` (Unix): owner-only `0o600`
-    local Unix domain socket served by a dedicated non-blocking worker thread
+    local Unix domain socket (production callers should bind inside an
+    owner-only `0o700` directory such as `$XDG_RUNTIME_DIR` to avoid bind-time
+    races on shared `/tmp`) served by a dedicated non-blocking worker thread
     (`ftui-a11y-bridge`), with `UnixA11yBridgeClient` for adapters and tests.
     The demo showcase enables it via `ftui-demo-showcase --a11y-bridge-socket=PATH`.
   - `A11yBridgeEndpoint::InProcess(A11yBridgeChannel)` (all targets, including
@@ -149,7 +151,7 @@ disabled by default (zero sockets and zero worker threads when unset):
     dedicated bridge channel and never leak into ordinary tracing, terminal
     logs, or default (`accessibility_evidence_text = false`) evidence JSONL.
 - **Automated vs. manual verification:**
-  `crates/ftui-runtime/tests/a11y_host_bridge_e2e.rs` and `ftui-a11y::bridge`
+  `crates/ftui-runtime/tests/a11y_host_bridge_e2e.rs` and `ftui_a11y::bridge`
   unit/property tests verify the protocol, real `0o600` Unix socket transport,
   reconnect resync, malformed rejection, bounded backpressure, reduced-motion
   downgrading, disabled mode, and secret-canary isolation. They do **not**
@@ -520,7 +522,7 @@ Most interactive widgets respond to standard terminal key conventions:
 
 ### Phase 3: Desktop OS AT-SPI2 / UIA / NSAccessibility adapters
 
-- The local `ftui-a11y-bridge-v1` protocol (`ftui-a11y::bridge`,
+- The local `ftui-a11y-bridge-v1` protocol (`ftui_a11y::bridge`,
   `ProgramConfig::with_a11y_bridge`, `Model::on_accessibility_action`, and
   `ftui-demo-showcase --a11y-bridge-socket=PATH`) is implemented.
 - Build out-of-process desktop / terminal-emulator adapters (or AccessKit

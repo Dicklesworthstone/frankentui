@@ -439,7 +439,9 @@ pub trait Model: Sized {
     /// Return [`A11yActionOutcome::Applied`] when the model handled the action
     /// (the runtime marks the frame dirty and emits `action_ack`),
     /// [`A11yActionOutcome::Ignored`] when no handler applies, or
-    /// [`A11yActionOutcome::Rejected`] for a structured error response.
+    /// [`A11yActionOutcome::Rejected`] for a structured error response. The
+    /// returned command is always executed (return [`Cmd::none`] when no side
+    /// effect is desired).
     /// Default: ignore.
     fn on_accessibility_action(
         &mut self,
@@ -5578,6 +5580,7 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
         self.drain_stdio_capture()?;
         self.process_a11y_bridge_inbound()?;
         self.drain_headless_tasks(task_timeout)?;
+        self.drain_stdio_capture()?;
         if self.running && self.dirty {
             self.render_frame()?;
         }
@@ -5587,6 +5590,12 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
     /// Process any pending inbound assistive-technology bridge requests,
     /// drain spawned background tasks up to `task_timeout`, and render if
     /// dirty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if executing a returned model command, draining
+    /// background tasks (including `TimedOut`), draining stdio capture, or
+    /// presenting the frame fails.
     pub fn step_headless_a11y_actions(&mut self, task_timeout: Duration) -> io::Result<()> {
         if !self.running {
             return Ok(());
@@ -5784,6 +5793,9 @@ pub struct Program<
     a11y_bridge: Option<A11yBridgeHost>,
     /// Host accessibility preferences (reduced motion, high contrast, forced colors).
     a11y_preferences: AccessibilityPreferences,
+    /// Set when `a11y_preferences` changed so the bridge publishes updated
+    /// preferences even if no accessibility node differed.
+    a11y_preferences_dirty: bool,
     /// Explicit content capture policy for accessibility evidence only.
     a11y_evidence_text: bool,
     /// Accessibility tree built from the last rendered frame.
@@ -6280,6 +6292,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             a11y_policy,
             a11y_bridge,
             a11y_preferences: config.a11y_preferences,
+            a11y_preferences_dirty: false,
             a11y_evidence_text: config.accessibility_evidence_text,
             a11y_tree: None,
             a11y_order: Vec::new(),
@@ -8588,6 +8601,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             .histogram(crate::metrics_registry::BuiltinHistogram::RenderFrameDurationUs)
             .observe(frame_time.as_micros().min(u128::from(u64::MAX)) as u64);
 
+        let screen_mode = self.effective_screen_mode();
         if let (Some(predictor), Some(prediction)) = (
             self.conformal_predictor.as_mut(),
             conformal_prediction.as_ref(),
@@ -8596,12 +8610,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 .presenter
                 .last_diff_strategy()
                 .unwrap_or(DiffStrategy::Full);
-            let key = BucketKey::from_context(
-                self.effective_screen_mode(),
-                diff_strategy,
-                self.width,
-                frame_height,
-            );
+            let key = BucketKey::from_context(screen_mode, diff_strategy, self.width, frame_height);
             predictor.observe(key, prediction.y_hat, frame_time_us);
         }
         self.last_frame_time_us = Some(frame_time_us);
@@ -8860,8 +8869,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             .motion_profile()
             .filter_announcements(&raw_announcements);
 
+        let preferences_changed = std::mem::take(&mut self.a11y_preferences_dirty);
         if let Some(ref mut bridge) = self.a11y_bridge
-            && (!diff.is_empty() || !had_previous)
+            && (!diff.is_empty() || !had_previous || preferences_changed)
         {
             let bridge_diff = had_previous.then_some(&diff);
             bridge.publish_frame(
@@ -9003,7 +9013,11 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
     /// Update host accessibility preferences at runtime (reduced motion, high
     /// contrast, forced colors).
     pub fn set_a11y_preferences(&mut self, preferences: AccessibilityPreferences) {
-        self.a11y_preferences = preferences;
+        if self.a11y_preferences != preferences {
+            self.a11y_preferences = preferences;
+            self.a11y_preferences_dirty = true;
+            self.mark_dirty();
+        }
     }
 
     /// Active host accessibility preferences.
@@ -14609,6 +14623,7 @@ mod tests {
             a11y_policy,
             a11y_bridge,
             a11y_preferences: config.a11y_preferences,
+            a11y_preferences_dirty: false,
             a11y_evidence_text: config.accessibility_evidence_text,
             a11y_tree: None,
             a11y_order: Vec::new(),
