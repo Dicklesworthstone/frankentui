@@ -5460,8 +5460,8 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
     /// through the exported `Program` boundary.
     pub fn new_headless_with_presenter(
         model: M,
-        presenter: P,
         config: ProgramConfig,
+        presenter: P,
     ) -> io::Result<Self>
     where
         M::Message: Send + 'static,
@@ -5588,6 +5588,9 @@ pub struct Program<
     model: M,
     /// Terminal output presenter.
     presenter: P,
+    /// Fallback screen mode used by `effective_frame_height` when a minimal
+    /// custom `BackendPresenter` ignores `set_screen_mode()`.
+    fallback_screen_mode: Option<ScreenMode>,
     /// Event source (terminal input, size queries, feature toggles).
     events: E,
     /// Currently active backend feature toggles.
@@ -5925,10 +5928,12 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, CrosstermEvent
     /// Create a Crossterm-backed program presenting through a caller-supplied
     /// [`BackendPresenter`].
     ///
-    /// Opens the live Crossterm [`TerminalSession`] for event input and
+    /// Opens the live Crossterm [`TerminalSession`] for raw-mode input and
     /// lifecycle teardown without constructing a stdout [`TerminalWriter`] or
-    /// issuing live terminal capability probes, keeping all UI/log presentation
-    /// strictly routed through `presenter`.
+    /// issuing live terminal capability probes. Session/input-mode negotiation
+    /// (raw mode, alt-screen or input-mode toggles requested in `config`, and
+    /// teardown restore) still operates on the controlling TTY, while all UI
+    /// frames, logs, and OSC 52 emissions route strictly through `presenter`.
     pub fn with_config_presenter(model: M, config: ProgramConfig, presenter: P) -> io::Result<Self>
     where
         M::Message: Send + 'static,
@@ -6091,6 +6096,8 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         if presenter.screen_mode() != config.screen_mode {
             presenter.set_screen_mode(config.screen_mode);
         }
+        let fallback_screen_mode =
+            (presenter.screen_mode() != config.screen_mode).then_some(config.screen_mode);
         presenter.resize(width, height);
 
         if bind_presenter_evidence && let Some(ref sink) = evidence_sink {
@@ -6180,6 +6187,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         Ok(Self {
             model,
             presenter,
+            fallback_screen_mode,
             events,
             backend_features,
             running: true,
@@ -6387,10 +6395,12 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, ftui_tty::TtyB
     /// Create a native TTY program presenting through a caller-supplied
     /// [`BackendPresenter`].
     ///
-    /// Opens the live [`ftui_tty::TtyBackend`] session for event input and
+    /// Opens the live [`ftui_tty::TtyBackend`] session for raw-mode input and
     /// lifecycle teardown without constructing a stdout [`TerminalWriter`] or
-    /// issuing live terminal capability probes, keeping all UI/log presentation
-    /// strictly routed through `presenter`.
+    /// issuing live terminal capability probes. Session/input-mode negotiation
+    /// (raw mode, alt-screen or input-mode toggles requested in `config`, and
+    /// teardown restore) still operates on the controlling TTY, while all UI
+    /// frames, logs, and OSC 52 emissions route strictly through `presenter`.
     pub fn with_native_backend_presenter(
         model: M,
         config: ProgramConfig,
@@ -8951,7 +8961,10 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             return hint;
         }
         let max_rows = self.height.max(1);
-        match self.presenter.screen_mode() {
+        let mode = self
+            .fallback_screen_mode
+            .unwrap_or_else(|| self.presenter.screen_mode());
+        match mode {
             ScreenMode::AltScreen => max_rows,
             ScreenMode::Inline { ui_height } => ui_height.min(max_rows).max(1),
             ScreenMode::InlineAuto {
@@ -14309,6 +14322,7 @@ mod tests {
         Program {
             model,
             presenter: TerminalPresenter::new(writer),
+            fallback_screen_mode: None,
             events,
             backend_features: initial_features,
             running: true,

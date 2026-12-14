@@ -86,9 +86,14 @@ pub use ftui_a11y::{AccessibilityPreferences, Accessible};
 
 // --- Runtime re-exports (feature-gated for wasm32 compatibility) ----------
 
-#[cfg(all(feature = "runtime", feature = "crossterm"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "runtime",
+    feature = "crossterm"
+))]
 pub use ftui_runtime::CrosstermEventSource;
 #[cfg(all(
+    not(target_arch = "wasm32"),
     feature = "runtime",
     any(all(feature = "native-backend", unix), feature = "crossterm")
 ))]

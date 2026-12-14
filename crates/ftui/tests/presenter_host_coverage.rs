@@ -13,18 +13,21 @@
 //! - Independent expected-result oracle (`expected_frame_rows` +
 //!   `first_frame_divergence`) computed directly from fixture inputs without
 //!   invoking `Model::view`, `Frame`, or `Paragraph`.
-//! - Host-output escape detector (`detect_host_output_escape`) scanning raw
-//!   PTY bytes for any leaked fixture frame, log, shutdown, or OSC 52 payload.
+//! - Host-output escape detector (`detect_host_output_escape`) scanning raw AND
+//!   ANSI-stripped host output bytes for any leaked fixture frame, log,
+//!   shutdown, OSC 52, or stray presentation CSI payload.
+//! - Subprocess stdout/stderr capture proving zero host-output escape on
+//!   `headless` and `render-thread` hosts in addition to live PTY captures.
 //! - Presenter fault injection (`Present`, `Log`, `Osc52`, `Flush`,
 //!   `BeginShutdown`) proving failures propagate as `Err`, reach `on_error`,
 //!   and still execute teardown.
 //! - Explicit failing controls proving both the frame comparator and the
-//!   host-output escape detector fail loudly and report the exact first
-//!   divergence when a cell mutation or stdout leak is injected.
+//!   host-output escape detector (including ANSI-interleaved leaks) fail loudly
+//!   and report the exact first divergence.
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::process::Command;
 use std::time::Duration;
 
 use ftui::core::geometry::Rect;
@@ -50,8 +53,10 @@ const SENTINEL_LOG_STEP_1: &str = "UCR11-LOG-STEP:1";
 const SENTINEL_LOG_SGR_RAW: &str = "UCR11-LOG-SGR:\x1b[32mok\x1b[2J";
 const SENTINEL_LOG_SGR_CLEAN: &str = "UCR11-LOG-SGR:\x1b[32mok";
 const SENTINEL_CLIP_1: &str = "UCR11-CLIP:1";
-const SENTINEL_CLIP_1_BASE64: &str = "VUNSMTExLUNMSVA6MQ==";
+const SENTINEL_CLIP_1_BASE64: &str = "VUNSMTEtQ0xJUDox";
 const SENTINEL_SHUTDOWN: &str = "UCR11-SHUTDOWN:done";
+
+const ENV_ISOLATED_HOST: &str = "FTUI_UCR11_ISOLATED_HOST";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailAt {
@@ -63,8 +68,8 @@ enum FailAt {
     BeginShutdown,
 }
 
+#[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
 impl FailAt {
-    #[cfg(unix)]
     fn from_env(value: &str) -> Self {
         match value {
             "none" | "" => Self::None,
@@ -77,7 +82,6 @@ impl FailAt {
         }
     }
 
-    #[cfg(unix)]
     const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -96,18 +100,18 @@ struct Ucr11FixtureModel {
     state_size: (u16, u16),
     errors: Vec<String>,
     shutdown_calls: usize,
-    #[cfg(unix)]
+    #[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
     leak_control_to_stdout: bool,
 }
 
 impl Ucr11FixtureModel {
-    fn new(initial_size: (u16, u16)) -> Self {
+    const fn new(initial_size: (u16, u16)) -> Self {
         Self {
             count: 0,
             state_size: initial_size,
             errors: Vec::new(),
             shutdown_calls: 0,
-            #[cfg(unix)]
+            #[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
             leak_control_to_stdout: false,
         }
     }
@@ -146,7 +150,7 @@ impl Model for Ucr11FixtureModel {
     }
 
     fn view(&self, frame: &mut Frame) {
-        #[cfg(unix)]
+        #[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
         if self.leak_control_to_stdout {
             use std::io::Write;
             let _ = io::stdout().write_all(b"UCR11-FRAME:intentional-leak-control\n");
@@ -265,10 +269,55 @@ struct HostEscape {
     sentinel: &'static str,
 }
 
-/// Detect whether any fixture frame, log, shutdown, or OSC 52 payload escaped
-/// into host output bytes. Returns the earliest byte offset and sentinel name.
+/// Strip ANSI CSI and OSC sequences while recording each surviving byte's
+/// original byte offset so ANSI-interleaved leaks cannot evade detection.
+fn strip_ansi_with_offsets(raw: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut stripped = Vec::with_capacity(raw.len());
+    let mut offsets = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == 0x1b && i + 1 < raw.len() {
+            match raw[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < raw.len() && !(0x40..=0x7e).contains(&raw[i]) {
+                        i += 1;
+                    }
+                    if i < raw.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b']' => {
+                    i += 2;
+                    while i < raw.len() {
+                        if raw[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if raw[i] == 0x1b && i + 1 < raw.len() && raw[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        stripped.push(raw[i]);
+        offsets.push(i);
+        i += 1;
+    }
+    (stripped, offsets)
+}
+
+/// Detect whether any fixture frame, log, shutdown, OSC 52, or stray
+/// presentation CSI escape leaked into host output bytes. Checks both raw
+/// bytes and ANSI-stripped text so styled/interleaved leaks are caught too.
 fn detect_host_output_escape(raw_host_bytes: &[u8]) -> Option<HostEscape> {
-    let sentinels: [(&str, &[u8]); 8] = [
+    let raw_sentinels: [(&str, &[u8]); 13] = [
         ("UCR11-FRAME", SENTINEL_FRAME_PREFIX.as_bytes()),
         ("UCR11-SIZE", SENTINEL_SIZE_PREFIX.as_bytes()),
         ("UCR11-TAG", SENTINEL_TAG_PREFIX.as_bytes()),
@@ -277,9 +326,14 @@ fn detect_host_output_escape(raw_host_bytes: &[u8]) -> Option<HostEscape> {
         ("UCR11-CLIP", b"UCR11-CLIP:"),
         ("UCR11-CLIP-B64", SENTINEL_CLIP_1_BASE64.as_bytes()),
         ("OSC52", b"\x1b]52;"),
+        ("CSI-SYNC-BEGIN", b"\x1b[?2026h"),
+        ("CSI-CLEAR-SCREEN", b"\x1b[2J"),
+        ("CSI-ERASE-LINE", b"\x1b[K"),
+        ("CSI-HIDE-CURSOR", b"\x1b[?25l"),
+        ("CSI-ALTSCREEN", b"\x1b[?1049h"),
     ];
     let mut earliest: Option<HostEscape> = None;
-    for (name, needle) in sentinels {
+    for (name, needle) in raw_sentinels {
         if let Some(pos) = raw_host_bytes
             .windows(needle.len())
             .position(|window| window == needle)
@@ -288,6 +342,34 @@ fn detect_host_output_escape(raw_host_bytes: &[u8]) -> Option<HostEscape> {
             if replace {
                 earliest = Some(HostEscape {
                     byte_offset: pos,
+                    sentinel: name,
+                });
+            }
+        }
+    }
+
+    let (stripped, offsets) = strip_ansi_with_offsets(raw_host_bytes);
+    let text_sentinels: [(&str, &[u8]); 7] = [
+        ("UCR11-FRAME", SENTINEL_FRAME_PREFIX.as_bytes()),
+        ("UCR11-SIZE", SENTINEL_SIZE_PREFIX.as_bytes()),
+        ("UCR11-TAG", SENTINEL_TAG_PREFIX.as_bytes()),
+        ("UCR11-LOG", b"UCR11-LOG-"),
+        ("UCR11-SHUTDOWN", SENTINEL_SHUTDOWN.as_bytes()),
+        ("UCR11-CLIP", b"UCR11-CLIP:"),
+        ("UCR11-CLIP-B64", SENTINEL_CLIP_1_BASE64.as_bytes()),
+    ];
+    for (name, needle) in text_sentinels {
+        if let Some(pos) = stripped
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            let orig_offset = offsets[pos];
+            let replace = earliest
+                .as_ref()
+                .is_none_or(|prev| orig_offset < prev.byte_offset);
+            if replace {
+                earliest = Some(HostEscape {
+                    byte_offset: orig_offset,
                     sentinel: name,
                 });
             }
@@ -322,7 +404,7 @@ struct RecordingPresenter {
     flush_calls: usize,
     begin_shutdown_calls: usize,
     fail_at: FailAt,
-    #[cfg(unix)]
+    #[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
     control_stream: Option<std::net::TcpStream>,
 }
 
@@ -342,18 +424,18 @@ impl RecordingPresenter {
             flush_calls: 0,
             begin_shutdown_calls: 0,
             fail_at,
-            #[cfg(unix)]
+            #[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
             control_stream: None,
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
     fn with_control_stream(mut self, stream: std::net::TcpStream) -> Self {
         self.control_stream = Some(stream);
         self
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
     fn notify_control(&mut self, line: &str) {
         use std::io::Write;
         if let Some(stream) = self.control_stream.as_mut() {
@@ -398,14 +480,22 @@ impl BackendPresenter for RecordingPresenter {
             rows: buf.height(),
             lines: buffer_to_rows(buf),
         };
-        #[cfg(unix)]
+        #[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
         {
             let idx = self.frames.len();
-            let marker = format!("EVENT_FRAME {idx} {} {}", recorded.cols, recorded.rows);
+            let count_tag = recorded
+                .lines
+                .first()
+                .and_then(|row| row.trim_end().strip_prefix("UCR11-FRAME:count="))
+                .unwrap_or("?");
+            let marker = format!(
+                "EVENT_FRAME {idx} {} {} {count_tag}",
+                recorded.cols, recorded.rows
+            );
             self.frames.push(recorded);
             self.notify_control(&marker);
         }
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, any(feature = "native-backend", feature = "crossterm"))))]
         {
             self.frames.push(recorded);
         }
@@ -475,6 +565,59 @@ impl BackendPresenter for RecordingPresenter {
     }
 }
 
+/// Minimal `BackendPresenter` that intentionally overrides ONLY required trait
+/// methods (leaving `screen_mode`, `set_screen_mode`, and `render_height_hint`
+/// at their trait defaults) to prove `Program::effective_frame_height()` honors
+/// `config.screen_mode` fallback without crushing frames to 1 row.
+struct MinimalCustomPresenter {
+    caps: TerminalCapabilities,
+    pool: GraphemePool,
+    links: LinkRegistry,
+    frames: Vec<(u16, u16, Vec<String>)>,
+}
+
+impl MinimalCustomPresenter {
+    fn new() -> Self {
+        Self {
+            caps: TerminalCapabilities::basic(),
+            pool: GraphemePool::new(),
+            links: LinkRegistry::new(),
+            frames: Vec::new(),
+        }
+    }
+}
+
+impl BackendPresenter for MinimalCustomPresenter {
+    type Error = io::Error;
+
+    fn capabilities(&self) -> &TerminalCapabilities {
+        &self.caps
+    }
+
+    fn write_log(&mut self, _text: &str) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn present_ui(
+        &mut self,
+        buf: &Buffer,
+        _diff: Option<&BufferDiff>,
+        _full_repaint_hint: bool,
+    ) -> Result<(), Self::Error> {
+        self.frames
+            .push((buf.width(), buf.height(), buffer_to_rows(buf)));
+        Ok(())
+    }
+
+    fn pool_and_links_mut(&mut self) -> (&mut GraphemePool, &mut LinkRegistry) {
+        (&mut self.pool, &mut self.links)
+    }
+
+    fn pool_mut(&mut self) -> &mut GraphemePool {
+        &mut self.pool
+    }
+}
+
 /// Deterministic scripted `BackendEventSource` for driving `Program::run()`.
 struct ScriptedEventSource {
     size: (u16, u16),
@@ -504,7 +647,13 @@ impl BackendEventSource for ScriptedEventSource {
         Ok(())
     }
 
-    fn poll_event(&mut self, _timeout: Duration) -> Result<bool, Self::Error> {
+    fn poll_event(&mut self, timeout: Duration) -> Result<bool, Self::Error> {
+        // Yield at most one event per main-loop poll cycle (ending the
+        // zero-timeout immediate-drain burst) so each input/resize transition
+        // renders a deterministic frame before the next event is processed.
+        if timeout.is_zero() {
+            return Ok(false);
+        }
         Ok(!self.queue.is_empty())
     }
 
@@ -518,7 +667,7 @@ impl BackendEventSource for ScriptedEventSource {
 }
 
 fn fixture_program_config(screen_mode: ScreenMode) -> ProgramConfig {
-    let mut cfg = ProgramConfig {
+    ProgramConfig {
         screen_mode,
         bracketed_paste: false,
         focus_reporting: false,
@@ -526,27 +675,130 @@ fn fixture_program_config(screen_mode: ScreenMode) -> ProgramConfig {
         poll_timeout: Duration::from_millis(10),
         intercept_signals: false,
         ..ProgramConfig::default()
-    };
-    cfg = cfg
-        .with_mouse_capture_policy(MouseCapturePolicy::Off)
-        .with_resize_behavior(ftui::ResizeBehavior::Immediate);
-    cfg
+    }
+    .with_mouse_capture_policy(MouseCapturePolicy::Off)
+    .with_resize_behavior(ftui::ResizeBehavior::Immediate)
+}
+
+/// Child entry point for verifying zero stdout/stderr host-output escape on
+/// in-process hosts (`headless` and `render-thread`).
+#[test]
+#[ignore = "entry point: spawned in an isolated subprocess to capture raw stdout/stderr"]
+fn ucr11_isolated_host_escape_child() {
+    let host = std::env::var(ENV_ISOLATED_HOST).expect("FTUI_UCR11_ISOLATED_HOST");
+    match host.as_str() {
+        "headless" => {
+            let cfg = fixture_program_config(ScreenMode::Inline {
+                ui_height: INLINE_UI_HEIGHT,
+            })
+            .with_forced_size(INITIAL_COLS, INITIAL_ROWS);
+            let mut program = Program::new_headless_with_presenter(
+                Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+                cfg,
+                RecordingPresenter::new(FailAt::None),
+            )
+            .expect("construct headless program");
+            program
+                .init_headless(Duration::from_secs(2))
+                .expect("init_headless");
+            program
+                .step_headless_event(
+                    Event::Key(KeyEvent::new(KeyCode::Char('+'))),
+                    Duration::from_secs(2),
+                )
+                .expect("step '+'");
+            program
+                .step_headless_event(
+                    Event::Key(KeyEvent::new(KeyCode::Char('q'))),
+                    Duration::from_secs(2),
+                )
+                .expect("step 'q'");
+            program.shutdown_headless().expect("shutdown_headless");
+        }
+        #[cfg(feature = "render-thread")]
+        "render_thread" => {
+            use ftui::{RenderThreadPresenter, TerminalWriter, UiAnchor};
+            let writer = TerminalWriter::new(
+                Vec::<u8>::new(),
+                ScreenMode::Inline {
+                    ui_height: INLINE_UI_HEIGHT,
+                },
+                UiAnchor::Bottom,
+                TerminalCapabilities::basic(),
+            );
+            let presenter = RenderThreadPresenter::start(writer).expect("start render thread");
+            let events = ScriptedEventSource::new(
+                INITIAL_COLS,
+                INITIAL_ROWS,
+                [
+                    Event::Key(KeyEvent::new(KeyCode::Char('+'))),
+                    Event::Key(KeyEvent::new(KeyCode::Char('q'))),
+                ],
+            );
+            let mut prog = Program::with_event_source(
+                Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+                events,
+                BackendFeatures::default(),
+                presenter,
+                fixture_program_config(ScreenMode::Inline {
+                    ui_height: INLINE_UI_HEIGHT,
+                }),
+            )
+            .expect("construct render-thread program");
+            prog.run().expect("run render-thread program");
+        }
+        other => panic!("unsupported isolated host: {other}"),
+    }
+}
+
+fn assert_isolated_host_has_no_output_escape(host: &str) {
+    let output = Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--ignored",
+            "--exact",
+            "ucr11_isolated_host_escape_child",
+            "--nocapture",
+            "--test-threads=1",
+            "-q",
+        ])
+        .env(ENV_ISOLATED_HOST, host)
+        .output()
+        .expect("spawn isolated host child");
+    assert!(
+        output.status.success(),
+        "isolated host child ({host}) failed: {:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        detect_host_output_escape(&output.stdout),
+        None,
+        "isolated host ({host}) leaked fixture bytes to stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        detect_host_output_escape(&output.stderr),
+        None,
+        "isolated host ({host}) leaked fixture bytes to stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 // =============================================================================
-// Host 1: Headless Program (both step API and full Program::run() loop)
+// Host 1: Headless Program (step API, minimal presenter, and full run() loop)
 // =============================================================================
 
 #[test]
 fn headless_host_presenter_coverage_and_fault_propagation() {
-    // 1a. Headless step lifecycle with AltScreen verifies effective_frame_height
-    // fallback (full 48x6 -> 52x8 without overriding render_height_hint).
-    let cfg =
-        fixture_program_config(ScreenMode::AltScreen).with_forced_size(INITIAL_COLS, INITIAL_ROWS);
+    // 1a. Headless step lifecycle with AltScreen (no forced_size so resize
+    // events flow through) verifies effective_frame_height fallback (80x24 -> 52x8
+    // without overriding render_height_hint).
+    let cfg = fixture_program_config(ScreenMode::AltScreen);
     let mut program = Program::new_headless_with_presenter(
-        Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
-        RecordingPresenter::new(FailAt::None),
+        Ucr11FixtureModel::new((80, 24)),
         cfg,
+        RecordingPresenter::new(FailAt::None),
     )
     .expect("construct headless program with recording presenter");
 
@@ -583,7 +835,7 @@ fn headless_host_presenter_coverage_and_fault_propagation() {
     let presenter = program.into_presenter();
     assert_eq!(
         presenter.resizes,
-        vec![(INITIAL_COLS, INITIAL_ROWS), (RESIZED_COLS, RESIZED_ROWS)]
+        vec![(80, 24), (RESIZED_COLS, RESIZED_ROWS)]
     );
     assert_eq!(
         presenter.frames.len(),
@@ -592,14 +844,14 @@ fn headless_host_presenter_coverage_and_fault_propagation() {
     );
     assert_eq!(
         first_frame_divergence(
-            &expected_frame_rows(0, INITIAL_COLS, INITIAL_ROWS, (INITIAL_COLS, INITIAL_ROWS)),
+            &expected_frame_rows(0, 80, 24, (80, 24)),
             &presenter.frames[0].lines
         ),
         None
     );
     assert_eq!(
         first_frame_divergence(
-            &expected_frame_rows(1, INITIAL_COLS, INITIAL_ROWS, (INITIAL_COLS, INITIAL_ROWS)),
+            &expected_frame_rows(1, 80, 24, (80, 24)),
             &presenter.frames[1].lines
         ),
         None
@@ -624,7 +876,70 @@ fn headless_host_presenter_coverage_and_fault_propagation() {
     assert_eq!(presenter.osc52_sets[0].1, SENTINEL_CLIP_1.as_bytes());
     assert_eq!(presenter.begin_shutdown_calls, 1);
 
-    // 1b. Full Program::run() loop with Inline mode verifies set_screen_mode
+    // 1b. Minimal custom presenter (no screen_mode/render_height_hint overrides)
+    // still receives configured Inline height via Program's fallback_screen_mode.
+    let minimal_cfg = fixture_program_config(ScreenMode::Inline {
+        ui_height: INLINE_UI_HEIGHT,
+    })
+    .with_forced_size(INITIAL_COLS, INITIAL_ROWS);
+    let mut minimal_prog = Program::new_headless_with_presenter(
+        Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+        minimal_cfg,
+        MinimalCustomPresenter::new(),
+    )
+    .expect("construct minimal presenter program");
+    minimal_prog
+        .init_headless(Duration::from_secs(2))
+        .expect("init minimal presenter");
+    minimal_prog
+        .shutdown_headless()
+        .expect("shutdown minimal presenter");
+    let minimal_frames = minimal_prog.into_presenter().frames;
+    assert_eq!(minimal_frames.len(), 1);
+    assert_eq!(minimal_frames[0].0, INITIAL_COLS);
+    assert_eq!(minimal_frames[0].1, INLINE_UI_HEIGHT);
+    assert_eq!(
+        first_frame_divergence(
+            &expected_frame_rows(
+                0,
+                INITIAL_COLS,
+                INLINE_UI_HEIGHT,
+                (INITIAL_COLS, INITIAL_ROWS)
+            ),
+            &minimal_frames[0].2
+        ),
+        None
+    );
+
+    // 1c. Direct headless step/shutdown fault propagation on new_headless_with_presenter.
+    {
+        let cfg = fixture_program_config(ScreenMode::Inline {
+            ui_height: INLINE_UI_HEIGHT,
+        })
+        .with_forced_size(INITIAL_COLS, INITIAL_ROWS);
+        let mut p = Program::new_headless_with_presenter(
+            Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+            cfg,
+            RecordingPresenter::new(FailAt::BeginShutdown),
+        )
+        .expect("construct headless shutdown-fault program");
+        p.init_headless(Duration::from_secs(2))
+            .expect("init before shutdown fault");
+        let err = p
+            .shutdown_headless()
+            .expect_err("shutdown_headless must propagate begin_shutdown fault");
+        assert!(err.to_string().contains("ucr11-injected-shutdown-fault"));
+        assert_eq!(p.model().shutdown_calls, 1);
+        assert!(
+            p.model()
+                .errors
+                .iter()
+                .any(|m| m.contains("ucr11-injected-shutdown-fault")),
+            "shutdown_headless fault must invoke Model::on_error"
+        );
+    }
+
+    // 1d. Full Program::run() loop with Inline mode verifies set_screen_mode
     // propagation and Inline effective_frame_height (48x4 -> 52x4).
     let events = ScriptedEventSource::new(
         INITIAL_COLS,
@@ -692,7 +1007,7 @@ fn headless_host_presenter_coverage_and_fault_propagation() {
     );
     assert_eq!(run_presenter.begin_shutdown_calls, 1);
 
-    // 1c. Presenter failure propagation across every presenter hook.
+    // 1e. Presenter failure propagation across every presenter hook.
     for (fault, expected_needle) in [
         (FailAt::Present, "ucr11-injected-present-fault"),
         (FailAt::Log, "ucr11-injected-log-fault"),
@@ -719,9 +1034,10 @@ fn headless_host_presenter_coverage_and_fault_propagation() {
             cfg,
         )
         .expect("construct failing program");
-        let err = failing.run().expect_err(&format!(
-            "fault {fault:?} must propagate out of Program::run"
-        ));
+        let err = match failing.run() {
+            Ok(()) => panic!("fault {fault:?} must propagate out of Program::run"),
+            Err(err) => err,
+        };
         assert!(
             err.to_string().contains(expected_needle),
             "fault {fault:?}: expected '{expected_needle}' in '{err}'"
@@ -746,6 +1062,9 @@ fn headless_host_presenter_coverage_and_fault_propagation() {
             "fault {fault:?}: presenter.begin_shutdown must still execute"
         );
     }
+
+    // 1f. Isolated subprocess confirms zero stdout/stderr escape on headless host.
+    assert_isolated_host_has_no_output_escape("headless");
 }
 
 #[test]
@@ -765,7 +1084,7 @@ fn failing_controls_detect_cell_divergence_and_host_escape() {
     assert_eq!(div.y, 1);
     assert_eq!(div.observed, 'X');
 
-    // Control 2: leaked host bytes are caught at the exact first byte offset.
+    // Control 2: plain leaked host bytes are caught at the exact byte offset.
     let clean = b"running 1 test\n.\ntest result: ok. 1 passed\n";
     assert_eq!(detect_host_output_escape(clean), None);
     let leaked = b"prefix-bytes UCR11-LOG-STEP:1 suffix";
@@ -773,6 +1092,20 @@ fn failing_controls_detect_cell_divergence_and_host_escape() {
         detect_host_output_escape(leaked).expect("leaked host output control must report escape");
     assert_eq!(esc.byte_offset, 13);
     assert_eq!(esc.sentinel, "UCR11-LOG");
+
+    // Control 3: ANSI-interleaved sentinel leak and stray CSI presentation
+    // escape cannot evade the host-output escape detector.
+    let styled_leak = b"ok UCR11-\x1b[31mFRAME:\x1b[0mcount=1";
+    let styled_esc = detect_host_output_escape(styled_leak)
+        .expect("ANSI-interleaved sentinel leak must be detected");
+    assert_eq!(styled_esc.byte_offset, 3);
+    assert_eq!(styled_esc.sentinel, "UCR11-FRAME");
+
+    let csi_leak = b"clean \x1b[?2026h body";
+    let csi_esc =
+        detect_host_output_escape(csi_leak).expect("stray CSI sync-output escape must be detected");
+    assert_eq!(csi_esc.byte_offset, 6);
+    assert_eq!(csi_esc.sentinel, "CSI-SYNC-BEGIN");
 }
 
 // =============================================================================
@@ -782,6 +1115,8 @@ fn failing_controls_detect_cell_divergence_and_host_escape() {
 #[cfg(feature = "render-thread")]
 #[test]
 fn render_thread_host_presenter_coverage_and_fault_propagation() {
+    use std::sync::{Arc, Mutex};
+
     use ftui::{RenderThreadPresenter, TerminalWriter, UiAnchor};
     use ftui_pty::virtual_terminal::VirtualTerminal;
 
@@ -817,9 +1152,11 @@ fn render_thread_host_presenter_coverage_and_fault_propagation() {
         }
     }
 
-    // 2a. Happy path: decode emitted ANSI bytes via VirtualTerminal and verify
-    // rendered rows against the independent expected-result oracle.
+    // 2a. AltScreen path: decode emitted ANSI bytes via VirtualTerminal and
+    // verify rendered rows against the independent expected-result oracle.
     let bytes = Arc::new(Mutex::new(Vec::new()));
+    let mut caps = TerminalCapabilities::basic();
+    caps.osc52_clipboard = true;
     let writer = TerminalWriter::new(
         SharedSink {
             bytes: Arc::clone(&bytes),
@@ -827,7 +1164,7 @@ fn render_thread_host_presenter_coverage_and_fault_propagation() {
         },
         ScreenMode::AltScreen,
         UiAnchor::Bottom,
-        TerminalCapabilities::basic(),
+        caps,
     );
     let presenter = RenderThreadPresenter::start(writer).expect("start RenderThreadPresenter");
     let events = ScriptedEventSource::new(
@@ -878,8 +1215,77 @@ fn render_thread_host_presenter_coverage_and_fault_propagation() {
         "render-thread output missing OSC 52 payload"
     );
 
-    // 2b. Fault propagation: write failure on background render thread surfaces
-    // through Program::run(), invokes on_error, and still executes on_shutdown.
+    // 2b. Inline path: verify log delivery, Strip/SgrOnly sanitization, resize,
+    // and on_shutdown log emission through RenderThreadPresenter.
+    let inline_bytes = Arc::new(Mutex::new(Vec::new()));
+    let inline_writer = TerminalWriter::new(
+        SharedSink {
+            bytes: Arc::clone(&inline_bytes),
+            fail_writes: false,
+        },
+        ScreenMode::Inline {
+            ui_height: INLINE_UI_HEIGHT,
+        },
+        UiAnchor::Bottom,
+        TerminalCapabilities::basic(),
+    );
+    let inline_presenter =
+        RenderThreadPresenter::start(inline_writer).expect("start inline RenderThreadPresenter");
+    let inline_events = ScriptedEventSource::new(
+        INITIAL_COLS,
+        INITIAL_ROWS,
+        [
+            Event::Key(KeyEvent::new(KeyCode::Char('+'))),
+            Event::Resize {
+                width: RESIZED_COLS,
+                height: RESIZED_ROWS,
+            },
+            Event::Key(KeyEvent::new(KeyCode::Char('q'))),
+        ],
+    );
+    let mut inline_prog = Program::with_event_source(
+        Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+        inline_events,
+        BackendFeatures::default(),
+        inline_presenter,
+        fixture_program_config(ScreenMode::Inline {
+            ui_height: INLINE_UI_HEIGHT,
+        }),
+    )
+    .expect("construct inline render-thread program");
+    inline_prog
+        .run()
+        .expect("inline render-thread program runs cleanly");
+    let inline_raw = inline_bytes.lock().expect("lock inline ANSI").clone();
+    let inline_lossy = String::from_utf8_lossy(&inline_raw);
+    assert!(
+        inline_lossy.contains(SENTINEL_LOG_INIT_CLEAN),
+        "inline render-thread missing init log"
+    );
+    assert!(
+        inline_lossy.contains(SENTINEL_LOG_STEP_1),
+        "inline render-thread missing step log"
+    );
+    assert!(
+        inline_lossy.contains(SENTINEL_LOG_SGR_CLEAN),
+        "inline render-thread missing SGR-sanitized log"
+    );
+    assert!(
+        !inline_lossy.contains(SENTINEL_LOG_INIT_RAW),
+        "inline render-thread failed to strip CSI 2J from Cmd::log"
+    );
+    assert!(
+        inline_lossy.contains(SENTINEL_SHUTDOWN),
+        "inline render-thread missing on_shutdown log"
+    );
+    assert!(
+        inline_lossy.contains("52x4 state=52x8"),
+        "inline render-thread missing post-resize frame"
+    );
+
+    // 2c. Fault propagation: write failure on background render thread surfaces
+    // the exact injected sink error through Program::run(), invokes on_error,
+    // and still executes on_shutdown.
     let failing_writer = TerminalWriter::new(
         SharedSink {
             bytes: Arc::new(Mutex::new(Vec::new())),
@@ -911,22 +1317,29 @@ fn render_thread_host_presenter_coverage_and_fault_propagation() {
         .run()
         .expect_err("render-thread writer failure must propagate");
     assert!(
-        err.to_string().contains("ucr11-render-thread-sink-fault")
-            || err.kind() == io::ErrorKind::BrokenPipe,
-        "unexpected render-thread fault error: {err}"
+        err.to_string().contains("ucr11-render-thread-sink-fault"),
+        "expected injected sink fault message, got: {err}"
     );
     assert_eq!(failing_prog.model().shutdown_calls, 1);
     assert!(
-        !failing_prog.model().errors.is_empty(),
-        "render-thread fault must notify Model::on_error"
+        failing_prog
+            .model()
+            .errors
+            .iter()
+            .any(|m| m.contains("ucr11-render-thread-sink-fault")),
+        "render-thread fault must report sink error to Model::on_error, got {:?}",
+        failing_prog.model().errors
     );
+
+    // 2d. Isolated subprocess confirms zero stdout/stderr escape on render-thread host.
+    assert_isolated_host_has_no_output_escape("render_thread");
 }
 
 // =============================================================================
 // Hosts 3 & 4: Live Unix PTY hosts (`native-tty` and `crossterm`)
 // =============================================================================
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "native-backend", feature = "crossterm")))]
 mod unix_pty_hosts {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
@@ -1055,7 +1468,6 @@ mod unix_pty_hosts {
                 let res = prog.run();
                 send_summary(&mut summary_stream, &res, prog.model(), prog.presenter());
             }
-            #[cfg(feature = "native-backend")]
             "default_open" => {
                 let mut prog = Program::open_with_presenter(model, cfg, presenter)
                     .expect("open default backend program with presenter");
@@ -1164,7 +1576,13 @@ mod unix_pty_hosts {
         let mut line = String::new();
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).expect("read control line");
+            let n = match reader.read_line(&mut line) {
+                Ok(n) => n,
+                Err(err) => panic!(
+                    "read control line failed ({host}, fail_at={fail_at:?}): {err}\nPTY output:\n{}",
+                    String::from_utf8_lossy(&session.read_output())
+                ),
+            };
             if n == 0 {
                 break;
             }
@@ -1173,11 +1591,12 @@ mod unix_pty_hosts {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
                 let frame_idx: usize = parts[0].parse().expect("frame idx");
                 let cols: u16 = parts[1].parse().expect("cols");
+                let count_tag = parts.get(3).copied().unwrap_or("");
                 if fail_at == FailAt::None {
                     if frame_idx == 0 && !sent_plus {
                         sent_plus = true;
                         session.send_input(b"+").expect("send '+'");
-                    } else if frame_idx >= 1 && !sent_resize {
+                    } else if count_tag == "1" && !sent_resize {
                         sent_resize = true;
                         session
                             .master()
@@ -1193,8 +1612,8 @@ mod unix_pty_hosts {
                         session.send_input(b"q").expect("send 'q'");
                     }
                 } else if !sent_quit {
-                    // For shutdown/osc52/flush faults, drive '+' then 'q' so the
-                    // target hook executes cleanly.
+                    // For Osc52/Flush/BeginShutdown faults, drive '+' then 'q' so
+                    // the target presenter hook executes cleanly.
                     if !sent_plus {
                         sent_plus = true;
                         let _ = session.send_input(b"+");
@@ -1335,15 +1754,19 @@ mod unix_pty_hosts {
             String::from_utf8_lossy(&report.pty_bytes)
         );
 
-        // 2. Presenter failure propagation inside live PTY (present + shutdown).
+        // 2. Presenter failure propagation inside live PTY across all five hooks.
         for (fault, needle) in [
             (FailAt::Present, "ucr11-injected-present-fault"),
+            (FailAt::Log, "ucr11-injected-log-fault"),
+            (FailAt::Osc52, "ucr11-injected-osc52-fault"),
+            (FailAt::Flush, "ucr11-injected-flush-fault"),
             (FailAt::BeginShutdown, "ucr11-injected-shutdown-fault"),
         ] {
             let fault_report = run_pty_host_scenario(host, fault, false);
-            let err_msg = fault_report
-                .run_result
-                .expect_err(&format!("{host}: fault {fault:?} must return Err"));
+            let err_msg = match fault_report.run_result {
+                Ok(()) => panic!("{host}: fault {fault:?} must return Err"),
+                Err(msg) => msg,
+            };
             assert!(
                 err_msg.contains(needle),
                 "{host}: fault {fault:?} expected '{needle}' in '{err_msg}'"
@@ -1365,9 +1788,9 @@ mod unix_pty_hosts {
         // 3. Failing control inside live PTY: deliberate leak to stdout MUST be
         //    caught by the host-output escape detector.
         let leak_report = run_pty_host_scenario(host, FailAt::None, true);
-        let escape = detect_host_output_escape(&leak_report.pty_bytes).expect(&format!(
-            "{host}: failing leak control MUST be detected by escape detector"
-        ));
+        let Some(escape) = detect_host_output_escape(&leak_report.pty_bytes) else {
+            panic!("{host}: failing leak control MUST be detected by escape detector");
+        };
         assert_eq!(escape.sentinel, "UCR11-FRAME");
     }
 
@@ -1375,17 +1798,14 @@ mod unix_pty_hosts {
     #[test]
     fn native_tty_pty_host_presenter_coverage_escape_detector_and_failing_control() {
         verify_live_pty_host("native");
-        // Also verify `Program::open_with_presenter` dispatches through the same
-        // live native backend path on Unix default builds.
-        let report = run_pty_host_scenario("default_open", FailAt::None, false);
-        assert_eq!(report.run_result, Ok(()));
-        assert_eq!(detect_host_output_escape(&report.pty_bytes), None);
-        assert_eq!(report.presenter_shutdown_calls, 1);
+        verify_live_pty_host("default_open");
     }
 
     #[cfg(feature = "crossterm")]
     #[test]
     fn crossterm_pty_host_presenter_coverage_escape_detector_and_failing_control() {
         verify_live_pty_host("crossterm");
+        #[cfg(not(feature = "native-backend"))]
+        verify_live_pty_host("default_open");
     }
 }

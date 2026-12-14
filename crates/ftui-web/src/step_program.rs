@@ -173,7 +173,7 @@ impl<M: Model> StepProgram<M, WebPresenter> {
     #[must_use]
     pub fn new(model: M, width: u16, height: u16) -> Self {
         let (width, height) = clamp_terminal_size(width, height);
-        Self::with_backend(model, WebBackend::new(width, height))
+        Self::with_backend_inner(model, WebBackend::new(width, height), false)
     }
 
     /// Take the captured outputs (rendered buffer, logs), leaving empty defaults.
@@ -197,16 +197,25 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
     #[must_use]
     pub fn with_presenter(model: M, width: u16, height: u16, presenter: P) -> Self {
         let (width, height) = clamp_terminal_size(width, height);
-        Self::with_backend(model, WebBackend::with_presenter(width, height, presenter))
+        Self::with_backend_inner(
+            model,
+            WebBackend::with_presenter(width, height, presenter),
+            false,
+        )
     }
 
     /// Create a step program with an existing [`WebBackend`].
     #[must_use]
-    pub fn with_backend(model: M, mut backend: WebBackend<P>) -> Self {
+    pub fn with_backend(model: M, backend: WebBackend<P>) -> Self {
+        Self::with_backend_inner(model, backend, true)
+    }
+
+    #[must_use]
+    fn with_backend_inner(model: M, mut backend: WebBackend<P>, sync_presenter: bool) -> Self {
         let (raw_width, raw_height) = backend.events_mut().size().unwrap_or((80, 24));
         let (width, height) = clamp_terminal_size(raw_width, raw_height);
         backend.events_mut().set_size(width, height);
-        if (width, height) != (raw_width, raw_height) {
+        if sync_presenter || (width, height) != (raw_width, raw_height) {
             backend.presenter_mut().resize(width, height);
         }
         let initial_clock = backend.clock.now_mono();
@@ -759,6 +768,7 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             }
         }
         self.running = false;
+        self.backend.events.set_size(self.width, self.height);
         if let Some(err) = shutdown_error {
             self.invoke_error_hook(&err.to_string(), true);
             return Err(err);
@@ -989,9 +999,17 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             Some(BufferDiff::compute(dbl.previous(), dbl.current()))
         };
 
-        self.backend
-            .presenter_mut()
-            .present_ui(dbl.current(), diff.as_ref(), full_repaint)?;
+        if let Err(err) =
+            self.backend
+                .presenter_mut()
+                .present_ui(dbl.current(), diff.as_ref(), full_repaint)
+        {
+            // Keep retry state sound: do not leave an unpresented buffer as the
+            // next frame's diff baseline or drop pending geometry markers.
+            self.pending_geometry_transition = geometry_transition;
+            self.dbl_buf = None;
+            return Err(err);
+        }
 
         if let Some(transition) = geometry_transition {
             self.emit_geometry_transition_markers(transition)?;
@@ -1110,8 +1128,17 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             return;
         }
         self.handling_error = true;
+        let was_running = self.running;
+        if allow_during_shutdown {
+            // Allow `Cmd::Batch`/`Cmd::Sequence` returned by `Model::on_error`
+            // during teardown to run to completion (matching native `Program`).
+            self.running = true;
+        }
         let cmd = self.model.on_error(msg);
         let _ = self.execute_cmd(cmd);
+        if allow_during_shutdown {
+            self.running = was_running && self.running;
+        }
         self.handling_error = false;
     }
 

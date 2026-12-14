@@ -3,12 +3,12 @@
 //! FrankenOS UCR-11 (`bd-fos-ucr-11-9rj`, ref `frankenos/fos-fyo2k`):
 //! Exported-boundary presenter coverage on the Web/WASM `StepProgram` host.
 //!
-//! Enters strictly through the exported `ftui_web::{StepProgram, WebBackendError}`
-//! and `ftui_backend::BackendPresenter` boundary, using the same deterministic
-//! fixture and independent expected-result oracle as
-//! `crates/ftui/tests/presenter_host_coverage.rs`.
+//! Enters strictly through the exported `ftui_web::{StepProgram, WebBackend,
+//! WebBackendError, WebPresenter}` and `ftui_backend::BackendPresenter`
+//! boundary, using the same deterministic fixture and independent
+//! expected-result oracle as `crates/ftui/tests/presenter_host_coverage.rs`.
 
-use ftui_backend::BackendPresenter;
+use ftui_backend::{BackendEventSource, BackendPresenter};
 use ftui_core::event::{Event, KeyCode, KeyEvent};
 use ftui_core::geometry::Rect;
 use ftui_core::terminal_capabilities::TerminalCapabilities;
@@ -19,7 +19,7 @@ use ftui_render::grapheme_pool::GraphemePool;
 use ftui_render::link_registry::LinkRegistry;
 use ftui_runtime::{Cmd, Model};
 use ftui_web::step_program::StepProgram;
-use ftui_web::{WebBackendError, WebPresenter};
+use ftui_web::{WebBackend, WebBackendError, WebPresenter};
 
 const INITIAL_COLS: u16 = 48;
 const INITIAL_ROWS: u16 = 6;
@@ -40,7 +40,9 @@ const SENTINEL_SHUTDOWN: &str = "UCR11-SHUTDOWN:done";
 enum FailAt {
     None,
     Present,
+    PresentOnce,
     Log,
+    LogAfter(usize),
     Flush,
     BeginShutdown,
 }
@@ -50,6 +52,8 @@ struct Ucr11WebFixtureModel {
     state_size: (u16, u16),
     errors: Vec<String>,
     shutdown_calls: usize,
+    emit_batch_on_error: bool,
+    error_batch_tags: Vec<&'static str>,
 }
 
 impl Ucr11WebFixtureModel {
@@ -59,6 +63,8 @@ impl Ucr11WebFixtureModel {
             state_size: initial_size,
             errors: Vec::new(),
             shutdown_calls: 0,
+            emit_batch_on_error: false,
+            error_batch_tags: Vec::new(),
         }
     }
 }
@@ -92,6 +98,20 @@ impl Model for Ucr11WebFixtureModel {
                     Cmd::log(format!("UCR11-LOG-STEP:{}", self.count)),
                     Cmd::log_sgr_only(SENTINEL_LOG_SGR_RAW),
                 ])
+            }
+            Event::Key(KeyEvent {
+                code: KeyCode::Char('1'),
+                ..
+            }) => {
+                self.error_batch_tags.push("first");
+                Cmd::none()
+            }
+            Event::Key(KeyEvent {
+                code: KeyCode::Char('2'),
+                ..
+            }) => {
+                self.error_batch_tags.push("second");
+                Cmd::none()
             }
             Event::Resize { width, height } => {
                 self.state_size = (width, height);
@@ -127,7 +147,14 @@ impl Model for Ucr11WebFixtureModel {
 
     fn on_error(&mut self, msg: &str) -> Cmd<Self::Message> {
         self.errors.push(msg.to_owned());
-        Cmd::none()
+        if self.emit_batch_on_error {
+            Cmd::batch(vec![
+                Cmd::msg(Event::Key(KeyEvent::new(KeyCode::Char('1')))),
+                Cmd::msg(Event::Key(KeyEvent::new(KeyCode::Char('2')))),
+            ])
+        } else {
+            Cmd::none()
+        }
     }
 
     fn on_shutdown(&mut self) -> Cmd<Self::Message> {
@@ -216,6 +243,7 @@ struct RecordingWebPresenter {
     flush_calls: usize,
     begin_shutdown_calls: usize,
     fail_at: FailAt,
+    present_failures_emitted: usize,
 }
 
 impl RecordingWebPresenter {
@@ -230,6 +258,7 @@ impl RecordingWebPresenter {
             flush_calls: 0,
             begin_shutdown_calls: 0,
             fail_at,
+            present_failures_emitted: 0,
         }
     }
 }
@@ -242,10 +271,18 @@ impl BackendPresenter for RecordingWebPresenter {
     }
 
     fn write_log(&mut self, text: &str) -> Result<(), Self::Error> {
-        if self.fail_at == FailAt::Log {
-            return Err(WebBackendError::Presenter(
-                "ucr11-web-injected-log-fault".to_owned(),
-            ));
+        match self.fail_at {
+            FailAt::Log => {
+                return Err(WebBackendError::Presenter(
+                    "ucr11-web-injected-log-fault".to_owned(),
+                ));
+            }
+            FailAt::LogAfter(threshold) if self.logs.len() >= threshold => {
+                return Err(WebBackendError::Presenter(
+                    "ucr11-web-injected-step-log-fault".to_owned(),
+                ));
+            }
+            _ => {}
         }
         self.logs.push(text.to_owned());
         Ok(())
@@ -257,10 +294,21 @@ impl BackendPresenter for RecordingWebPresenter {
         _diff: Option<&BufferDiff>,
         full_repaint_hint: bool,
     ) -> Result<(), Self::Error> {
-        if self.fail_at == FailAt::Present {
-            return Err(WebBackendError::Presenter(
-                "ucr11-web-injected-present-fault".to_owned(),
-            ));
+        match self.fail_at {
+            FailAt::Present => {
+                return Err(WebBackendError::Presenter(
+                    "ucr11-web-injected-present-fault".to_owned(),
+                ));
+            }
+            FailAt::PresentOnce
+                if self.present_failures_emitted == 0 && !self.frames.is_empty() =>
+            {
+                self.present_failures_emitted += 1;
+                return Err(WebBackendError::Presenter(
+                    "ucr11-web-transient-present-fault".to_owned(),
+                ));
+            }
+            _ => {}
         }
         self.frames.push((
             buf.width(),
@@ -302,6 +350,27 @@ impl BackendPresenter for RecordingWebPresenter {
         }
         Ok(())
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "entry point: spawned in an isolated subprocess to verify zero host stdout/stderr escape"]
+fn ucr11_web_isolated_escape_child() {
+    let mut prog = StepProgram::with_presenter(
+        Ucr11WebFixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+        INITIAL_COLS,
+        INITIAL_ROWS,
+        RecordingWebPresenter::new(FailAt::None),
+    );
+    prog.init().expect("init");
+    prog.push_event(Event::Key(KeyEvent::new(KeyCode::Char('+'))))
+        .expect("push '+'");
+    prog.step().expect("step '+'");
+    prog.resize(RESIZED_COLS, RESIZED_ROWS).expect("resize");
+    prog.step().expect("step resize");
+    prog.push_event(Event::Key(KeyEvent::new(KeyCode::Char('q'))))
+        .expect("push 'q'");
+    prog.step().expect("step 'q'");
 }
 
 #[test]
@@ -388,6 +457,36 @@ fn web_step_program_presenter_coverage_and_oracle_parity() {
     );
     assert_eq!(presenter.flush_calls, 1);
     assert_eq!(presenter.begin_shutdown_calls, 1);
+
+    // Subprocess confirms zero fixture bytes escape to host stdout/stderr.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "ucr11_web_isolated_escape_child",
+                "--nocapture",
+                "--test-threads=1",
+                "-q",
+            ])
+            .output()
+            .expect("spawn isolated web host child");
+        assert!(output.status.success());
+        let combined = [output.stdout, output.stderr].concat();
+        for needle in [
+            SENTINEL_FRAME_PREFIX.as_bytes(),
+            SENTINEL_SIZE_PREFIX.as_bytes(),
+            b"UCR11-LOG-",
+            SENTINEL_SHUTDOWN.as_bytes(),
+        ] {
+            assert!(
+                !combined.windows(needle.len()).any(|w| w == needle),
+                "web StepProgram leaked sentinel {:?} into host stdout/stderr",
+                String::from_utf8_lossy(needle)
+            );
+        }
+    }
 }
 
 #[test]
@@ -421,8 +520,24 @@ fn web_step_program_default_web_presenter_matches_oracle() {
             SENTINEL_LOG_SGR_CLEAN,
         ]
     );
-    // Verify default type parameter resolves to WebPresenter.
     let _presenter: &WebPresenter = prog.presenter();
+
+    // Verify `with_backend` reconciles mismatched event-source and presenter sizes.
+    let mut backend = WebBackend::with_presenter(
+        INITIAL_COLS,
+        INITIAL_ROWS,
+        RecordingWebPresenter::new(FailAt::None),
+    );
+    backend.events_mut().set_size(RESIZED_COLS, RESIZED_ROWS);
+    let synced = StepProgram::with_backend(
+        Ucr11WebFixtureModel::new((RESIZED_COLS, RESIZED_ROWS)),
+        backend,
+    );
+    assert_eq!(
+        synced.presenter().resizes.last(),
+        Some(&(RESIZED_COLS, RESIZED_ROWS)),
+        "StepProgram::with_backend must sync presenter to event-source size"
+    );
 }
 
 #[test]
@@ -446,7 +561,55 @@ fn web_step_program_propagates_presenter_failures_and_completes_teardown() {
             .any(|m| m.contains("ucr11-web-injected-present-fault"))
     );
 
-    // 2. Log fault during init().
+    // 2. Transient present_ui failure during resize step() preserves retry
+    //    semantics (no corrupted diff baseline, full repaint + geometry markers
+    //    re-emitted on the next step).
+    let mut retry_prog = StepProgram::with_presenter(
+        Ucr11WebFixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+        INITIAL_COLS,
+        INITIAL_ROWS,
+        RecordingWebPresenter::new(FailAt::PresentOnce),
+    );
+    retry_prog.init().expect("init before transient fault");
+    retry_prog
+        .resize(RESIZED_COLS, RESIZED_ROWS)
+        .expect("queue resize");
+    let err = retry_prog
+        .step()
+        .expect_err("transient present fault must propagate from step()");
+    assert!(
+        err.to_string()
+            .contains("ucr11-web-transient-present-fault")
+    );
+    // Retry step() must force a full repaint and emit the geometry markers.
+    let recovered = retry_prog.step().expect("retry step succeeds");
+    assert!(recovered.rendered);
+    let last_frame = retry_prog
+        .presenter()
+        .frames
+        .last()
+        .expect("recovered frame");
+    assert!(
+        last_frame.3,
+        "retry after present_ui error must full-repaint"
+    );
+    assert_eq!(
+        first_frame_divergence(
+            &expected_frame_rows(0, RESIZED_COLS, RESIZED_ROWS, (RESIZED_COLS, RESIZED_ROWS)),
+            &last_frame.2
+        ),
+        None
+    );
+    assert!(
+        retry_prog
+            .presenter()
+            .logs
+            .iter()
+            .any(|l| l.contains(r#""event":"diff_baseline_reset""#)),
+        "geometry reset marker must not be lost after transient present_ui error"
+    );
+
+    // 3. Log fault during init().
     let mut log_prog = StepProgram::with_presenter(
         Ucr11WebFixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
         INITIAL_COLS,
@@ -465,10 +628,39 @@ fn web_step_program_propagates_presenter_failures_and_completes_teardown() {
             .any(|m| m.contains("ucr11-web-injected-log-fault"))
     );
 
-    // 3. Flush fault during Cmd::Quit shutdown must STILL call begin_shutdown()
-    //    and report to on_error.
-    let mut flush_prog = StepProgram::with_presenter(
+    // 4. Log fault during step() (when emitting geometry transition markers).
+    let mut step_log_prog = StepProgram::with_presenter(
         Ucr11WebFixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+        INITIAL_COLS,
+        INITIAL_ROWS,
+        RecordingWebPresenter::new(FailAt::LogAfter(1)),
+    );
+    step_log_prog.init().expect("init logs 1 line");
+    step_log_prog
+        .resize(RESIZED_COLS, RESIZED_ROWS)
+        .expect("queue resize");
+    let err = step_log_prog
+        .step()
+        .expect_err("geometry marker write_log fault must propagate from step()");
+    assert!(
+        err.to_string()
+            .contains("ucr11-web-injected-step-log-fault")
+    );
+    assert!(
+        step_log_prog
+            .model()
+            .errors
+            .iter()
+            .any(|m| m.contains("ucr11-web-injected-step-log-fault"))
+    );
+
+    // 5. Flush fault during Cmd::Quit shutdown must STILL call begin_shutdown(),
+    //    reconcile backend event size against queued post-quit resizes, run all
+    //    commands in `on_error`'s `Cmd::Batch`, and invoke `on_error` once.
+    let mut flush_model = Ucr11WebFixtureModel::new((INITIAL_COLS, INITIAL_ROWS));
+    flush_model.emit_batch_on_error = true;
+    let mut flush_prog = StepProgram::with_presenter(
+        flush_model,
         INITIAL_COLS,
         INITIAL_ROWS,
         RecordingWebPresenter::new(FailAt::Flush),
@@ -477,6 +669,9 @@ fn web_step_program_propagates_presenter_failures_and_completes_teardown() {
     flush_prog
         .push_event(Event::Key(KeyEvent::new(KeyCode::Char('q'))))
         .expect("push 'q'");
+    flush_prog
+        .resize(RESIZED_COLS, RESIZED_ROWS)
+        .expect("queue post-quit resize");
     let err = flush_prog
         .step()
         .expect_err("flush fault during quit must propagate from step()");
@@ -493,8 +688,18 @@ fn web_step_program_propagates_presenter_failures_and_completes_teardown() {
         1,
         "on_error must be invoked once (no double invocation)"
     );
+    assert_eq!(
+        flush_prog.model().error_batch_tags,
+        vec!["first", "second"],
+        "Cmd::Batch returned by Model::on_error during shutdown must run to completion"
+    );
+    assert_eq!(
+        flush_prog.backend_mut().events_mut().size().unwrap(),
+        (INITIAL_COLS, INITIAL_ROWS),
+        "queued post-quit resize must be reconciled back to last processed size even on shutdown error"
+    );
 
-    // 4. BeginShutdown fault during explicit shutdown().
+    // 6. BeginShutdown fault during explicit shutdown().
     let mut shutdown_prog = StepProgram::with_presenter(
         Ucr11WebFixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
         INITIAL_COLS,
