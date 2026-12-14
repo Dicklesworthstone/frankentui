@@ -56,14 +56,14 @@ const QUIT_BTN_ID: u64 = 400;
 
 #[derive(Debug, Clone)]
 enum WorkbenchMsg {
-    Event(Event),
+    Event,
     PoliteBurst(u32),
     AssertiveAlert(String),
 }
 
 impl From<Event> for WorkbenchMsg {
-    fn from(event: Event) -> Self {
-        Self::Event(event)
+    fn from(_: Event) -> Self {
+        Self::Event
     }
 }
 
@@ -104,7 +104,7 @@ impl Model for WorkbenchModel {
 
     fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
         match msg {
-            WorkbenchMsg::Event(_) => Cmd::none(),
+            WorkbenchMsg::Event => Cmd::none(),
             WorkbenchMsg::PoliteBurst(seq) => {
                 self.polite_status = format!("Background refresh #{seq}");
                 Cmd::none()
@@ -435,11 +435,12 @@ fn in_process_bridge_covers_navigation_editing_modal_palette_and_reduced_motion(
         .iter()
         .find(|p| p["kind"] == "tree_update")
         .expect("tree_update after edit");
+    let input_id_str = INPUT_ID.to_string();
     let input_node = edit_update["nodes"]
         .as_array()
         .expect("nodes")
         .iter()
-        .find(|n| n["id"] == INPUT_ID.to_string())
+        .find(|n| n["id"].as_str() == Some(input_id_str.as_str()))
         .expect("input node");
     assert_eq!(input_node["state"]["value_text"], "Quarterly Review");
     assert_eq!(input_node["description"], "selection 0:9");
@@ -773,7 +774,15 @@ fn real_unix_socket_bridge_roundtrip_reconnect_resync_and_malformed_rejection() 
     use ftui_runtime::{BackendFeatures, HeadlessEventSource, UnixA11yBridgeClient};
     use std::os::unix::fs::PermissionsExt;
 
-    let socket_path = std::env::temp_dir().join(format!(
+    let base_dir = {
+        let candidate = std::env::temp_dir();
+        if candidate.as_os_str().len() <= 60 {
+            candidate
+        } else {
+            std::path::PathBuf::from("/tmp")
+        }
+    };
+    let socket_path = base_dir.join(format!(
         "ftui_a11y_{:x}_{:x}.sock",
         std::process::id(),
         std::time::SystemTime::now()
@@ -782,27 +791,38 @@ fn real_unix_socket_bridge_roundtrip_reconnect_resync_and_malformed_rejection() 
             .as_nanos()
     ));
 
-    let events = HeadlessEventSource::new(80, 24, BackendFeatures::default());
-    let writer = TerminalWriter::new(
-        Vec::new(),
-        ScreenMode::AltScreen,
-        UiAnchor::Bottom,
-        TerminalCapabilities::basic(),
-    );
-    let mut config = ProgramConfig::fullscreen()
-        .with_a11y_bridge(A11yBridgeConfig::unix_socket("unix-e2e", &socket_path));
-    config.intercept_signals = false;
-    config.job_control = false;
-    config.poll_timeout = Duration::from_millis(5);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let thread_socket_path = socket_path.clone();
+    let run_handle = std::thread::spawn(move || {
+        let events = HeadlessEventSource::new(80, 24, BackendFeatures::default());
+        let writer = TerminalWriter::new(
+            Vec::new(),
+            ScreenMode::AltScreen,
+            UiAnchor::Bottom,
+            TerminalCapabilities::basic(),
+        );
+        let mut config = ProgramConfig::fullscreen().with_a11y_bridge(
+            A11yBridgeConfig::unix_socket("unix-e2e", &thread_socket_path),
+        );
+        config.intercept_signals = false;
+        config.job_control = false;
+        config.poll_timeout = Duration::from_millis(5);
 
-    let mut program = Program::with_event_source(
-        WorkbenchModel::new(),
-        events,
-        BackendFeatures::default(),
-        TerminalPresenter::new(writer),
-        config,
-    )
-    .expect("start program with unix a11y bridge");
+        let mut program = Program::with_event_source(
+            WorkbenchModel::new(),
+            events,
+            BackendFeatures::default(),
+            TerminalPresenter::new(writer),
+            config,
+        )
+        .expect("start program with unix a11y bridge");
+        let _ = ready_tx.send(());
+        program.run()
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("program bound unix a11y bridge socket");
 
     // Verify owner-only 0o600 permissions on the Unix domain socket.
     let mode = std::fs::metadata(&socket_path)
@@ -811,8 +831,6 @@ fn real_unix_socket_bridge_roundtrip_reconnect_resync_and_malformed_rejection() 
         .mode()
         & 0o777;
     assert_eq!(mode, 0o600, "a11y bridge socket must be 0o600 owner-only");
-
-    let run_handle = std::thread::spawn(move || program.run());
 
     // Helper to wait for a packet matching a predicate.
     fn read_until(
@@ -885,11 +903,12 @@ fn real_unix_socket_bridge_roundtrip_reconnect_resync_and_malformed_rejection() 
     assert_eq!(hello2["kind"], "hello");
     let snap2 = read_until(&mut client2, |v| v["kind"] == "tree_snapshot");
     assert_eq!(snap2["focus_id"], INPUT_ID.to_string());
+    let input_id_str = INPUT_ID.to_string();
     let edited_node = snap2["nodes"]
         .as_array()
         .expect("nodes")
         .iter()
-        .find(|n| n["id"] == INPUT_ID.to_string())
+        .find(|n| n["id"].as_str() == Some(input_id_str.as_str()))
         .expect("input node in resynced snapshot");
     assert_eq!(edited_node["state"]["value_text"], "Live Socket Edit");
 
