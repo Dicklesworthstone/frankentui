@@ -12816,31 +12816,53 @@ mod tests {
             .expect("initial tree_snapshot");
         let nodes = snap["nodes"].as_array().expect("nodes array");
 
-        // Locate the live A11y status button emitted by showcase chrome.
-        let a11y_btn_id = nodes
+        // Locate live status-bar toggle buttons emitted by showcase chrome.
+        let help_btn_id = nodes
             .iter()
-            .find(|n| n["name"] == "Toggle Accessibility Panel")
+            .find(|n| n["name"] == "Toggle Help")
             .and_then(|n| n["id"].as_str())
-            .expect("Toggle Accessibility Panel node in showcase tree")
+            .expect("Toggle Help node in showcase tree")
+            .to_owned();
+        let palette_btn_id = nodes
+            .iter()
+            .find(|n| n["name"] == "Toggle Command Palette")
+            .and_then(|n| n["id"].as_str())
+            .expect("Toggle Command Palette node in showcase tree")
             .to_owned();
 
-        // 1. Activate the status button over the bridge -> opens A11y panel overlay.
+        // 1. Activate Help toggle over the bridge -> opens help overlay; dismiss closes it.
         client.send_raw_line(&format!(
-            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":1,"target_id":"{a11y_btn_id}","action":"activate"}}"#
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":1,"target_id":"{help_btn_id}","action":"activate"}}"#
         ));
         program
             .step_headless_a11y_actions(Duration::from_millis(50))
-            .expect("activate a11y button");
-        assert!(program.model().a11y_panel_visible);
+            .expect("activate help button");
+        assert!(program.model().help_visible);
 
-        // 2. Dismiss overlay over the bridge -> closes A11y panel cleanly.
         client.send_raw_line(&format!(
-            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":2,"target_id":"{a11y_btn_id}","action":"dismiss"}}"#
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":2,"target_id":"{help_btn_id}","action":"dismiss"}}"#
         ));
         program
             .step_headless_a11y_actions(Duration::from_millis(50))
-            .expect("dismiss a11y panel");
-        assert!(!program.model().a11y_panel_visible);
+            .expect("dismiss help overlay");
+        assert!(!program.model().help_visible);
+
+        // 2. Activate Command Palette button -> opens palette; dismiss closes it.
+        client.send_raw_line(&format!(
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":3,"target_id":"{palette_btn_id}","action":"activate"}}"#
+        ));
+        program
+            .step_headless_a11y_actions(Duration::from_millis(50))
+            .expect("activate palette button");
+        assert!(program.model().command_palette.is_visible());
+
+        client.send_raw_line(&format!(
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":4,"target_id":"{palette_btn_id}","action":"dismiss"}}"#
+        ));
+        program
+            .step_headless_a11y_actions(Duration::from_millis(50))
+            .expect("dismiss palette overlay");
+        assert!(!program.model().command_palette.is_visible());
 
         // 3. Activate another chrome tab from the snapshot -> switches active screen.
         let other_tab = nodes
@@ -12867,7 +12889,7 @@ mod tests {
             .to_owned();
 
         client.send_raw_line(&format!(
-            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":3,"target_id":"{other_tab}","action":"activate"}}"#
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":5,"target_id":"{other_tab}","action":"activate"}}"#
         ));
         program
             .step_headless_a11y_actions(Duration::from_millis(50))
