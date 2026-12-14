@@ -32,6 +32,7 @@ OPTIONS:
     --tour-start-step=N  Start tour at step N, 1-indexed (default: 1)
     --mouse=MODE         Mouse capture mode: 'on', 'off', or 'auto' (default: auto)
     --no-mouse           Alias for --mouse=off
+    --a11y-bridge-socket=PATH Listen for a local AT host adapter on Unix socket PATH (0o600)
     --pane-workspace=PATH Persist Layout Lab pane workspace JSON
     --pane-strategy=MODE  Layout Lab: checkpointed (default), persistent, adaptive, conservative
     --pane-max-bytes=N   Modeled pane history byte limit (default: 0 = unbounded)
@@ -169,6 +170,9 @@ pub struct Opts {
     /// Mouse capture mode: "on", "off", or "auto".
     /// Auto means AltScreen=on, Inline=off.
     pub mouse_mode: String,
+    /// Optional local Unix domain socket path for the assistive-technology
+    /// host-adapter bridge (`ftui-a11y-bridge-v1`).
+    pub a11y_bridge_socket: Option<String>,
     /// Auto-exit after this many milliseconds (0 = disabled).
     pub exit_after_ms: u64,
     /// Optional Layout Lab pane workspace JSON path for terminal persistence.
@@ -232,6 +236,7 @@ impl Default for Opts {
             tour_speed: 1.0,
             tour_start_step: 1,
             mouse_mode: "auto".into(),
+            a11y_bridge_socket: None,
             exit_after_ms: 0,
             pane_workspace: None,
             pane_execution_policy: None,
@@ -554,6 +559,15 @@ impl Opts {
                                 });
                             }
                         }
+                    } else if let Some(val) = other.strip_prefix("--a11y-bridge-socket=") {
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            return Err(ParseError::InvalidValue {
+                                flag: "--a11y-bridge-socket",
+                                value: val.to_string(),
+                            });
+                        }
+                        opts.a11y_bridge_socket = Some(trimmed.to_string());
                     } else if let Some(val) = other.strip_prefix("--pane-workspace=") {
                         if !val.trim().is_empty() {
                             opts.pane_workspace = Some(val.to_string());
@@ -1314,5 +1328,24 @@ mod tests {
         assert_eq!(on.mouse_capture_policy(), MouseCapturePolicy::On);
         assert_eq!(off.mouse_capture_policy(), MouseCapturePolicy::Off);
         assert_eq!(auto.mouse_capture_policy(), MouseCapturePolicy::Auto);
+    }
+
+    #[test]
+    fn a11y_bridge_socket_flag_parses_and_rejects_empty() {
+        let opts = parse_with_env(["--a11y-bridge-socket=/tmp/ftui-a11y.sock"], &[])
+            .expect("valid socket path");
+        assert_eq!(
+            opts.a11y_bridge_socket.as_deref(),
+            Some("/tmp/ftui-a11y.sock")
+        );
+
+        let err = parse_with_env(["--a11y-bridge-socket=   "], &[]).unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::InvalidValue {
+                flag: "--a11y-bridge-socket",
+                value: "   ".to_string(),
+            }
+        );
     }
 }

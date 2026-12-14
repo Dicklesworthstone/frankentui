@@ -76,6 +76,67 @@ const A11Y_SCREEN_TAB_ITEM_BASE: u64 = 0x4348_524D_0000_3000;
 const A11Y_STATUS_BAR_ID: u64 = 0x4348_524D_0000_0004;
 const A11Y_STATUS_BUTTON_BASE: u64 = 0x4348_524D_0000_4000;
 
+/// Chrome element resolved from an accessibility node ID emitted by the
+/// top tab bar, category bar, screen tabs, or status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeA11yTarget {
+    /// Full tab-bar entry selecting a specific screen.
+    Screen(ScreenId),
+    /// Category-bar entry selecting a screen category.
+    Category(ScreenCategory),
+    /// Per-category screen tab at `index` within the active category.
+    CategoryScreenIndex(usize),
+    /// Status-bar Help toggle button.
+    ToggleHelp,
+    /// Status-bar Command Palette toggle button.
+    TogglePalette,
+    /// Status-bar Performance HUD toggle button.
+    TogglePerfHud,
+    /// Status-bar Debug Overlay toggle button.
+    ToggleDebug,
+    /// Status-bar Mouse Capture cycle button.
+    ToggleMouseCapture,
+    /// Status-bar Accessibility Panel toggle button.
+    ToggleA11yPanel,
+}
+
+/// Resolve an accessibility node ID emitted by showcase chrome into its
+/// semantic target.
+#[must_use]
+pub fn resolve_a11y_target(node_id: u64) -> Option<ChromeA11yTarget> {
+    let registry = screens::screen_registry();
+    if let Some(offset) = node_id.checked_sub(A11Y_TAB_ITEM_BASE)
+        && let Ok(idx) = usize::try_from(offset)
+        && let Some(meta) = registry.get(idx)
+    {
+        return Some(ChromeA11yTarget::Screen(meta.id));
+    }
+    if let Some(offset) = node_id.checked_sub(A11Y_CATEGORY_ITEM_BASE)
+        && let Ok(idx) = usize::try_from(offset)
+        && let Some(&category) = ScreenCategory::ALL.get(idx)
+    {
+        return Some(ChromeA11yTarget::Category(category));
+    }
+    if let Some(offset) = node_id.checked_sub(A11Y_SCREEN_TAB_ITEM_BASE)
+        && let Ok(idx) = usize::try_from(offset)
+        && idx < registry.len()
+    {
+        return Some(ChromeA11yTarget::CategoryScreenIndex(idx));
+    }
+    if let Some(offset) = node_id.checked_sub(A11Y_STATUS_BUTTON_BASE) {
+        return match offset {
+            0 => Some(ChromeA11yTarget::ToggleHelp),
+            1 => Some(ChromeA11yTarget::TogglePalette),
+            2 => Some(ChromeA11yTarget::TogglePerfHud),
+            3 => Some(ChromeA11yTarget::ToggleDebug),
+            4 => Some(ChromeA11yTarget::ToggleMouseCapture),
+            5 => Some(ChromeA11yTarget::ToggleA11yPanel),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Convert a hit ID back to a ScreenId if it falls in the tab range.
 pub fn screen_from_hit_id(id: HitId) -> Option<ScreenId> {
     let raw = id.id();

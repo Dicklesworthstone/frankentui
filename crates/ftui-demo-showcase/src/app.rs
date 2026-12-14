@@ -5157,6 +5157,104 @@ impl Model for AppModel {
         Cmd::none()
     }
 
+    fn on_accessibility_action(
+        &mut self,
+        request: ftui_runtime::A11yActionRequest,
+    ) -> (ftui_runtime::A11yActionOutcome, Cmd<Self::Message>) {
+        use crate::chrome::{ChromeA11yTarget, resolve_a11y_target};
+        use ftui_runtime::{A11yAction, A11yActionOutcome};
+
+        match request.action {
+            A11yAction::Dismiss => {
+                if self.command_palette.is_visible() {
+                    self.command_palette.close();
+                    return (A11yActionOutcome::Applied, Cmd::none());
+                }
+                if self.evidence_ledger_visible {
+                    self.evidence_ledger_visible = false;
+                    return (A11yActionOutcome::Applied, Cmd::none());
+                }
+                if self.perf_hud_visible {
+                    self.perf_hud_visible = false;
+                    return (A11yActionOutcome::Applied, Cmd::none());
+                }
+                if self.debug_visible {
+                    self.debug_visible = false;
+                    return (A11yActionOutcome::Applied, Cmd::none());
+                }
+                if self.help_visible {
+                    self.help_visible = false;
+                    return (A11yActionOutcome::Applied, Cmd::none());
+                }
+                if self.a11y_panel_visible {
+                    let cmd = self.update(AppMsg::ToggleA11yPanel);
+                    return (A11yActionOutcome::Applied, cmd);
+                }
+                if self.tour.is_active() {
+                    self.stop_tour(true, "a11y_dismiss");
+                    return (A11yActionOutcome::Applied, Cmd::none());
+                }
+                (A11yActionOutcome::Ignored, Cmd::none())
+            }
+            A11yAction::Activate | A11yAction::Focus => {
+                let is_activate = matches!(request.action, A11yAction::Activate);
+                match resolve_a11y_target(request.target_id) {
+                    Some(ChromeA11yTarget::Screen(id)) => {
+                        let cmd = self.update(AppMsg::SwitchScreen(id));
+                        (A11yActionOutcome::Applied, cmd)
+                    }
+                    Some(ChromeA11yTarget::Category(category)) => {
+                        if let Some(id) = screens::first_in_category(category) {
+                            let cmd = self.update(AppMsg::SwitchScreen(id));
+                            (A11yActionOutcome::Applied, cmd)
+                        } else {
+                            (A11yActionOutcome::Ignored, Cmd::none())
+                        }
+                    }
+                    Some(ChromeA11yTarget::CategoryScreenIndex(idx)) => {
+                        let category = screens::screen_meta(self.display_screen()).category;
+                        if let Some(meta) = screens::screens_in_category(category).nth(idx) {
+                            let cmd = self.update(AppMsg::SwitchScreen(meta.id));
+                            (A11yActionOutcome::Applied, cmd)
+                        } else {
+                            (A11yActionOutcome::Ignored, Cmd::none())
+                        }
+                    }
+                    Some(ChromeA11yTarget::ToggleHelp) if is_activate => {
+                        let cmd = self.update(AppMsg::ToggleHelp);
+                        (A11yActionOutcome::Applied, cmd)
+                    }
+                    Some(ChromeA11yTarget::TogglePalette) if is_activate => {
+                        if self.command_palette.is_visible() {
+                            self.command_palette.close();
+                        } else {
+                            self.command_palette.open();
+                        }
+                        (A11yActionOutcome::Applied, Cmd::none())
+                    }
+                    Some(ChromeA11yTarget::TogglePerfHud) if is_activate => {
+                        let cmd = self.update(AppMsg::TogglePerfHud);
+                        (A11yActionOutcome::Applied, cmd)
+                    }
+                    Some(ChromeA11yTarget::ToggleDebug) if is_activate => {
+                        let cmd = self.update(AppMsg::ToggleDebug);
+                        (A11yActionOutcome::Applied, cmd)
+                    }
+                    Some(ChromeA11yTarget::ToggleMouseCapture) if is_activate => {
+                        let cmd = self.update(AppMsg::ToggleMouseCapture);
+                        (A11yActionOutcome::Applied, cmd)
+                    }
+                    Some(ChromeA11yTarget::ToggleA11yPanel) if is_activate => {
+                        let cmd = self.update(AppMsg::ToggleA11yPanel);
+                        (A11yActionOutcome::Applied, cmd)
+                    }
+                    _ => (A11yActionOutcome::Ignored, Cmd::none()),
+                }
+            }
+            _ => (A11yActionOutcome::Ignored, Cmd::none()),
+        }
+    }
+
     fn on_gesture(
         &mut self,
         gesture: ftui_core::semantic_event::SemanticEvent,
@@ -12689,6 +12787,94 @@ mod tests {
         ))));
         app.on_gesture(swipe_left);
         assert_eq!(app.current_screen, ScreenId::Dashboard.next());
+    }
+
+    #[test]
+    fn a11y_host_bridge_drives_showcase_chrome_and_overlay_dismissal() {
+        use ftui_runtime::{
+            A11Y_BRIDGE_SCHEMA_VERSION, A11yBridgeChannel, A11yBridgeConfig, A11yBridgeLimits,
+            Program, ProgramConfig,
+        };
+
+        let (channel, client) = A11yBridgeChannel::pair(A11yBridgeLimits::default());
+        let mut config = ProgramConfig::fullscreen()
+            .with_a11y_bridge(A11yBridgeConfig::in_process("ftui-demo-showcase", channel));
+        config.forced_size = Some((120, 40));
+
+        let mut app = AppModel::new();
+        app.current_screen = ScreenId::Dashboard;
+        let mut program = Program::new_headless(app, config).expect("headless showcase");
+        program
+            .init_headless(Duration::from_millis(50))
+            .expect("init headless");
+
+        let lines = client.drain_lines();
+        let snap: serde_json::Value = lines
+            .iter()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("valid bridge json"))
+            .find(|v| v["kind"] == "tree_snapshot")
+            .expect("initial tree_snapshot");
+        let nodes = snap["nodes"].as_array().expect("nodes array");
+
+        // Locate the live A11y status button emitted by showcase chrome.
+        let a11y_btn_id = nodes
+            .iter()
+            .find(|n| n["name"] == "Toggle Accessibility Panel")
+            .and_then(|n| n["id"].as_str())
+            .expect("Toggle Accessibility Panel node in showcase tree")
+            .to_owned();
+
+        // 1. Activate the status button over the bridge -> opens A11y panel overlay.
+        client.send_raw_line(&format!(
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":1,"target_id":"{a11y_btn_id}","action":"activate"}}"#
+        ));
+        program
+            .step_headless_a11y_actions(Duration::from_millis(50))
+            .expect("activate a11y button");
+        assert!(program.model().a11y_panel_visible);
+
+        // 2. Dismiss overlay over the bridge -> closes A11y panel cleanly.
+        client.send_raw_line(&format!(
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":2,"target_id":"{a11y_btn_id}","action":"dismiss"}}"#
+        ));
+        program
+            .step_headless_a11y_actions(Duration::from_millis(50))
+            .expect("dismiss a11y panel");
+        assert!(!program.model().a11y_panel_visible);
+
+        // 3. Activate another chrome tab from the snapshot -> switches active screen.
+        let other_tab = nodes
+            .iter()
+            .find(|n| {
+                n["role"] == "tab"
+                    && n["id"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .and_then(crate::chrome::resolve_a11y_target)
+                        .is_some_and(|t| match t {
+                            crate::chrome::ChromeA11yTarget::Screen(id) => {
+                                id != ScreenId::Dashboard
+                            }
+                            crate::chrome::ChromeA11yTarget::Category(cat) => {
+                                crate::screens::first_in_category(cat)
+                                    .is_some_and(|id| id != ScreenId::Dashboard)
+                            }
+                            _ => false,
+                        })
+            })
+            .and_then(|n| n["id"].as_str())
+            .expect("alternate chrome tab node in showcase tree")
+            .to_owned();
+
+        client.send_raw_line(&format!(
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":3,"target_id":"{other_tab}","action":"activate"}}"#
+        ));
+        program
+            .step_headless_a11y_actions(Duration::from_millis(50))
+            .expect("activate chrome tab");
+        assert_ne!(program.model().current_screen, ScreenId::Dashboard);
+
+        program.shutdown_headless().expect("shutdown");
     }
 }
 

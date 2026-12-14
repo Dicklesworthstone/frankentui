@@ -91,11 +91,14 @@ runs the showcase under a PTY and requires `FocusChanged` rows.
 
 What is **not** done:
 
-- No operating-system bridge (AT-SPI, UIA, NSAccessibility). Native terminal
-  announcements reach the local callback/accessors; telemetry carries metadata
-  and an explicitly opted-in evidence sink can carry text. Native delivery to
-  a screen reader still needs a host bridge. The packaged browser text bridge
-  described below uses DOM live regions instead.
+- No direct operating-system window ownership (AT-SPI2, UIA, NSAccessibility):
+  a terminal application runs inside a PTY and does not own the terminal
+  emulator's native OS window or OS accessibility tree. Native delivery now
+  ships through the opt-in local host-adapter bridge (`ftui-a11y-bridge-v1`)
+  described below; an external terminal-emulator plugin or desktop AT helper
+  daemon is still needed to connect that socket to Orca / NVDA / VoiceOver,
+  and manual screen-reader verification remains open (`bd-g00-root-epic-ewths.13.11`).
+  The packaged browser text bridge described below uses DOM live regions instead.
 - Pane workspaces opt into a semantic container via
   `ftui_widgets::render_pane_workspace_scoped` (wired in `LayoutLab` and every
   embedded Pane Studio rail), which wraps the workspace and each visible leaf
@@ -106,6 +109,53 @@ What is **not** done:
 - Focus reconciliation is opt-in per view via `FocusManager::sync_to_frame(frame)`
   (wired in `FormsInput`, `KanbanBoard`, and `DragDropDemo`) or `Frame::set_a11y_focused(id)` (falling back to the
   first `A11yState::focused` node in reading order when not called).
+
+### Local assistive-technology host-adapter bridge (`ftui-a11y-bridge-v1`)
+
+`ftui_a11y::bridge` and `ftui_runtime::Program` ship an opt-in, bidirectional
+local host-adapter bridge (`ProgramConfig::with_a11y_bridge(A11yBridgeConfig)`),
+disabled by default (zero sockets and zero worker threads when unset):
+
+- **Transports:**
+  - `A11yBridgeEndpoint::UnixSocket(PathBuf)` (Unix): owner-only `0o600`
+    local Unix domain socket served by a dedicated non-blocking worker thread
+    (`ftui-a11y-bridge`), with `UnixA11yBridgeClient` for adapters and tests.
+    The demo showcase enables it via `ftui-demo-showcase --a11y-bridge-socket=PATH`.
+  - `A11yBridgeEndpoint::InProcess(A11yBridgeChannel)` (all targets, including
+    Windows and WASM): deterministic in-process channel (`A11yBridgeChannel::pair`)
+    enforcing the exact same NDJSON framing, strict validation, backpressure,
+    and reconnect semantics.
+- **Outbound packets (`Program` → AT adapter):** NDJSON lines carrying
+  `hello`, bounded `tree_snapshot`, incremental `tree_update`, `action_ack`,
+  `action_error`, and `shutdown` (all IDs encoded as decimal strings, bounded
+  by `ScreenReaderPolicy` and `A11yBridgeLimits`).
+- **Inbound actions (AT adapter → `Program`):** `focus`, `activate`,
+  `set_value`, `set_selection`, `dismiss`, `increment`, `decrement`,
+  `scroll_into_view`, and `request_snapshot`. Unknown targets and disabled
+  targets (for non-scroll actions) are rejected by `Program` with structured
+  `action_error` packets; validated actions dispatch to
+  `Model::on_accessibility_action(A11yActionRequest)` (wired in
+  `ftui-demo-showcase` for chrome tab/category switching, status-bar toggles,
+  and overlay dismissal).
+- **Resilience & isolation:**
+  - Outbound and inbound queues have bounded caps (`A11yBridgeLimits`); slow
+    clients never block the render loop, stale polite updates evict before
+    urgent assertive announcements (`bridge_dropped_count` is reported), and
+    reconnecting clients receive `hello` plus a fresh `tree_snapshot`.
+  - Malformed, oversized, or duplicate-key JSON lines return bounded
+    `action_error` responses without echoing untrusted input and without
+    dropping the session.
+  - Accessibility labels, editable values, and live announcements stay on the
+    dedicated bridge channel and never leak into ordinary tracing, terminal
+    logs, or default (`accessibility_evidence_text = false`) evidence JSONL.
+- **Automated vs. manual verification:**
+  `crates/ftui-runtime/tests/a11y_host_bridge_e2e.rs` and `ftui-a11y::bridge`
+  unit/property tests verify the protocol, real `0o600` Unix socket transport,
+  reconnect resync, malformed rejection, bounded backpressure, reduced-motion
+  downgrading, disabled mode, and secret-canary isolation. They do **not**
+  substitute for manual assistive-technology verification against real screen
+  readers (Orca, NVDA, VoiceOver), which remains tracked separately in
+  `bd-g00-root-epic-ewths.13.11`.
 
 ### Host-driven web runner (`StepProgram`)
 
@@ -432,9 +482,14 @@ Most interactive widgets respond to standard terminal key conventions:
 
 ## Known Limitations
 
-1. **No native platform accessibility bridge yet.** The `A11yTree` and
-   `A11yTreeDiff` are not consumed by a native platform adapter such as
-   AccessKit/AT-SPI. The browser text bridge is not that native integration.
+1. **External desktop AT daemon still needed for OS screen readers.** FrankenTUI
+   now ships the opt-in `ftui-a11y-bridge-v1` local host-adapter bridge (Unix
+   domain socket + cross-platform in-process channel) and `Model::on_accessibility_action`,
+   but a PTY app does not own the terminal emulator's native OS window. An
+   external terminal-emulator plugin or AccessKit/AT-SPI2/UIA/NSAccessibility
+   helper process is still needed to forward bridge packets into OS screen
+   readers, and manual Orca/NVDA/VoiceOver testing remains open
+   (`bd-g00-root-epic-ewths.13.11`). The browser text bridge is separate.
 
 2. **The browser proxy is text, not a full semantic widget tree.** It exposes
    a dynamic browseable mirror and bounded live announcements, not HTML
@@ -449,9 +504,11 @@ Most interactive widgets respond to standard terminal key conventions:
    all emit scoped accessibility metadata. Decorative shader canvases (`VisualFx`)
    still rely on host container labels.
 
-4. **Focus feedback is not yet delivered to a native screen reader.**
-   Tree focus changes produce bounded announcements in the local callback;
-   the platform bridge is still absent.
+4. **Real screen-reader interoperability is not yet manually verified.**
+   Focus changes and live updates now flow end-to-end across the local
+   `ftui-a11y-bridge-v1` host-adapter bridge and automated transport tests, but
+   manual validation with Orca, NVDA, and VoiceOver through a desktop AT
+   adapter remains open (`bd-g00-root-epic-ewths.13.11`).
 
 5. **Color contrast not enforced.** The accessibility panel provides a
    high-contrast toggle, but widget styles do not automatically enforce
@@ -461,13 +518,15 @@ Most interactive widgets respond to standard terminal key conventions:
 
 ## Roadmap
 
-### Phase 3: Platform accessibility bridge
+### Phase 3: Desktop OS AT-SPI2 / UIA / NSAccessibility adapters
 
-- Integrate [AccessKit](https://github.com/AccessKit/accesskit) to
-  translate `A11yTreeDiff` into platform accessibility events
-  (Windows UIA, macOS Accessibility, Linux AT-SPI).
-- The runtime already builds and diffs the tree after rendering; add
-  delivery to the platform adapter without replaying duplicate synthetic speech.
+- The local `ftui-a11y-bridge-v1` protocol (`ftui-a11y::bridge`,
+  `ProgramConfig::with_a11y_bridge`, `Model::on_accessibility_action`, and
+  `ftui-demo-showcase --a11y-bridge-socket=PATH`) is implemented.
+- Build out-of-process desktop / terminal-emulator adapters (or AccessKit
+  adapters for embedded GUI hosts) consuming `ftui-a11y-bridge-v1` without
+  replaying duplicate synthetic speech, and complete manual verification with
+  Orca, NVDA, and VoiceOver (`bd-g00-root-epic-ewths.13.11`).
 
 ### Phase 4: Full web semantic controls
 

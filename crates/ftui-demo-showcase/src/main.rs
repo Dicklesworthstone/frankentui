@@ -182,7 +182,7 @@ fn main() -> ExitCode {
 
     let inline_auto_remeasure = matches!(screen_mode, ScreenMode::InlineAuto { .. })
         .then(ftui_runtime::InlineAutoRemeasureConfig::default);
-    let config = ProgramConfig {
+    let mut config = ProgramConfig {
         screen_mode,
         inline_auto_remeasure,
         mouse_capture_policy: mouse_policy,
@@ -192,6 +192,23 @@ fn main() -> ExitCode {
         gestures: enable_gestures.then(ftui_core::gesture::GestureConfig::default),
         ..ProgramConfig::default()
     };
+    if let Some(socket_path) = opts.a11y_bridge_socket.as_deref() {
+        #[cfg(unix)]
+        {
+            config = config.with_a11y_bridge(ftui_runtime::A11yBridgeConfig::unix_socket(
+                "ftui-demo-showcase",
+                socket_path,
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket_path;
+            eprintln!(
+                "Error: --a11y-bridge-socket is only supported on Unix hosts (use an in-process A11yBridgeChannel on non-Unix targets)."
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     let config = apply_evidence_config(config);
     if let Err(e) = run_program(model, config) {
         if let Some(signal) = ftui_runtime::signal_termination_from_error(&e) {
