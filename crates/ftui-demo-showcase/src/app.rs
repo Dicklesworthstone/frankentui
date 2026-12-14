@@ -12793,11 +12793,15 @@ mod tests {
     fn a11y_host_bridge_drives_showcase_chrome_and_overlay_dismissal() {
         use ftui_runtime::{
             A11Y_BRIDGE_SCHEMA_VERSION, A11yBridgeChannel, A11yBridgeConfig, A11yBridgeLimits,
-            Program, ProgramConfig,
+            Program, ProgramConfig, ScreenReaderPolicy,
         };
 
         let (channel, client) = A11yBridgeChannel::pair(A11yBridgeLimits::default());
         let mut config = ProgramConfig::fullscreen()
+            .with_accessibility(ScreenReaderPolicy {
+                max_mirror_nodes: 512,
+                ..ScreenReaderPolicy::default()
+            })
             .with_a11y_bridge(A11yBridgeConfig::in_process("ftui-demo-showcase", channel));
         config.forced_size = Some((120, 40));
 
