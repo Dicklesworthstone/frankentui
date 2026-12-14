@@ -488,10 +488,7 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
         }
         if self.running {
             self.check_screen_transition();
-            if let Err(err) = self.render_frame() {
-                self.invoke_error_hook(&err.to_string(), false);
-                return Err(err);
-            }
+            self.render_frame()?;
         } else {
             self.backend.events.set_size(self.width, self.height);
         }
@@ -637,10 +634,7 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
         // 3. Render if dirty (or if the active locale changed).
         self.check_locale_change();
         let rendered = if self.running && self.dirty {
-            if let Err(err) = self.render_frame() {
-                self.invoke_error_hook(&err.to_string(), false);
-                return Err(err);
-            }
+            self.render_frame()?;
             true
         } else {
             false
@@ -1008,16 +1002,25 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             // next frame's diff baseline or drop pending geometry markers.
             self.pending_geometry_transition = geometry_transition;
             self.dbl_buf = None;
+            self.invoke_error_hook(&err.to_string(), false);
             return Err(err);
         }
 
-        if let Some(transition) = geometry_transition {
-            self.emit_geometry_transition_markers(transition)?;
-        }
-
+        // The frame has been presented: commit post-present frame accounting
+        // before running marker logs, GC, and accessibility hooks so a failure
+        // in post-present logging cannot cause frame_idx drift or a spurious
+        // duplicate frame on the next step().
         self.dirty = false;
         let rendered_frame_idx = self.frame_idx;
         self.frame_idx += 1;
+
+        let mut post_present_error = None;
+        if let Some(transition) = geometry_transition
+            && let Err(err) = self.emit_geometry_transition_markers(transition, rendered_frame_idx)
+        {
+            self.invoke_error_hook(&err.to_string(), false);
+            post_present_error.get_or_insert(err);
+        }
 
         // Periodic grapheme-pool GC. Destructure to satisfy the borrow
         // checker: backend and dbl_buf are disjoint fields.
@@ -1032,7 +1035,9 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
                 .gc(&[dbl.current(), dbl.previous()]);
         }
 
-        if let (Some(tree), Some(policy)) = (a11y_tree, self.accessibility) {
+        if self.running
+            && let (Some(tree), Some(policy)) = (a11y_tree, self.accessibility)
+        {
             let diff = tree.diff(&self.a11y_tree);
             let changed = !diff.is_empty();
             let raw_batch = diff.screen_reader_announcements(&tree, policy);
@@ -1056,11 +1061,17 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
                     announcements: &self.a11y_announcements,
                     dropped: self.a11y_dropped,
                 });
-                self.execute_cmd(cmd)?;
+                if let Err(err) = self.execute_cmd(cmd) {
+                    self.invoke_error_hook(&err.to_string(), false);
+                    post_present_error.get_or_insert(err);
+                }
                 if self.running {
                     self.check_screen_transition();
                 }
             }
+        }
+        if let Some(err) = post_present_error {
+            return Err(err);
         }
         Ok(())
     }
@@ -1068,6 +1079,7 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
     fn emit_geometry_transition_markers(
         &mut self,
         transition: GeometryTransition,
+        frame_idx: u64,
     ) -> Result<(), WebBackendError> {
         let reset_marker = format!(
             r#"{{"event":"diff_baseline_reset","reason":"geometry_transition","from_cols":{},"from_rows":{},"to_cols":{},"to_rows":{},"frame_idx":{}}}"#,
@@ -1075,7 +1087,7 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             transition.from_rows,
             transition.to_cols,
             transition.to_rows,
-            self.frame_idx
+            frame_idx
         );
         let repaint_marker = format!(
             r#"{{"event":"full_repaint_boundary","reason":"geometry_transition","from_cols":{},"from_rows":{},"to_cols":{},"to_rows":{},"frame_idx":{},"full_repaint":true}}"#,
@@ -1083,7 +1095,7 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             transition.from_rows,
             transition.to_cols,
             transition.to_rows,
-            self.frame_idx
+            frame_idx
         );
         let presenter = self.backend.presenter_mut();
         presenter.write_log(&reset_marker)?;

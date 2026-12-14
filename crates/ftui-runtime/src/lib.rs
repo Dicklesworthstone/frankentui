@@ -132,8 +132,14 @@ pub use evidence_telemetry::{
     budget_snapshot, clear_budget_snapshot, clear_diff_snapshot, clear_resize_snapshot,
     diff_snapshot, resize_snapshot, set_budget_snapshot, set_diff_snapshot, set_resize_snapshot,
 };
-pub use ftui_a11y::AccessibilityPreferences;
+#[cfg(unix)]
+pub use ftui_a11y::UnixA11yBridgeClient;
 pub use ftui_a11y::tree::{A11yTree, ScreenReaderAnnouncement, ScreenReaderPolicy};
+pub use ftui_a11y::{
+    A11Y_BRIDGE_SCHEMA_VERSION, A11yAction, A11yActionOutcome, A11yActionRequest,
+    A11yBridgeChannel, A11yBridgeClientHandle, A11yBridgeConfig, A11yBridgeEndpoint,
+    A11yBridgeErrorCode, A11yBridgeLimits, A11yBridgeStats, AccessibilityPreferences,
+};
 pub use ftui_backend::{
     Backend, BackendClock, BackendEventSource, BackendFeatures, BackendPresenter,
 };

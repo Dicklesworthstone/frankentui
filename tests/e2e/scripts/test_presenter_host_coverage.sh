@@ -16,6 +16,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 PRESET_E2E_LOG_DIR="${E2E_LOG_DIR:-}"
 PRESET_E2E_RESULTS_DIR="${E2E_RESULTS_DIR:-}"
 PRESET_LOG_FILE="${LOG_FILE:-}"
+PRESET_E2E_JSONL_FILE="${E2E_JSONL_FILE:-}"
 
 # shellcheck source=/dev/null
 source "$LIB_DIR/common.sh"
@@ -30,8 +31,9 @@ else
 fi
 E2E_RESULTS_DIR="${PRESET_E2E_RESULTS_DIR:-$E2E_LOG_DIR/results}"
 LOG_FILE="${PRESET_LOG_FILE:-$E2E_LOG_DIR/presenter_host_coverage.log}"
+E2E_JSONL_FILE="${PRESET_E2E_JSONL_FILE:-$E2E_LOG_DIR/e2e.jsonl}"
 REPORT_JSON="${UCR11_REPORT_JSON:-$E2E_LOG_DIR/ucr11_presenter_host_qualification.json}"
-export E2E_LOG_DIR E2E_RESULTS_DIR LOG_FILE
+export E2E_LOG_DIR E2E_RESULTS_DIR LOG_FILE E2E_JSONL_FILE
 mkdir -p "$E2E_LOG_DIR" "$E2E_RESULTS_DIR" "$(dirname "$REPORT_JSON")"
 
 export CARGO_BUILD_FINGERPRINT=content
@@ -40,10 +42,12 @@ run_cargo() {
     if [[ -n "${UCR11_CARGO_RUNNER:-}" ]]; then
         local -a runner=()
         IFS=' ' read -r -a runner <<< "$UCR11_CARGO_RUNNER"
-        "${runner[@]}" cargo -Zchecksum-freshness "$@"
-    else
-        cargo -Zchecksum-freshness "$@"
+        if (( ${#runner[@]} > 0 )); then
+            e2e_cargo_test_env_guard "${runner[@]}" cargo -Zchecksum-freshness "$@"
+            return
+        fi
     fi
+    e2e_cargo_test_env_guard cargo -Zchecksum-freshness "$@"
 }
 
 FIXTURE_NATIVE="crates/ftui/tests/presenter_host_coverage.rs"
@@ -84,6 +88,7 @@ run_step() {
     local log_path="$2"
     shift 2
     local start_ms end_ms duration_ms rc=0
+    log_test_start "$case_name"
     start_ms="$(e2e_monotonic_ms)" || start_ms=0
     if run_cargo "$@" >"$log_path" 2>&1; then
         rc=0
@@ -110,10 +115,10 @@ run_step "ucr11_ftui_backend_presenter_contract" "$BACKEND_LOG" \
     test -p ftui-backend --lib -- presenter --test-threads=1 || BACKEND_RC=$?
 
 run_step "ucr11_ftui_native_and_pty_hosts" "$NATIVE_LOG" \
-    test -p ftui --features default,render-thread --test presenter_host_coverage -- --nocapture --test-threads=1 || NATIVE_RC=$?
+    test -p ftui --features default,render-thread --test presenter_host_coverage -- --test-threads=1 || NATIVE_RC=$?
 
 run_step "ucr11_ftui_web_step_program_host" "$WEB_LOG" \
-    test -p ftui-web --test presenter_host_coverage -- --nocapture --test-threads=1 || WEB_RC=$?
+    test -p ftui-web --test presenter_host_coverage -- --test-threads=1 || WEB_RC=$?
 
 REPORT_RC=0
 "$E2E_PYTHON" - "$REPORT_JSON" "$PROJECT_ROOT" "$GIT_REV" "$GIT_DIRTY" "$HOST_TARGET" "$FIXTURE_DIGEST" \
@@ -170,31 +175,69 @@ def parse_cargo_log(path: str):
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
         current_failed_test = None
+        current_block_lines = []
+        in_failures_summary = False
+
+        def flush_block():
+            nonlocal current_failed_test, current_block_lines
+            if current_failed_test is not None and current_block_lines:
+                snippet = None
+                for idx, bl in enumerate(current_block_lines):
+                    if "panicked at" in bl:
+                        nxt = current_block_lines[idx + 1] if idx + 1 < len(current_block_lines) else ""
+                        snippet = f"{bl} | {nxt}" if nxt and not nxt.startswith("note:") else bl
+                        break
+                if snippet is None:
+                    snippet = current_block_lines[0]
+                per_test_failure[current_failed_test] = redact(snippet)
+            current_failed_test = None
+            current_block_lines = []
+
         for line in lines:
             stripped = line.strip()
             m = TEST_LINE_RE.match(stripped)
             if m:
+                flush_block()
+                in_failures_summary = False
                 name, status = m.group(1), m.group(2)
                 if status == "ok":
                     passed.append(name)
                 elif status == "FAILED":
-                    failed.append(name)
+                    if name not in failed:
+                        failed.append(name)
                 elif status == "ignored":
                     ignored.append(name)
                 continue
             hdr = FAILURE_HEADER_RE.match(stripped)
             if hdr:
+                flush_block()
+                in_failures_summary = False
                 current_failed_test = hdr.group(1)
                 continue
-            if current_failed_test is not None:
-                if stripped == "" or stripped.startswith("failures:"):
+            if line == "failures:":
+                flush_block()
+                in_failures_summary = True
+                continue
+            if in_failures_summary:
+                if stripped == "":
                     continue
-                if current_failed_test not in per_test_failure:
-                    per_test_failure[current_failed_test] = redact(stripped)
-                    current_failed_test = None
+                if stripped.startswith("test result:"):
+                    in_failures_summary = False
+                    continue
+                m_fail = re.match(r"^    ([A-Za-z0-9_:]+)$", line)
+                if m_fail:
+                    fail_name = m_fail.group(1)
+                    if fail_name not in failed:
+                        failed.append(fail_name)
+                    continue
+                in_failures_summary = False
+            if current_failed_test is not None:
+                if stripped != "":
+                    current_block_lines.append(stripped)
                 continue
             if global_error is None and ("error[" in stripped or "panicked at" in stripped):
                 global_error = redact(stripped)
+        flush_block()
     return passed, failed, ignored, per_test_failure, global_error
 
 b_pass, b_fail, b_ign, b_per_err, b_err = parse_cargo_log(backend_log)
@@ -462,7 +505,19 @@ if overall != "pass_with_unrun_cross_host_cells":
     sys.exit(1)
 PY
 
-REDACTED_REPORT="$("$E2E_PYTHON" -c 'import re,sys; s=sys.argv[1]; s=re.sub(r"/(?:home|Users)/[^/\s\"'\'']+","/<redacted-home>",s); print(s)' "$REPORT_JSON")"
+REDACTED_REPORT="$("$E2E_PYTHON" - "$PROJECT_ROOT" "$REPORT_JSON" <<'PY'
+import re, sys
+root, s = sys.argv[1], sys.argv[2]
+for pat, repl in [
+    (re.escape(root), "<repo>"),
+    (r"/(?:home|Users)/[^/\s\"']+", "/<redacted-home>"),
+    (r"/root(?=/|\s|\"|'|$)", "/<redacted-root>"),
+    (r"[A-Za-z]:[/\\]Users[/\\][^/\\\s\"']+", "<redacted-win-home>"),
+]:
+    s = re.sub(pat, repl, s)
+print(s)
+PY
+)"
 
 if (( BACKEND_RC != 0 || NATIVE_RC != 0 || WEB_RC != 0 || REPORT_RC != 0 )); then
     log_error "UCR-11 presenter host qualification FAILED (backend=$BACKEND_RC native=$NATIVE_RC web=$WEB_RC report=$REPORT_RC); report=$REDACTED_REPORT"

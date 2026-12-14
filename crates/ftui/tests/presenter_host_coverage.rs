@@ -269,13 +269,75 @@ struct HostEscape {
     sentinel: &'static str,
 }
 
-/// Strip ANSI CSI and OSC sequences while recording each surviving byte's
-/// original byte offset so ANSI-interleaved leaks cannot evade detection.
+/// If `slice` begins with a valid multi-byte UTF-8 scalar value (2..=4 bytes),
+/// return its byte length so UTF-8 continuation bytes (`0x9b`/`0x9c`/`0x9d`,
+/// e.g. in `”`, `“`, `▛`, `❤`) are never misclassified as 8-bit C1 controls.
+fn valid_multibyte_utf8_len(slice: &[u8]) -> Option<usize> {
+    let first = *slice.first()?;
+    if first < 0xC2 {
+        return None;
+    }
+    let len = if first <= 0xDF {
+        2
+    } else if first <= 0xEF {
+        3
+    } else if first <= 0xF4 {
+        4
+    } else {
+        return None;
+    };
+    let candidate = slice.get(..len)?;
+    std::str::from_utf8(candidate).ok().map(|_| len)
+}
+
+/// Strip ANSI CSI, OSC, DCS/APC/PM/SOS, ECMA-48 ESC/nF, and orphan 8-bit C1
+/// CSI/OSC sequences while preserving valid UTF-8 and recording each surviving
+/// byte's original byte offset so ANSI-interleaved leaks cannot evade detection.
 fn strip_ansi_with_offsets(raw: &[u8]) -> (Vec<u8>, Vec<usize>) {
     let mut stripped = Vec::with_capacity(raw.len());
     let mut offsets = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
+        // Preserve valid multi-byte UTF-8 verbatim before checking raw C1 bytes.
+        if let Some(utf8_len) = valid_multibyte_utf8_len(&raw[i..]) {
+            for k in 0..utf8_len {
+                stripped.push(raw[i + k]);
+                offsets.push(i + k);
+            }
+            i += utf8_len;
+            continue;
+        }
+        // Orphan 8-bit C1 CSI (0x9b)
+        if raw[i] == 0x9b {
+            i += 1;
+            while i < raw.len() && !(0x40..=0x7e).contains(&raw[i]) {
+                i += 1;
+            }
+            if i < raw.len() {
+                i += 1;
+            }
+            continue;
+        }
+        // Orphan 8-bit C1 OSC (0x9d)
+        if raw[i] == 0x9d {
+            i += 1;
+            while i < raw.len() {
+                if let Some(utf8_len) = valid_multibyte_utf8_len(&raw[i..]) {
+                    i += utf8_len;
+                    continue;
+                }
+                if raw[i] == 0x07 || raw[i] == 0x9c {
+                    i += 1;
+                    break;
+                }
+                if raw[i] == 0x1b && i + 1 < raw.len() && raw[i + 1] == b'\\' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if raw[i] == 0x1b && i + 1 < raw.len() {
             match raw[i + 1] {
                 b'[' => {
@@ -288,10 +350,15 @@ fn strip_ansi_with_offsets(raw: &[u8]) -> (Vec<u8>, Vec<usize>) {
                     }
                     continue;
                 }
-                b']' => {
+                b']' | b'P' | b'_' | b'^' | b'X' => {
+                    let is_osc = raw[i + 1] == b']';
                     i += 2;
                     while i < raw.len() {
-                        if raw[i] == 0x07 {
+                        if let Some(utf8_len) = valid_multibyte_utf8_len(&raw[i..]) {
+                            i += utf8_len;
+                            continue;
+                        }
+                        if (is_osc && raw[i] == 0x07) || raw[i] == 0x9c {
                             i += 1;
                             break;
                         }
@@ -301,6 +368,22 @@ fn strip_ansi_with_offsets(raw: &[u8]) -> (Vec<u8>, Vec<usize>) {
                         }
                         i += 1;
                     }
+                    continue;
+                }
+                b if (0x20..=0x2f).contains(&b) => {
+                    // ECMA-48 nF sequence: ESC + 1+ intermediates (0x20..=0x2f) + final (0x30..=0x7e).
+                    i += 2;
+                    while i < raw.len() && (0x20..=0x2f).contains(&raw[i]) {
+                        i += 1;
+                    }
+                    if i < raw.len() && (0x30..=0x7e).contains(&raw[i]) {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b if (0x30..=0x7e).contains(&b) => {
+                    // 2-byte ESC sequence (e.g. ESC 7, ESC 8, ESC c).
+                    i += 2;
                     continue;
                 }
                 _ => {}
@@ -843,6 +926,27 @@ fn headless_host_presenter_coverage_and_fault_propagation() {
         "expected init + '+' + resize frames"
     );
     assert_eq!(
+        (presenter.frames[0].cols, presenter.frames[0].rows),
+        (80, 24)
+    );
+    assert_eq!(
+        (presenter.frames[1].cols, presenter.frames[1].rows),
+        (80, 24)
+    );
+    assert_eq!(
+        (presenter.frames[2].cols, presenter.frames[2].rows),
+        (RESIZED_COLS, RESIZED_ROWS)
+    );
+    assert_eq!(
+        presenter.notify_resizes,
+        vec![(RESIZED_COLS, RESIZED_ROWS)],
+        "headless resize must forward notify_resize to presenter"
+    );
+    assert!(
+        presenter.flush_calls >= 1,
+        "headless lifecycle must flush presenter at least once"
+    );
+    assert_eq!(
         first_frame_divergence(
             &expected_frame_rows(0, 80, 24, (80, 24)),
             &presenter.frames[0].lines
@@ -877,39 +981,98 @@ fn headless_host_presenter_coverage_and_fault_propagation() {
     assert_eq!(presenter.begin_shutdown_calls, 1);
 
     // 1b. Minimal custom presenter (no screen_mode/render_height_hint overrides)
-    // still receives configured Inline height via Program's fallback_screen_mode.
-    let minimal_cfg = fixture_program_config(ScreenMode::Inline {
-        ui_height: INLINE_UI_HEIGHT,
-    })
-    .with_forced_size(INITIAL_COLS, INITIAL_ROWS);
-    let mut minimal_prog = Program::new_headless_with_presenter(
-        Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
-        minimal_cfg,
-        MinimalCustomPresenter::new(),
-    )
-    .expect("construct minimal presenter program");
-    minimal_prog
-        .init_headless(Duration::from_secs(2))
-        .expect("init minimal presenter");
-    minimal_prog
-        .shutdown_headless()
-        .expect("shutdown minimal presenter");
-    let minimal_frames = minimal_prog.into_presenter().frames;
-    assert_eq!(minimal_frames.len(), 1);
-    assert_eq!(minimal_frames[0].0, INITIAL_COLS);
-    assert_eq!(minimal_frames[0].1, INLINE_UI_HEIGHT);
-    assert_eq!(
-        first_frame_divergence(
-            &expected_frame_rows(
-                0,
-                INITIAL_COLS,
-                INLINE_UI_HEIGHT,
-                (INITIAL_COLS, INITIAL_ROWS)
+    // still receives configured Inline height AND final dirty inline frame on
+    // clean Cmd::quit() via Program's effective_screen_mode().
+    {
+        struct QuitWithDirtyStateModel {
+            count: u32,
+        }
+        impl Model for QuitWithDirtyStateModel {
+            type Message = Event;
+            fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+                if let Event::Key(KeyEvent {
+                    code: KeyCode::Char('q'),
+                    ..
+                }) = msg
+                {
+                    self.count += 1;
+                    return Cmd::quit();
+                }
+                Cmd::none()
+            }
+            fn view(&self, frame: &mut Frame) {
+                let w = frame.width();
+                let h = frame.height();
+                Paragraph::new(format!("{SENTINEL_FRAME_PREFIX}count={}", self.count))
+                    .render(Rect::new(0, 0, w, 1), frame);
+                if h > 1 {
+                    Paragraph::new(format!(
+                        "{SENTINEL_SIZE_PREFIX}{w}x{h} state={INITIAL_COLS}x{INITIAL_ROWS}"
+                    ))
+                    .render(Rect::new(0, 1, w, 1), frame);
+                }
+                if h > 2 {
+                    Paragraph::new(format!("{SENTINEL_TAG_PREFIX}c{}-w{w}-h{h}", self.count))
+                        .render(Rect::new(0, 2, w, 1), frame);
+                }
+            }
+        }
+        let minimal_events = ScriptedEventSource::new(
+            INITIAL_COLS,
+            INITIAL_ROWS,
+            [Event::Key(KeyEvent::new(KeyCode::Char('q')))],
+        );
+        let minimal_cfg = fixture_program_config(ScreenMode::Inline {
+            ui_height: INLINE_UI_HEIGHT,
+        });
+        let mut minimal_prog = Program::with_event_source(
+            QuitWithDirtyStateModel { count: 0 },
+            minimal_events,
+            BackendFeatures::default(),
+            MinimalCustomPresenter::new(),
+            minimal_cfg,
+        )
+        .expect("construct minimal presenter program");
+        minimal_prog.run().expect("run minimal presenter program");
+        let minimal_frames = minimal_prog.into_presenter().frames;
+        assert_eq!(
+            minimal_frames.len(),
+            2,
+            "minimal custom presenter in Inline mode must render both initial frame and final dirty frame on Cmd::quit()"
+        );
+        assert_eq!(
+            (minimal_frames[0].0, minimal_frames[0].1),
+            (INITIAL_COLS, INLINE_UI_HEIGHT)
+        );
+        assert_eq!(
+            (minimal_frames[1].0, minimal_frames[1].1),
+            (INITIAL_COLS, INLINE_UI_HEIGHT)
+        );
+        assert_eq!(
+            first_frame_divergence(
+                &expected_frame_rows(
+                    0,
+                    INITIAL_COLS,
+                    INLINE_UI_HEIGHT,
+                    (INITIAL_COLS, INITIAL_ROWS)
+                ),
+                &minimal_frames[0].2
             ),
-            &minimal_frames[0].2
-        ),
-        None
-    );
+            None
+        );
+        assert_eq!(
+            first_frame_divergence(
+                &expected_frame_rows(
+                    1,
+                    INITIAL_COLS,
+                    INLINE_UI_HEIGHT,
+                    (INITIAL_COLS, INITIAL_ROWS)
+                ),
+                &minimal_frames[1].2
+            ),
+            None
+        );
+    }
 
     // 1c. Direct headless step/shutdown fault propagation on new_headless_with_presenter.
     {
@@ -1106,6 +1269,14 @@ fn failing_controls_detect_cell_divergence_and_host_escape() {
         detect_host_output_escape(csi_leak).expect("stray CSI sync-output escape must be detected");
     assert_eq!(csi_esc.byte_offset, 6);
     assert_eq!(csi_esc.sentinel, "CSI-SYNC-BEGIN");
+
+    // Control 4: UTF-8 characters containing 0x9b/0x9c/0x9d continuation bytes
+    // (” = E2 80 9D, ▛ = E2 96 9B) and 3-byte ECMA-48 nF escapes (ESC ( B) must
+    // not mask a trailing ANSI-interleaved sentinel leak.
+    let utf8_and_nf_leak = "prefix \u{201d} \u{259b} UCR11\x1b(B-FRAME:count=1".as_bytes();
+    let utf8_esc = detect_host_output_escape(utf8_and_nf_leak)
+        .expect("UTF-8 continuation bytes and ESC(B must not mask interleaved sentinel leak");
+    assert_eq!(utf8_esc.sentinel, "UCR11-FRAME");
 }
 
 // =============================================================================
@@ -1717,6 +1888,20 @@ mod unix_pty_hosts {
             ),
             None,
             "{host}: initial frame diverged from oracle"
+        );
+        let expected_after_plus = expected_frame_rows(
+            1,
+            INITIAL_COLS,
+            INLINE_UI_HEIGHT,
+            (INITIAL_COLS, INITIAL_ROWS),
+        );
+        assert!(
+            report.frames.iter().any(|frame| {
+                frame.cols == INITIAL_COLS
+                    && frame.rows == INLINE_UI_HEIGHT
+                    && first_frame_divergence(&expected_after_plus, &frame.lines).is_none()
+            }),
+            "{host}: missing intermediate post-'+' 48x4 frame matching oracle"
         );
         let final_frame = report.frames.last().expect("final frame");
         assert_eq!(

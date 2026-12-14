@@ -653,6 +653,23 @@ fn web_step_program_propagates_presenter_failures_and_completes_teardown() {
             .iter()
             .any(|m| m.contains("ucr11-web-injected-step-log-fault"))
     );
+    // The resized frame was already presented before geometry marker logging
+    // failed: frame_idx must have advanced and a subsequent idle step() must
+    // NOT emit a spurious duplicate frame.
+    assert_eq!(
+        step_log_prog.frame_idx(),
+        2,
+        "frame_idx must stay synchronized with presented frames after post-present log fault"
+    );
+    assert_eq!(step_log_prog.presenter().frames.len(), 2);
+    let idle = step_log_prog
+        .step()
+        .expect("idle step after post-present log fault succeeds");
+    assert!(
+        !idle.rendered,
+        "post-present log fault must not leave dirty=true and cause a duplicate render"
+    );
+    assert_eq!(step_log_prog.presenter().frames.len(), 2);
 
     // 5. Flush fault during Cmd::Quit shutdown must STILL call begin_shutdown(),
     //    reconcile backend event size against queued post-quit resizes, run all

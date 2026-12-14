@@ -71,6 +71,10 @@ use crate::voi_sampling::{VoiConfig, VoiSampler};
 use crate::{BucketKey, ConformalConfig, ConformalPrediction, ConformalPredictor, ConformalStatus};
 #[cfg(feature = "asupersync-executor")]
 use asupersync::runtime::{BlockingTaskHandle, Runtime as AsupersyncRuntime, RuntimeBuilder};
+use ftui_a11y::bridge::{
+    A11yAction, A11yActionOutcome, A11yActionRequest, A11yBridgeConfig, A11yBridgeErrorCode,
+    A11yBridgeHost, A11yBridgeStats, A11yInboundMessage,
+};
 use ftui_a11y::preferences::AccessibilityPreferences;
 use ftui_a11y::tree::{A11yTree, A11yTreeBuilder, ScreenReaderAnnouncement, ScreenReaderPolicy};
 use ftui_backend::{BackendEventSource, BackendFeatures, BackendPresenter};
@@ -423,6 +427,26 @@ pub trait Model: Sized {
     fn on_accessibility(&mut self, a11y: AccessibilityFrame<'_>) -> Cmd<Self::Message> {
         let _ = a11y;
         Cmd::none()
+    }
+
+    /// Handle an inbound semantic accessibility action received from an active
+    /// local assistive-technology host bridge (configured via
+    /// [`ProgramConfig::a11y_bridge`]).
+    ///
+    /// Actions target a validated node ID in the current [`A11yTree`] (unknown
+    /// targets and disabled targets for non-scroll actions are rejected by the
+    /// runtime with a structured `action_error` before reaching the model).
+    /// Return [`A11yActionOutcome::Applied`] when the model handled the action
+    /// (the runtime marks the frame dirty and emits `action_ack`),
+    /// [`A11yActionOutcome::Ignored`] when no handler applies, or
+    /// [`A11yActionOutcome::Rejected`] for a structured error response.
+    /// Default: ignore.
+    fn on_accessibility_action(
+        &mut self,
+        request: A11yActionRequest,
+    ) -> (A11yActionOutcome, Cmd<Self::Message>) {
+        let _ = request;
+        (A11yActionOutcome::Ignored, Cmd::none())
     }
 
     /// Downcast to [`ScreenTickDispatch`](crate::tick_strategy::ScreenTickDispatch)
@@ -3353,6 +3377,17 @@ pub struct ProgramConfig {
     /// local announcements. `None` (the default) collects nothing and adds
     /// no per-frame work.
     pub accessibility: Option<ScreenReaderPolicy>,
+    /// Optional local assistive-technology host-adapter bridge
+    /// (`ftui-a11y-bridge-v1`).
+    ///
+    /// Disabled (`None`) by default: zero sockets are opened and zero bridge
+    /// worker threads spawn. When set, the runtime automatically enables
+    /// per-frame accessibility tree collection (defaulting to
+    /// [`ScreenReaderPolicy::default`] if [`Self::accessibility`] is `None`),
+    /// publishes bounded snapshots/updates over the local bridge channel
+    /// without leaking content into terminal logs or tracing, and dispatches
+    /// validated inbound AT actions to [`Model::on_accessibility_action`].
+    pub a11y_bridge: Option<A11yBridgeConfig>,
     /// Host accessibility preferences (reduced motion, high contrast, forced
     /// colors). When `reduced_motion` is enabled, motion-like live-region
     /// announcements are coalesced and assertive live updates are downgraded
@@ -3464,6 +3499,7 @@ impl Default for ProgramConfig {
             inline_auto_remeasure: None,
             gestures: None,
             accessibility: None,
+            a11y_bridge: None,
             a11y_preferences: AccessibilityPreferences::none(),
             accessibility_evidence_text: false,
             widget_refresh: WidgetRefreshConfig::default(),
@@ -3558,6 +3594,19 @@ impl ProgramConfig {
     #[must_use]
     pub fn with_accessibility(mut self, policy: ScreenReaderPolicy) -> Self {
         self.accessibility = Some(policy);
+        self
+    }
+
+    /// Attach a local assistive-technology host-adapter bridge
+    /// (`ftui-a11y-bridge-v1`). Automatically enables accessibility tree
+    /// collection with [`ScreenReaderPolicy::default`] if
+    /// [`Self::accessibility`] is currently unset.
+    #[must_use]
+    pub fn with_a11y_bridge(mut self, config: A11yBridgeConfig) -> Self {
+        if self.accessibility.is_none() {
+            self.accessibility = Some(ScreenReaderPolicy::default());
+        }
+        self.a11y_bridge = Some(config);
         self
     }
 
@@ -5527,6 +5576,24 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
         self.handle_event(event)?;
         self.drain_headless_tasks(task_timeout)?;
         self.drain_stdio_capture()?;
+        self.process_a11y_bridge_inbound()?;
+        self.drain_headless_tasks(task_timeout)?;
+        if self.running && self.dirty {
+            self.render_frame()?;
+        }
+        Ok(())
+    }
+
+    /// Process any pending inbound assistive-technology bridge requests,
+    /// drain spawned background tasks up to `task_timeout`, and render if
+    /// dirty.
+    pub fn step_headless_a11y_actions(&mut self, task_timeout: Duration) -> io::Result<()> {
+        if !self.running {
+            return Ok(());
+        }
+        self.process_a11y_bridge_inbound()?;
+        self.drain_headless_tasks(task_timeout)?;
+        self.drain_stdio_capture()?;
         if self.running && self.dirty {
             self.render_frame()?;
         }
@@ -5713,6 +5780,8 @@ pub struct Program<
     event_coalescer: Option<ftui_core::event_coalescer::EventCoalescer>,
     /// Screen-reader policy when `ProgramConfig::accessibility` is set.
     a11y_policy: Option<ScreenReaderPolicy>,
+    /// Active local assistive-technology host-adapter bridge, when configured.
+    a11y_bridge: Option<A11yBridgeHost>,
     /// Host accessibility preferences (reduced motion, high contrast, forced colors).
     a11y_preferences: AccessibilityPreferences,
     /// Explicit content capture policy for accessibility evidence only.
@@ -6183,6 +6252,14 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         startup_parser.set_pixel_mouse(config.pixel_mouse);
         #[cfg(feature = "stdio-capture")]
         let stdio_capture = install_stdio_capture_if_enabled(config.stdio_capture)?;
+        let a11y_bridge = config.a11y_bridge.map(A11yBridgeHost::start).transpose()?;
+        let a11y_policy = if a11y_bridge.is_some() {
+            config
+                .accessibility
+                .or_else(|| Some(ScreenReaderPolicy::default()))
+        } else {
+            config.accessibility
+        };
 
         Ok(Self {
             model,
@@ -6200,7 +6277,8 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             frame_idx: 0,
             tick_count: 0,
             widget_signals: Vec::new(),
-            a11y_policy: config.accessibility,
+            a11y_policy,
+            a11y_bridge,
             a11y_preferences: config.a11y_preferences,
             a11y_evidence_text: config.accessibility_evidence_text,
             a11y_tree: None,
@@ -6647,7 +6725,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             crate::evidence_sink::EVIDENCE_SCHEMA_VERSION,
             event,
             signal,
-            crate::resize_coalescer::screen_mode_str(self.presenter.screen_mode()),
+            crate::resize_coalescer::screen_mode_str(self.effective_screen_mode()),
             self.width,
             self.height,
             size_changed,
@@ -6840,6 +6918,12 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 break;
             }
 
+            // Process inbound assistive-technology host bridge requests
+            self.process_a11y_bridge_inbound()?;
+            if !self.running {
+                break;
+            }
+
             let resize_yielded_to_input = self.process_resize_coalescer()?;
             if !self.running {
                 break;
@@ -7010,7 +7094,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         if termination_signal.is_none()
             && self.resize_coalescer.has_pending()
             && matches!(
-                self.presenter.screen_mode(),
+                self.effective_screen_mode(),
                 ScreenMode::Inline { .. } | ScreenMode::InlineAuto { .. }
             )
             && let CoalesceAction::ApplyResize {
@@ -7034,7 +7118,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             && self.dirty
             && self.frame_idx > 0
             && matches!(
-                self.presenter.screen_mode(),
+                self.effective_screen_mode(),
                 ScreenMode::Inline { .. } | ScreenMode::InlineAuto { .. }
             )
         {
@@ -7145,6 +7229,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         }
         if let Err(error) = self.presenter.begin_shutdown() {
             shutdown_error.get_or_insert(error);
+        }
+        if let Some(ref mut bridge) = self.a11y_bridge {
+            bridge.shutdown();
         }
         // Keep StdioCapture installed across presenter.begin_shutdown() so
         // concurrent background ftui_println!/ftui_eprintln! calls cannot fall
@@ -8201,7 +8288,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 .unwrap_or(DiffStrategy::Full);
             let frame_height_hint = self.effective_frame_height();
             let key = BucketKey::from_context(
-                self.presenter.screen_mode(),
+                self.effective_screen_mode(),
                 diff_strategy,
                 self.width,
                 frame_height_hint,
@@ -8510,7 +8597,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 .last_diff_strategy()
                 .unwrap_or(DiffStrategy::Full);
             let key = BucketKey::from_context(
-                self.presenter.screen_mode(),
+                self.effective_screen_mode(),
                 diff_strategy,
                 self.width,
                 frame_height,
@@ -8761,6 +8848,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         let Some((tree, order)) = self.a11y_pending.take() else {
             return;
         };
+        let had_previous = self.a11y_tree.is_some();
         let previous = self
             .a11y_tree
             .take()
@@ -8771,6 +8859,22 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             .a11y_preferences
             .motion_profile()
             .filter_announcements(&raw_announcements);
+
+        if let Some(ref mut bridge) = self.a11y_bridge
+            && (!diff.is_empty() || !had_previous)
+        {
+            let bridge_diff = had_previous.then_some(&diff);
+            bridge.publish_frame(
+                self.frame_idx,
+                &tree,
+                &order,
+                bridge_diff,
+                policy,
+                &announcements.announcements,
+                announcements.dropped_count,
+                self.a11y_preferences,
+            );
+        }
 
         if !diff.is_empty() {
             tracing::debug!(
@@ -8908,6 +9012,139 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         self.a11y_preferences
     }
 
+    /// Snapshot runtime statistics for the active local assistive-technology
+    /// host-adapter bridge, or `None` when no bridge is configured.
+    #[must_use]
+    pub fn accessibility_bridge_stats(&self) -> Option<A11yBridgeStats> {
+        self.a11y_bridge.as_ref().map(A11yBridgeHost::stats)
+    }
+
+    /// Drain and dispatch up to a bounded batch of validated inbound messages
+    /// from the local assistive-technology host-adapter bridge.
+    fn process_a11y_bridge_inbound(&mut self) -> io::Result<()> {
+        const MAX_BRIDGE_ACTIONS_PER_TICK: usize = 32;
+        let messages = match self.a11y_bridge.as_mut() {
+            Some(bridge) => bridge.drain_inbound(MAX_BRIDGE_ACTIONS_PER_TICK),
+            None => return Ok(()),
+        };
+        for message in messages {
+            if !self.running {
+                break;
+            }
+            match message {
+                A11yInboundMessage::RequestSnapshot { .. } => {
+                    if let Some(bridge) = self.a11y_bridge.as_mut() {
+                        bridge.send_current_snapshot();
+                    }
+                }
+                A11yInboundMessage::Action(request) => {
+                    let request_id = request.request_id;
+                    let target_id = request.target_id;
+                    let action_kind = request.action.kind_name();
+                    let target_state = self
+                        .a11y_tree
+                        .as_ref()
+                        .and_then(|tree| tree.node(target_id))
+                        .map(|node| node.state.disabled);
+
+                    match target_state {
+                        None => {
+                            if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                bridge.send_action_error(
+                                    Some(request_id),
+                                    A11yBridgeErrorCode::UnknownTarget,
+                                    "target node does not exist in active accessibility tree",
+                                );
+                            }
+                            tracing::debug!(
+                                target: crate::telemetry_schema::TARGET_A11Y,
+                                request_id,
+                                target_id,
+                                action = action_kind,
+                                code = A11yBridgeErrorCode::UnknownTarget.as_str(),
+                                "a11y bridge action rejected"
+                            );
+                        }
+                        Some(true) if !matches!(request.action, A11yAction::ScrollIntoView) => {
+                            if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                bridge.send_action_error(
+                                    Some(request_id),
+                                    A11yBridgeErrorCode::TargetDisabled,
+                                    "target node is disabled",
+                                );
+                            }
+                            tracing::debug!(
+                                target: crate::telemetry_schema::TARGET_A11Y,
+                                request_id,
+                                target_id,
+                                action = action_kind,
+                                code = A11yBridgeErrorCode::TargetDisabled.as_str(),
+                                "a11y bridge action rejected"
+                            );
+                        }
+                        Some(_) => {
+                            let (outcome, cmd) = {
+                                let _span = debug_span!(
+                                    crate::telemetry_schema::span::PROGRAM_UPDATE,
+                                    msg_type = "a11y_action"
+                                )
+                                .entered();
+                                self.model.on_accessibility_action(request)
+                            };
+                            match outcome {
+                                A11yActionOutcome::Applied => {
+                                    self.mark_dirty();
+                                    if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                        bridge.send_action_ack(request_id, target_id, true);
+                                    }
+                                    tracing::debug!(
+                                        target: crate::telemetry_schema::TARGET_A11Y,
+                                        request_id,
+                                        target_id,
+                                        action = action_kind,
+                                        outcome = "applied",
+                                        "a11y bridge action processed"
+                                    );
+                                }
+                                A11yActionOutcome::Ignored => {
+                                    if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                        bridge.send_action_ack(request_id, target_id, false);
+                                    }
+                                    tracing::debug!(
+                                        target: crate::telemetry_schema::TARGET_A11Y,
+                                        request_id,
+                                        target_id,
+                                        action = action_kind,
+                                        outcome = "ignored",
+                                        "a11y bridge action processed"
+                                    );
+                                }
+                                A11yActionOutcome::Rejected { code, message } => {
+                                    if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                        bridge.send_action_error(Some(request_id), code, &message);
+                                    }
+                                    tracing::debug!(
+                                        target: crate::telemetry_schema::TARGET_A11Y,
+                                        request_id,
+                                        target_id,
+                                        action = action_kind,
+                                        code = code.as_str(),
+                                        "a11y bridge action rejected by model"
+                                    );
+                                }
+                            }
+                            self.execute_cmd(cmd)?;
+                            if self.running {
+                                self.reconcile_subscriptions();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Indented, one-node-per-line dump of the last accessibility tree in
     /// reading order (see [`A11yTree::dump_text`]); `None` when off.
     #[must_use]
@@ -8955,16 +9192,19 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         let _ = sink.write_jsonl(&evidence.to_jsonl());
     }
 
+    #[inline]
+    fn effective_screen_mode(&self) -> ScreenMode {
+        self.fallback_screen_mode
+            .unwrap_or_else(|| self.presenter.screen_mode())
+    }
+
     fn effective_frame_height(&self) -> u16 {
         let hint = self.presenter.render_height_hint();
         if hint > 0 {
             return hint;
         }
         let max_rows = self.height.max(1);
-        let mode = self
-            .fallback_screen_mode
-            .unwrap_or_else(|| self.presenter.screen_mode());
-        match mode {
+        match self.effective_screen_mode() {
             ScreenMode::AltScreen => max_rows,
             ScreenMode::Inline { ui_height } => ui_height.min(max_rows).max(1),
             ScreenMode::InlineAuto {
@@ -9037,12 +9277,23 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         {
             return Duration::ZERO;
         }
-        #[cfg_attr(not(feature = "stdio-capture"), allow(unused_mut))]
+        if self
+            .a11y_bridge
+            .as_ref()
+            .is_some_and(A11yBridgeHost::has_pending_inbound)
+        {
+            return Duration::ZERO;
+        }
         let mut timeout = self.tick_or_poll_timeout();
         #[cfg(feature = "stdio-capture")]
         if self.stdio_capture.is_some() {
             // Bound idle poll sleep so background ftui_println!/ftui_eprintln!
             // drains promptly even when no tick rate is configured.
+            timeout = timeout.min(Duration::from_millis(16));
+        }
+        if self.a11y_bridge.is_some() {
+            // Bound idle poll sleep so inbound local AT bridge actions wake
+            // the runtime promptly even without a configured tick rate.
             timeout = timeout.min(Duration::from_millis(16));
         }
         match self
@@ -9516,6 +9767,13 @@ impl<M: Model> AppBuilder<M> {
     /// announcements under `policy`. See [`ProgramConfig::with_accessibility`].
     pub fn with_accessibility(mut self, policy: ScreenReaderPolicy) -> Self {
         self.config = self.config.with_accessibility(policy);
+        self
+    }
+
+    /// Attach a local assistive-technology host-adapter bridge
+    /// (`ftui-a11y-bridge-v1`). See [`ProgramConfig::with_a11y_bridge`].
+    pub fn with_a11y_bridge(mut self, config: A11yBridgeConfig) -> Self {
+        self.config = self.config.with_a11y_bridge(config);
         self
     }
 
@@ -14318,6 +14576,19 @@ mod tests {
         #[cfg(feature = "stdio-capture")]
         let stdio_capture = install_stdio_capture_if_enabled(config.stdio_capture)
             .expect("headless stdio capture install");
+        let a11y_bridge = config
+            .a11y_bridge
+            .clone()
+            .map(A11yBridgeHost::start)
+            .transpose()
+            .expect("headless a11y bridge start");
+        let a11y_policy = if a11y_bridge.is_some() {
+            config
+                .accessibility
+                .or_else(|| Some(ScreenReaderPolicy::default()))
+        } else {
+            config.accessibility
+        };
 
         Program {
             model,
@@ -14335,7 +14606,8 @@ mod tests {
             frame_idx: 0,
             tick_count: 0,
             widget_signals: Vec::new(),
-            a11y_policy: config.accessibility,
+            a11y_policy,
+            a11y_bridge,
             a11y_preferences: config.a11y_preferences,
             a11y_evidence_text: config.accessibility_evidence_text,
             a11y_tree: None,

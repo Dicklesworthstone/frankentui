@@ -82,7 +82,13 @@ pub use ftui_style::{
 
 // --- Accessibility re-exports ----------------------------------------------
 
-pub use ftui_a11y::{AccessibilityPreferences, Accessible};
+#[cfg(unix)]
+pub use ftui_a11y::UnixA11yBridgeClient;
+pub use ftui_a11y::{
+    A11Y_BRIDGE_SCHEMA_VERSION, A11yAction, A11yActionOutcome, A11yActionRequest,
+    A11yBridgeChannel, A11yBridgeClientHandle, A11yBridgeConfig, A11yBridgeEndpoint,
+    A11yBridgeErrorCode, A11yBridgeLimits, A11yBridgeStats, AccessibilityPreferences, Accessible,
+};
 
 // --- Runtime re-exports (feature-gated for wasm32 compatibility) ----------
 

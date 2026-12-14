@@ -26,7 +26,7 @@
 //!                                     │
 //!              screen-reader mirror + live announcements
 //!                                     │
-//!                          (future: platform bridge)
+//!              bridge::A11yBridgeHost (ftui-a11y-bridge-v1)
 //! ```
 //!
 //! # How it fits in the system
@@ -34,9 +34,11 @@
 //! - **`ftui-core`**: provides `Rect` for node bounding boxes.
 //! - **`ftui-widgets`**: core widgets implement `Accessible` and emit scoped stateful nodes during render.
 //! - **`ftui-render`**: `Frame` collects nodes via `A11yTreeBuilder` when accessibility is enabled.
-//! - **Platform bridges** (future Phase 3): consume `A11yTreeDiff`,
-//!   screen-reader mirror text, and bounded live announcements to push
-//!   updates to AccessKit / platform APIs.
+//! - **`bridge`**: opt-in local assistive-technology host-adapter bridge
+//!   (`A11yBridgeHost`, `A11yBridgeConfig`, `ftui-a11y-bridge-v1` NDJSON over
+//!   owner-only Unix domain sockets or cross-platform in-process channels) that
+//!   streams bounded snapshots/diffs/announcements and validates inbound AT
+//!   actions (`focus`, `activate`, `set_value`, `set_selection`, `dismiss`, etc.).
 //!
 //! # Quick start
 //!
@@ -63,10 +65,19 @@
 //! assert_eq!(tree.focused().unwrap().name.as_deref(), Some("OK"));
 //! ```
 
+pub mod bridge;
 pub mod node;
 pub mod preferences;
 pub mod tree;
 
+#[cfg(unix)]
+pub use bridge::UnixA11yBridgeClient;
+pub use bridge::{
+    A11Y_BRIDGE_SCHEMA_VERSION, A11yAction, A11yActionOutcome, A11yActionRequest,
+    A11yBridgeChannel, A11yBridgeClientHandle, A11yBridgeConfig, A11yBridgeEndpoint,
+    A11yBridgeErrorCode, A11yBridgeHost, A11yBridgeLimits, A11yBridgeParseError, A11yBridgeStats,
+    A11yInboundMessage,
+};
 pub use preferences::{
     AccessibilityPreferences, ContrastProfile, MotionFilteredAnnouncements, MotionProfile,
 };
