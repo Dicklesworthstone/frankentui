@@ -351,11 +351,11 @@ impl PolicyConfig {
             ));
         }
         let eprocess_budget_alpha_valid = eprocess_budget_alpha_finite
-            && self.eprocess_budget.alpha > 0.0
+            && self.eprocess_budget.alpha > 1e-10
             && self.eprocess_budget.alpha < 1.0;
         if eprocess_budget_alpha_finite && !eprocess_budget_alpha_valid {
             errors.push(format!(
-                "eprocess_budget.alpha must be in (0, 1), got {}",
+                "eprocess_budget.alpha must be in (1e-10, 1), got {}",
                 self.eprocess_budget.alpha
             ));
         }
@@ -1242,6 +1242,20 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("eprocess_budget.beta"))
         );
+
+        // Symmetric [1e-10, 1e10] e_value clamp bound: alpha <= 1e-10 locks out
+        // degradation (1/alpha >= 1e10) and subnormal alpha overflows 1/alpha to +inf.
+        for locked_alpha in [1e-10, 1e-12, 1e-320] {
+            let mut locked = PolicyConfig::default();
+            locked.eprocess_budget.alpha = locked_alpha;
+            let locked_errors = locked.validate();
+            assert!(
+                locked_errors
+                    .iter()
+                    .any(|e| e.contains("eprocess_budget.alpha")),
+                "alpha={locked_alpha} must be rejected: {locked_errors:?}"
+            );
+        }
     }
 
     #[test]

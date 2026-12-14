@@ -491,6 +491,11 @@ fn recovery_re_enables_adaptive_behavior() {
     }
     phase_fallback(&mut ctrl);
     phase_recovery(&mut ctrl);
+    // Run enough recovered frames for the 200-frame rolling p99 window to roll
+    // past the 35-frame overload burst (50 fallback + 100 recovery + 60 steady = 210 > 200).
+    for _ in 0..60 {
+        ctrl.tick(10.0, "recovery");
+    }
 
     let was_degraded = ctrl.events.iter().any(|e| e.degradation_level != "Full");
     assert!(
