@@ -477,7 +477,7 @@ impl RunnerCore {
 
     /// Shut down the underlying `StepProgram`, invoking `Model::on_shutdown()` once.
     pub fn destroy(&mut self) {
-        self.inner.shutdown();
+        let _ = self.inner.shutdown();
     }
 
     /// Take the flat patch batch for GPU upload.

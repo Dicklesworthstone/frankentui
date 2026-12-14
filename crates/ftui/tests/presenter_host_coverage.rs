@@ -1,0 +1,1391 @@
+#![forbid(unsafe_code)]
+#![cfg(feature = "runtime")]
+
+//! FrankenOS UCR-11 (`bd-fos-ucr-11-9rj`, ref `frankenos/fos-fyo2k`):
+//! Exported-boundary presenter coverage across every supported native `Program`
+//! host (`headless`, `render-thread`, live Unix `native-tty` PTY, and live Unix
+//! `crossterm` PTY).
+//!
+//! Every test enters strictly through the public `ftui::*` facade boundary:
+//! - Deterministic `Ucr11FixtureModel` rendering predictable cell content plus
+//!   `Cmd::log`, `Cmd::log_sgr_only`, `Cmd::set_clipboard`, resize handling,
+//!   `Model::on_error`, and `Model::on_shutdown`.
+//! - Independent expected-result oracle (`expected_frame_rows` +
+//!   `first_frame_divergence`) computed directly from fixture inputs without
+//!   invoking `Model::view`, `Frame`, or `Paragraph`.
+//! - Host-output escape detector (`detect_host_output_escape`) scanning raw
+//!   PTY bytes for any leaked fixture frame, log, shutdown, or OSC 52 payload.
+//! - Presenter fault injection (`Present`, `Log`, `Osc52`, `Flush`,
+//!   `BeginShutdown`) proving failures propagate as `Err`, reach `on_error`,
+//!   and still execute teardown.
+//! - Explicit failing controls proving both the frame comparator and the
+//!   host-output escape detector fail loudly and report the exact first
+//!   divergence when a cell mutation or stdout leak is injected.
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ftui::core::geometry::Rect;
+use ftui::widgets::paragraph::Paragraph;
+use ftui::{
+    BackendEventSource, BackendFeatures, BackendPresenter, Buffer, BufferDiff, ClipboardSelection,
+    Cmd, Event, Frame, GraphemePool, KeyCode, KeyEvent, LinkRegistry, Model, MouseCapturePolicy,
+    Program, ProgramConfig, ScreenMode, TerminalCapabilities, Widget,
+};
+
+const INITIAL_COLS: u16 = 48;
+const INITIAL_ROWS: u16 = 6;
+const RESIZED_COLS: u16 = 52;
+const RESIZED_ROWS: u16 = 8;
+const INLINE_UI_HEIGHT: u16 = 4;
+
+const SENTINEL_FRAME_PREFIX: &str = "UCR11-FRAME:";
+const SENTINEL_SIZE_PREFIX: &str = "UCR11-SIZE:";
+const SENTINEL_TAG_PREFIX: &str = "UCR11-TAG:";
+const SENTINEL_LOG_INIT_RAW: &str = "UCR11-LOG-INIT:ok\x1b[2J";
+const SENTINEL_LOG_INIT_CLEAN: &str = "UCR11-LOG-INIT:ok";
+const SENTINEL_LOG_STEP_1: &str = "UCR11-LOG-STEP:1";
+const SENTINEL_LOG_SGR_RAW: &str = "UCR11-LOG-SGR:\x1b[32mok\x1b[2J";
+const SENTINEL_LOG_SGR_CLEAN: &str = "UCR11-LOG-SGR:\x1b[32mok";
+const SENTINEL_CLIP_1: &str = "UCR11-CLIP:1";
+const SENTINEL_CLIP_1_BASE64: &str = "VUNSMTExLUNMSVA6MQ==";
+const SENTINEL_SHUTDOWN: &str = "UCR11-SHUTDOWN:done";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailAt {
+    None,
+    Present,
+    Log,
+    Osc52,
+    Flush,
+    BeginShutdown,
+}
+
+impl FailAt {
+    #[cfg(unix)]
+    fn from_env(value: &str) -> Self {
+        match value {
+            "none" | "" => Self::None,
+            "present" => Self::Present,
+            "log" => Self::Log,
+            "osc52" => Self::Osc52,
+            "flush" => Self::Flush,
+            "begin_shutdown" => Self::BeginShutdown,
+            other => panic!("unknown FTUI_UCR11_FAIL_AT value: {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Present => "present",
+            Self::Log => "log",
+            Self::Osc52 => "osc52",
+            Self::Flush => "flush",
+            Self::BeginShutdown => "begin_shutdown",
+        }
+    }
+}
+
+/// Deterministic consumer fixture driven strictly through `ftui::Model`.
+struct Ucr11FixtureModel {
+    count: u32,
+    state_size: (u16, u16),
+    errors: Vec<String>,
+    shutdown_calls: usize,
+    #[cfg(unix)]
+    leak_control_to_stdout: bool,
+}
+
+impl Ucr11FixtureModel {
+    fn new(initial_size: (u16, u16)) -> Self {
+        Self {
+            count: 0,
+            state_size: initial_size,
+            errors: Vec::new(),
+            shutdown_calls: 0,
+            #[cfg(unix)]
+            leak_control_to_stdout: false,
+        }
+    }
+}
+
+impl Model for Ucr11FixtureModel {
+    type Message = Event;
+
+    fn init(&mut self) -> Cmd<Self::Message> {
+        Cmd::log(SENTINEL_LOG_INIT_RAW)
+    }
+
+    fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
+        match msg {
+            Event::Key(KeyEvent {
+                code: KeyCode::Char('+'),
+                ..
+            }) => {
+                self.count += 1;
+                Cmd::batch(vec![
+                    Cmd::log(format!("UCR11-LOG-STEP:{}", self.count)),
+                    Cmd::log_sgr_only(SENTINEL_LOG_SGR_RAW),
+                    Cmd::set_clipboard(format!("UCR11-CLIP:{}", self.count)),
+                ])
+            }
+            Event::Resize { width, height } => {
+                self.state_size = (width, height);
+                Cmd::none()
+            }
+            Event::Key(KeyEvent {
+                code: KeyCode::Char('q'),
+                ..
+            }) => Cmd::quit(),
+            _ => Cmd::none(),
+        }
+    }
+
+    fn view(&self, frame: &mut Frame) {
+        #[cfg(unix)]
+        if self.leak_control_to_stdout {
+            use std::io::Write;
+            let _ = io::stdout().write_all(b"UCR11-FRAME:intentional-leak-control\n");
+            let _ = io::stdout().flush();
+        }
+
+        let w = frame.width();
+        let h = frame.height();
+        let rows = [
+            format!("{SENTINEL_FRAME_PREFIX}count={}", self.count),
+            format!(
+                "{SENTINEL_SIZE_PREFIX}{w}x{h} state={}x{}",
+                self.state_size.0, self.state_size.1
+            ),
+            format!("{SENTINEL_TAG_PREFIX}c{}-w{w}-h{h}", self.count),
+        ];
+        for (idx, line) in rows.iter().enumerate() {
+            let y = u16::try_from(idx).unwrap_or(u16::MAX);
+            if y >= h {
+                break;
+            }
+            Paragraph::new(line.as_str()).render(Rect::new(0, y, w, 1), frame);
+        }
+    }
+
+    fn on_error(&mut self, msg: &str) -> Cmd<Self::Message> {
+        self.errors.push(msg.to_owned());
+        Cmd::none()
+    }
+
+    fn on_shutdown(&mut self) -> Cmd<Self::Message> {
+        self.shutdown_calls += 1;
+        Cmd::log(SENTINEL_SHUTDOWN)
+    }
+}
+
+/// Independent expected-result oracle: computes the exact cell grid directly
+/// from fixture inputs without touching `Model::view`, `Frame`, or `Paragraph`.
+fn expected_frame_rows(
+    count: u32,
+    frame_cols: u16,
+    frame_rows: u16,
+    state_size: (u16, u16),
+) -> Vec<String> {
+    let lines = [
+        format!("{SENTINEL_FRAME_PREFIX}count={count}"),
+        format!(
+            "{SENTINEL_SIZE_PREFIX}{frame_cols}x{frame_rows} state={}x{}",
+            state_size.0, state_size.1
+        ),
+        format!("{SENTINEL_TAG_PREFIX}c{count}-w{frame_cols}-h{frame_rows}"),
+    ];
+    let width = usize::from(frame_cols);
+    (0..usize::from(frame_rows))
+        .map(|row_idx| {
+            let raw = lines.get(row_idx).map_or("", String::as_str);
+            let mut chars: Vec<char> = raw.chars().take(width).collect();
+            chars.resize(width, ' ');
+            chars.into_iter().collect()
+        })
+        .collect()
+}
+
+/// Extract plain characters from a presented `Buffer` for oracle comparison.
+fn buffer_to_rows(buf: &Buffer) -> Vec<String> {
+    (0..buf.height())
+        .map(|y| {
+            (0..buf.width())
+                .map(|x| {
+                    buf.get(x, y)
+                        .and_then(|cell| cell.content.as_char())
+                        .unwrap_or(' ')
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrameDivergence {
+    x: u16,
+    y: u16,
+    expected: char,
+    observed: char,
+}
+
+/// Return the first `(x, y)` cell divergence between independent expected rows
+/// and observed rows.
+fn first_frame_divergence(expected: &[String], observed: &[String]) -> Option<FrameDivergence> {
+    let max_rows = expected.len().max(observed.len());
+    for y in 0..max_rows {
+        let exp_row = expected.get(y).map_or("", String::as_str);
+        let obs_row = observed.get(y).map_or("", String::as_str);
+        let exp_chars: Vec<char> = exp_row.chars().collect();
+        let obs_chars: Vec<char> = obs_row.chars().collect();
+        let max_cols = exp_chars.len().max(obs_chars.len());
+        for x in 0..max_cols {
+            let exp_ch = exp_chars.get(x).copied().unwrap_or('\0');
+            let obs_ch = obs_chars.get(x).copied().unwrap_or('\0');
+            if exp_ch != obs_ch {
+                return Some(FrameDivergence {
+                    x: u16::try_from(x).unwrap_or(u16::MAX),
+                    y: u16::try_from(y).unwrap_or(u16::MAX),
+                    expected: exp_ch,
+                    observed: obs_ch,
+                });
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostEscape {
+    byte_offset: usize,
+    sentinel: &'static str,
+}
+
+/// Detect whether any fixture frame, log, shutdown, or OSC 52 payload escaped
+/// into host output bytes. Returns the earliest byte offset and sentinel name.
+fn detect_host_output_escape(raw_host_bytes: &[u8]) -> Option<HostEscape> {
+    let sentinels: [(&str, &[u8]); 8] = [
+        ("UCR11-FRAME", SENTINEL_FRAME_PREFIX.as_bytes()),
+        ("UCR11-SIZE", SENTINEL_SIZE_PREFIX.as_bytes()),
+        ("UCR11-TAG", SENTINEL_TAG_PREFIX.as_bytes()),
+        ("UCR11-LOG", b"UCR11-LOG-"),
+        ("UCR11-SHUTDOWN", SENTINEL_SHUTDOWN.as_bytes()),
+        ("UCR11-CLIP", b"UCR11-CLIP:"),
+        ("UCR11-CLIP-B64", SENTINEL_CLIP_1_BASE64.as_bytes()),
+        ("OSC52", b"\x1b]52;"),
+    ];
+    let mut earliest: Option<HostEscape> = None;
+    for (name, needle) in sentinels {
+        if let Some(pos) = raw_host_bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            let replace = earliest.as_ref().is_none_or(|prev| pos < prev.byte_offset);
+            if replace {
+                earliest = Some(HostEscape {
+                    byte_offset: pos,
+                    sentinel: name,
+                });
+            }
+        }
+    }
+    earliest
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedFrame {
+    cols: u16,
+    rows: u16,
+    lines: Vec<String>,
+}
+
+/// Exported-boundary `BackendPresenter` that records setup, frames, logs,
+/// OSC 52 requests, flushes, and shutdown, with deterministic fault injection.
+///
+/// Intentionally does NOT override `render_height_hint()` so `Program` must
+/// honor `screen_mode()` + terminal height via its own fallback path.
+struct RecordingPresenter {
+    caps: TerminalCapabilities,
+    pool: GraphemePool,
+    links: LinkRegistry,
+    screen_mode: ScreenMode,
+    screen_mode_calls: Vec<ScreenMode>,
+    resizes: Vec<(u16, u16)>,
+    notify_resizes: Vec<(u16, u16)>,
+    frames: Vec<RecordedFrame>,
+    logs: Vec<String>,
+    osc52_sets: Vec<(ClipboardSelection, Vec<u8>)>,
+    flush_calls: usize,
+    begin_shutdown_calls: usize,
+    fail_at: FailAt,
+    #[cfg(unix)]
+    control_stream: Option<std::net::TcpStream>,
+}
+
+impl RecordingPresenter {
+    fn new(fail_at: FailAt) -> Self {
+        Self {
+            caps: TerminalCapabilities::basic(),
+            pool: GraphemePool::new(),
+            links: LinkRegistry::new(),
+            screen_mode: ScreenMode::default(),
+            screen_mode_calls: Vec::new(),
+            resizes: Vec::new(),
+            notify_resizes: Vec::new(),
+            frames: Vec::new(),
+            logs: Vec::new(),
+            osc52_sets: Vec::new(),
+            flush_calls: 0,
+            begin_shutdown_calls: 0,
+            fail_at,
+            #[cfg(unix)]
+            control_stream: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn with_control_stream(mut self, stream: std::net::TcpStream) -> Self {
+        self.control_stream = Some(stream);
+        self
+    }
+
+    #[cfg(unix)]
+    fn notify_control(&mut self, line: &str) {
+        use std::io::Write;
+        if let Some(stream) = self.control_stream.as_mut() {
+            let _ = writeln!(stream, "{line}");
+            let _ = stream.flush();
+        }
+    }
+}
+
+impl BackendPresenter for RecordingPresenter {
+    type Error = io::Error;
+
+    fn capabilities(&self) -> &TerminalCapabilities {
+        &self.caps
+    }
+
+    fn write_log(&mut self, text: &str) -> Result<(), Self::Error> {
+        if self.fail_at == FailAt::Log {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ucr11-injected-log-fault",
+            ));
+        }
+        self.logs.push(text.to_owned());
+        Ok(())
+    }
+
+    fn present_ui(
+        &mut self,
+        buf: &Buffer,
+        _diff: Option<&BufferDiff>,
+        _full_repaint_hint: bool,
+    ) -> Result<(), Self::Error> {
+        if self.fail_at == FailAt::Present {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ucr11-injected-present-fault",
+            ));
+        }
+        let recorded = RecordedFrame {
+            cols: buf.width(),
+            rows: buf.height(),
+            lines: buffer_to_rows(buf),
+        };
+        #[cfg(unix)]
+        {
+            let idx = self.frames.len();
+            let marker = format!("EVENT_FRAME {idx} {} {}", recorded.cols, recorded.rows);
+            self.frames.push(recorded);
+            self.notify_control(&marker);
+        }
+        #[cfg(not(unix))]
+        {
+            self.frames.push(recorded);
+        }
+        Ok(())
+    }
+
+    fn notify_resize(&mut self, cols: u16, rows: u16) {
+        self.notify_resizes.push((cols, rows));
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.resizes.push((cols, rows));
+    }
+
+    fn screen_mode(&self) -> ScreenMode {
+        self.screen_mode
+    }
+
+    fn set_screen_mode(&mut self, mode: ScreenMode) {
+        self.screen_mode = mode;
+        self.screen_mode_calls.push(mode);
+    }
+
+    fn pool_and_links_mut(&mut self) -> (&mut GraphemePool, &mut LinkRegistry) {
+        (&mut self.pool, &mut self.links)
+    }
+
+    fn pool_mut(&mut self) -> &mut GraphemePool {
+        &mut self.pool
+    }
+
+    fn write_osc52_set(
+        &mut self,
+        selection: ClipboardSelection,
+        data: &[u8],
+    ) -> Result<(), Self::Error> {
+        if self.fail_at == FailAt::Osc52 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ucr11-injected-osc52-fault",
+            ));
+        }
+        self.osc52_sets.push((selection, data.to_vec()));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.flush_calls += 1;
+        if self.fail_at == FailAt::Flush {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ucr11-injected-flush-fault",
+            ));
+        }
+        Ok(())
+    }
+
+    fn begin_shutdown(&mut self) -> Result<(), Self::Error> {
+        self.begin_shutdown_calls += 1;
+        if self.fail_at == FailAt::BeginShutdown {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ucr11-injected-shutdown-fault",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic scripted `BackendEventSource` for driving `Program::run()`.
+struct ScriptedEventSource {
+    size: (u16, u16),
+    features: BackendFeatures,
+    queue: VecDeque<Event>,
+}
+
+impl ScriptedEventSource {
+    fn new(width: u16, height: u16, events: impl IntoIterator<Item = Event>) -> Self {
+        Self {
+            size: (width, height),
+            features: BackendFeatures::default(),
+            queue: events.into_iter().collect(),
+        }
+    }
+}
+
+impl BackendEventSource for ScriptedEventSource {
+    type Error = io::Error;
+
+    fn size(&self) -> Result<(u16, u16), Self::Error> {
+        Ok(self.size)
+    }
+
+    fn set_features(&mut self, features: BackendFeatures) -> Result<(), Self::Error> {
+        self.features = features;
+        Ok(())
+    }
+
+    fn poll_event(&mut self, _timeout: Duration) -> Result<bool, Self::Error> {
+        Ok(!self.queue.is_empty())
+    }
+
+    fn read_event(&mut self) -> Result<Option<Event>, Self::Error> {
+        let ev = self.queue.pop_front();
+        if let Some(Event::Resize { width, height }) = ev {
+            self.size = (width, height);
+        }
+        Ok(ev)
+    }
+}
+
+fn fixture_program_config(screen_mode: ScreenMode) -> ProgramConfig {
+    let mut cfg = ProgramConfig {
+        screen_mode,
+        bracketed_paste: false,
+        focus_reporting: false,
+        kitty_keyboard: false,
+        poll_timeout: Duration::from_millis(10),
+        intercept_signals: false,
+        ..ProgramConfig::default()
+    };
+    cfg = cfg
+        .with_mouse_capture_policy(MouseCapturePolicy::Off)
+        .with_resize_behavior(ftui::ResizeBehavior::Immediate);
+    cfg
+}
+
+// =============================================================================
+// Host 1: Headless Program (both step API and full Program::run() loop)
+// =============================================================================
+
+#[test]
+fn headless_host_presenter_coverage_and_fault_propagation() {
+    // 1a. Headless step lifecycle with AltScreen verifies effective_frame_height
+    // fallback (full 48x6 -> 52x8 without overriding render_height_hint).
+    let cfg =
+        fixture_program_config(ScreenMode::AltScreen).with_forced_size(INITIAL_COLS, INITIAL_ROWS);
+    let mut program = Program::new_headless_with_presenter(
+        Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+        RecordingPresenter::new(FailAt::None),
+        cfg,
+    )
+    .expect("construct headless program with recording presenter");
+
+    program
+        .init_headless(Duration::from_secs(2))
+        .expect("init_headless");
+    program
+        .step_headless_event(
+            Event::Key(KeyEvent::new(KeyCode::Char('+'))),
+            Duration::from_secs(2),
+        )
+        .expect("step '+'");
+    program
+        .step_headless_event(
+            Event::Resize {
+                width: RESIZED_COLS,
+                height: RESIZED_ROWS,
+            },
+            Duration::from_secs(2),
+        )
+        .expect("step resize");
+    program
+        .step_headless_event(
+            Event::Key(KeyEvent::new(KeyCode::Char('q'))),
+            Duration::from_secs(2),
+        )
+        .expect("step 'q'");
+    program.shutdown_headless().expect("shutdown_headless");
+
+    assert!(!program.is_running());
+    assert_eq!(program.model().shutdown_calls, 1);
+    assert!(program.model().errors.is_empty());
+
+    let presenter = program.into_presenter();
+    assert_eq!(
+        presenter.resizes,
+        vec![(INITIAL_COLS, INITIAL_ROWS), (RESIZED_COLS, RESIZED_ROWS)]
+    );
+    assert_eq!(
+        presenter.frames.len(),
+        3,
+        "expected init + '+' + resize frames"
+    );
+    assert_eq!(
+        first_frame_divergence(
+            &expected_frame_rows(0, INITIAL_COLS, INITIAL_ROWS, (INITIAL_COLS, INITIAL_ROWS)),
+            &presenter.frames[0].lines
+        ),
+        None
+    );
+    assert_eq!(
+        first_frame_divergence(
+            &expected_frame_rows(1, INITIAL_COLS, INITIAL_ROWS, (INITIAL_COLS, INITIAL_ROWS)),
+            &presenter.frames[1].lines
+        ),
+        None
+    );
+    assert_eq!(
+        first_frame_divergence(
+            &expected_frame_rows(1, RESIZED_COLS, RESIZED_ROWS, (RESIZED_COLS, RESIZED_ROWS)),
+            &presenter.frames[2].lines
+        ),
+        None
+    );
+    assert_eq!(
+        presenter.logs,
+        vec![
+            SENTINEL_LOG_INIT_CLEAN,
+            SENTINEL_LOG_STEP_1,
+            SENTINEL_LOG_SGR_CLEAN,
+            SENTINEL_SHUTDOWN,
+        ]
+    );
+    assert_eq!(presenter.osc52_sets.len(), 1);
+    assert_eq!(presenter.osc52_sets[0].1, SENTINEL_CLIP_1.as_bytes());
+    assert_eq!(presenter.begin_shutdown_calls, 1);
+
+    // 1b. Full Program::run() loop with Inline mode verifies set_screen_mode
+    // propagation and Inline effective_frame_height (48x4 -> 52x4).
+    let events = ScriptedEventSource::new(
+        INITIAL_COLS,
+        INITIAL_ROWS,
+        [
+            Event::Key(KeyEvent::new(KeyCode::Char('+'))),
+            Event::Resize {
+                width: RESIZED_COLS,
+                height: RESIZED_ROWS,
+            },
+            Event::Key(KeyEvent::new(KeyCode::Char('q'))),
+        ],
+    );
+    let inline_cfg = fixture_program_config(ScreenMode::Inline {
+        ui_height: INLINE_UI_HEIGHT,
+    });
+    let mut run_prog = Program::with_event_source(
+        Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+        events,
+        BackendFeatures::default(),
+        RecordingPresenter::new(FailAt::None),
+        inline_cfg,
+    )
+    .expect("with_event_source");
+    run_prog.run().expect("Program::run completes cleanly");
+    assert_eq!(run_prog.model().shutdown_calls, 1);
+    assert!(run_prog.model().errors.is_empty());
+
+    let run_presenter = run_prog.into_presenter();
+    assert_eq!(
+        run_presenter.screen_mode_calls,
+        vec![ScreenMode::Inline {
+            ui_height: INLINE_UI_HEIGHT
+        }]
+    );
+    assert!(
+        run_presenter.frames.len() >= 2,
+        "expected initial + post-resize frames, got {}",
+        run_presenter.frames.len()
+    );
+    assert_eq!(
+        first_frame_divergence(
+            &expected_frame_rows(
+                0,
+                INITIAL_COLS,
+                INLINE_UI_HEIGHT,
+                (INITIAL_COLS, INITIAL_ROWS)
+            ),
+            &run_presenter.frames[0].lines
+        ),
+        None
+    );
+    let last_frame = run_presenter.frames.last().expect("final frame");
+    assert_eq!(
+        first_frame_divergence(
+            &expected_frame_rows(
+                1,
+                RESIZED_COLS,
+                INLINE_UI_HEIGHT,
+                (RESIZED_COLS, RESIZED_ROWS)
+            ),
+            &last_frame.lines
+        ),
+        None
+    );
+    assert_eq!(run_presenter.begin_shutdown_calls, 1);
+
+    // 1c. Presenter failure propagation across every presenter hook.
+    for (fault, expected_needle) in [
+        (FailAt::Present, "ucr11-injected-present-fault"),
+        (FailAt::Log, "ucr11-injected-log-fault"),
+        (FailAt::Osc52, "ucr11-injected-osc52-fault"),
+        (FailAt::Flush, "ucr11-injected-flush-fault"),
+        (FailAt::BeginShutdown, "ucr11-injected-shutdown-fault"),
+    ] {
+        let events = ScriptedEventSource::new(
+            INITIAL_COLS,
+            INITIAL_ROWS,
+            [
+                Event::Key(KeyEvent::new(KeyCode::Char('+'))),
+                Event::Key(KeyEvent::new(KeyCode::Char('q'))),
+            ],
+        );
+        let cfg = fixture_program_config(ScreenMode::Inline {
+            ui_height: INLINE_UI_HEIGHT,
+        });
+        let mut failing = Program::with_event_source(
+            Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+            events,
+            BackendFeatures::default(),
+            RecordingPresenter::new(fault),
+            cfg,
+        )
+        .expect("construct failing program");
+        let err = failing.run().expect_err(&format!(
+            "fault {fault:?} must propagate out of Program::run"
+        ));
+        assert!(
+            err.to_string().contains(expected_needle),
+            "fault {fault:?}: expected '{expected_needle}' in '{err}'"
+        );
+        assert_eq!(
+            failing.model().shutdown_calls,
+            1,
+            "fault {fault:?}: on_shutdown must still run once"
+        );
+        assert!(
+            failing
+                .model()
+                .errors
+                .iter()
+                .any(|msg| msg.contains(expected_needle)),
+            "fault {fault:?}: on_error must observe '{expected_needle}', got {:?}",
+            failing.model().errors
+        );
+        assert_eq!(
+            failing.presenter().begin_shutdown_calls,
+            1,
+            "fault {fault:?}: presenter.begin_shutdown must still execute"
+        );
+    }
+}
+
+#[test]
+fn failing_controls_detect_cell_divergence_and_host_escape() {
+    // Control 1: 1-cell mutation is caught at the exact (x, y) coordinate.
+    let expected = expected_frame_rows(
+        1,
+        INITIAL_COLS,
+        INLINE_UI_HEIGHT,
+        (INITIAL_COLS, INITIAL_ROWS),
+    );
+    let mut mutated = expected.clone();
+    mutated[1].replace_range(12..13, "X");
+    let div = first_frame_divergence(&expected, &mutated)
+        .expect("mutated frame control must report divergence");
+    assert_eq!(div.x, 12);
+    assert_eq!(div.y, 1);
+    assert_eq!(div.observed, 'X');
+
+    // Control 2: leaked host bytes are caught at the exact first byte offset.
+    let clean = b"running 1 test\n.\ntest result: ok. 1 passed\n";
+    assert_eq!(detect_host_output_escape(clean), None);
+    let leaked = b"prefix-bytes UCR11-LOG-STEP:1 suffix";
+    let esc =
+        detect_host_output_escape(leaked).expect("leaked host output control must report escape");
+    assert_eq!(esc.byte_offset, 13);
+    assert_eq!(esc.sentinel, "UCR11-LOG");
+}
+
+// =============================================================================
+// Host 2: Dedicated RenderThreadPresenter (Mode B)
+// =============================================================================
+
+#[cfg(feature = "render-thread")]
+#[test]
+fn render_thread_host_presenter_coverage_and_fault_propagation() {
+    use ftui::{RenderThreadPresenter, TerminalWriter, UiAnchor};
+    use ftui_pty::virtual_terminal::VirtualTerminal;
+
+    #[derive(Clone)]
+    struct SharedSink {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        fail_writes: bool,
+    }
+
+    impl io::Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_writes {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "ucr11-render-thread-sink-fault",
+                ));
+            }
+            self.bytes
+                .lock()
+                .expect("lock sink bytes")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_writes {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "ucr11-render-thread-sink-fault",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    // 2a. Happy path: decode emitted ANSI bytes via VirtualTerminal and verify
+    // rendered rows against the independent expected-result oracle.
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let writer = TerminalWriter::new(
+        SharedSink {
+            bytes: Arc::clone(&bytes),
+            fail_writes: false,
+        },
+        ScreenMode::AltScreen,
+        UiAnchor::Bottom,
+        TerminalCapabilities::basic(),
+    );
+    let presenter = RenderThreadPresenter::start(writer).expect("start RenderThreadPresenter");
+    let events = ScriptedEventSource::new(
+        INITIAL_COLS,
+        INITIAL_ROWS,
+        [
+            Event::Key(KeyEvent::new(KeyCode::Char('+'))),
+            Event::Key(KeyEvent::new(KeyCode::Char('q'))),
+        ],
+    );
+    let mut prog = Program::with_event_source(
+        Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+        events,
+        BackendFeatures::default(),
+        presenter,
+        fixture_program_config(ScreenMode::AltScreen),
+    )
+    .expect("construct render-thread program");
+    prog.run().expect("render-thread program runs cleanly");
+    assert_eq!(prog.model().shutdown_calls, 1);
+    assert!(prog.model().errors.is_empty());
+
+    let raw_ansi = bytes.lock().expect("lock captured ANSI").clone();
+    let mut vt = VirtualTerminal::new(INITIAL_COLS, INITIAL_ROWS);
+    vt.feed(&raw_ansi);
+    let vt_rows: Vec<String> = (0..INITIAL_ROWS)
+        .map(|y| {
+            let mut line = vt.row_text(y);
+            let target = usize::from(INITIAL_COLS);
+            let current = line.chars().count();
+            if current < target {
+                line.extend(std::iter::repeat_n(' ', target - current));
+            }
+            line
+        })
+        .collect();
+    assert_eq!(
+        first_frame_divergence(
+            &expected_frame_rows(1, INITIAL_COLS, INITIAL_ROWS, (INITIAL_COLS, INITIAL_ROWS)),
+            &vt_rows
+        ),
+        None,
+        "render-thread VT screen diverged from independent oracle:\n{vt_rows:?}"
+    );
+    let raw_lossy = String::from_utf8_lossy(&raw_ansi);
+    assert!(
+        raw_lossy.contains(SENTINEL_CLIP_1_BASE64),
+        "render-thread output missing OSC 52 payload"
+    );
+
+    // 2b. Fault propagation: write failure on background render thread surfaces
+    // through Program::run(), invokes on_error, and still executes on_shutdown.
+    let failing_writer = TerminalWriter::new(
+        SharedSink {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+            fail_writes: true,
+        },
+        ScreenMode::AltScreen,
+        UiAnchor::Bottom,
+        TerminalCapabilities::basic(),
+    );
+    let failing_presenter =
+        RenderThreadPresenter::start(failing_writer).expect("start failing RenderThreadPresenter");
+    let failing_events = ScriptedEventSource::new(
+        INITIAL_COLS,
+        INITIAL_ROWS,
+        [
+            Event::Key(KeyEvent::new(KeyCode::Char('+'))),
+            Event::Key(KeyEvent::new(KeyCode::Char('q'))),
+        ],
+    );
+    let mut failing_prog = Program::with_event_source(
+        Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS)),
+        failing_events,
+        BackendFeatures::default(),
+        failing_presenter,
+        fixture_program_config(ScreenMode::AltScreen),
+    )
+    .expect("construct failing render-thread program");
+    let err = failing_prog
+        .run()
+        .expect_err("render-thread writer failure must propagate");
+    assert!(
+        err.to_string().contains("ucr11-render-thread-sink-fault")
+            || err.kind() == io::ErrorKind::BrokenPipe,
+        "unexpected render-thread fault error: {err}"
+    );
+    assert_eq!(failing_prog.model().shutdown_calls, 1);
+    assert!(
+        !failing_prog.model().errors.is_empty(),
+        "render-thread fault must notify Model::on_error"
+    );
+}
+
+// =============================================================================
+// Hosts 3 & 4: Live Unix PTY hosts (`native-tty` and `crossterm`)
+// =============================================================================
+
+#[cfg(unix)]
+mod unix_pty_hosts {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+
+    use ftui_pty::{PtyConfig, spawn_command};
+    use portable_pty::{CommandBuilder, PtySize};
+
+    const ENV_HOST: &str = "FTUI_UCR11_CHILD_HOST";
+    const ENV_ADDR: &str = "FTUI_UCR11_CONTROL_ADDR";
+    const ENV_FAIL_AT: &str = "FTUI_UCR11_FAIL_AT";
+    const ENV_LEAK_CONTROL: &str = "FTUI_UCR11_LEAK_CONTROL";
+
+    fn encode_wire(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\x1b' => out.push_str("\\e"),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn decode_wire(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('e') => out.push('\x1b'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn send_summary(
+        stream: &mut TcpStream,
+        run_result: &io::Result<()>,
+        model: &Ucr11FixtureModel,
+        presenter: &RecordingPresenter,
+    ) {
+        for (cols, rows) in &presenter.resizes {
+            let _ = writeln!(stream, "RESIZE {cols} {rows}");
+        }
+        for frame in &presenter.frames {
+            let encoded_lines: Vec<String> = frame.lines.iter().map(|l| encode_wire(l)).collect();
+            let _ = writeln!(
+                stream,
+                "FRAME {} {} {}",
+                frame.cols,
+                frame.rows,
+                encoded_lines.join("\t")
+            );
+        }
+        for log in &presenter.logs {
+            let _ = writeln!(stream, "LOG {}", encode_wire(log));
+        }
+        for (_, data) in &presenter.osc52_sets {
+            let _ = writeln!(
+                stream,
+                "OSC52 {}",
+                encode_wire(&String::from_utf8_lossy(data))
+            );
+        }
+        for err in &model.errors {
+            let _ = writeln!(stream, "MODEL_ERROR {}", encode_wire(err));
+        }
+        let _ = writeln!(
+            stream,
+            "COUNTS {} {}",
+            model.shutdown_calls, presenter.begin_shutdown_calls
+        );
+        match run_result {
+            Ok(()) => {
+                let _ = writeln!(stream, "RESULT OK");
+            }
+            Err(err) => {
+                let _ = writeln!(stream, "RESULT ERR {}", encode_wire(&err.to_string()));
+            }
+        }
+        let _ = writeln!(stream, "END");
+        let _ = stream.flush();
+    }
+
+    #[test]
+    #[ignore = "entry point: spawned inside a live PTY by native/crossterm host coverage tests"]
+    fn ucr11_pty_child_entry() {
+        let host = std::env::var(ENV_HOST).expect("FTUI_UCR11_CHILD_HOST");
+        let addr = std::env::var(ENV_ADDR).expect("FTUI_UCR11_CONTROL_ADDR");
+        let fail_at = FailAt::from_env(&std::env::var(ENV_FAIL_AT).unwrap_or_default());
+        let leak_control = std::env::var(ENV_LEAK_CONTROL).as_deref() == Ok("1");
+
+        let stream = TcpStream::connect(&addr).expect("connect to UCR-11 control listener");
+        let mut summary_stream = stream.try_clone().expect("clone control stream");
+
+        let mut model = Ucr11FixtureModel::new((INITIAL_COLS, INITIAL_ROWS));
+        model.leak_control_to_stdout = leak_control;
+        let presenter = RecordingPresenter::new(fail_at).with_control_stream(stream);
+        let cfg = fixture_program_config(ScreenMode::Inline {
+            ui_height: INLINE_UI_HEIGHT,
+        });
+
+        match host.as_str() {
+            #[cfg(feature = "native-backend")]
+            "native" => {
+                let mut prog = Program::with_native_backend_presenter(model, cfg, presenter)
+                    .expect("open native PTY program with presenter");
+                let res = prog.run();
+                send_summary(&mut summary_stream, &res, prog.model(), prog.presenter());
+            }
+            #[cfg(feature = "native-backend")]
+            "default_open" => {
+                let mut prog = Program::open_with_presenter(model, cfg, presenter)
+                    .expect("open default backend program with presenter");
+                let res = prog.run();
+                send_summary(&mut summary_stream, &res, prog.model(), prog.presenter());
+            }
+            #[cfg(feature = "crossterm")]
+            "crossterm" => {
+                let mut prog = Program::with_config_presenter(model, cfg, presenter)
+                    .expect("open crossterm PTY program with presenter");
+                let res = prog.run();
+                send_summary(&mut summary_stream, &res, prog.model(), prog.presenter());
+            }
+            other => panic!("unsupported or disabled UCR-11 PTY child host: {other}"),
+        }
+    }
+
+    struct PtyRunReport {
+        resizes: Vec<(u16, u16)>,
+        frames: Vec<RecordedFrame>,
+        logs: Vec<String>,
+        osc52: Vec<String>,
+        model_errors: Vec<String>,
+        model_shutdown_calls: usize,
+        presenter_shutdown_calls: usize,
+        run_result: Result<(), String>,
+        pty_bytes: Vec<u8>,
+    }
+
+    fn run_pty_host_scenario(host: &str, fail_at: FailAt, leak_control: bool) -> PtyRunReport {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let mut cmd = CommandBuilder::new(std::env::current_exe().expect("test binary path"));
+        cmd.args([
+            "--ignored",
+            "--exact",
+            "unix_pty_hosts::ucr11_pty_child_entry",
+            "--nocapture",
+            "--test-threads=1",
+            "-q",
+        ]);
+        cmd.env(ENV_HOST, host);
+        cmd.env(ENV_ADDR, addr.to_string());
+        cmd.env(ENV_FAIL_AT, fail_at.as_str());
+        cmd.env(ENV_LEAK_CONTROL, if leak_control { "1" } else { "0" });
+        for name in [
+            "TMUX",
+            "TMUX_PANE",
+            "STY",
+            "ZELLIJ",
+            "ZELLIJ_SESSION_NAME",
+            "WEZTERM_UNIX_SOCKET",
+            "WEZTERM_PANE",
+            "KITTY_WINDOW_ID",
+            "FTUI_CAPS_PROBE",
+        ] {
+            cmd.env_remove(name);
+        }
+
+        let mut session = spawn_command(
+            PtyConfig::default()
+                .with_size(INITIAL_COLS, INITIAL_ROWS)
+                .with_term("xterm-256color")
+                .logging(false),
+            cmd,
+        )
+        .expect("spawn UCR-11 PTY child");
+
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let accept_deadline = Instant::now() + Duration::from_secs(20);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < accept_deadline,
+                        "timed out waiting for PTY child ({host}) to connect; PTY output:\n{}",
+                        String::from_utf8_lossy(&session.read_output())
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("set control stream read timeout");
+        let mut reader = BufReader::new(stream);
+
+        let mut resizes = Vec::new();
+        let mut frames = Vec::new();
+        let mut logs = Vec::new();
+        let mut osc52 = Vec::new();
+        let mut model_errors = Vec::new();
+        let mut model_shutdown_calls = 0;
+        let mut presenter_shutdown_calls = 0;
+        let mut run_result = Err("child did not send RESULT".to_owned());
+
+        let mut sent_plus = false;
+        let mut sent_resize = false;
+        let mut sent_quit = false;
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("read control line");
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if let Some(rest) = trimmed.strip_prefix("EVENT_FRAME ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let frame_idx: usize = parts[0].parse().expect("frame idx");
+                let cols: u16 = parts[1].parse().expect("cols");
+                if fail_at == FailAt::None {
+                    if frame_idx == 0 && !sent_plus {
+                        sent_plus = true;
+                        session.send_input(b"+").expect("send '+'");
+                    } else if frame_idx >= 1 && !sent_resize {
+                        sent_resize = true;
+                        session
+                            .master()
+                            .resize(PtySize {
+                                rows: RESIZED_ROWS,
+                                cols: RESIZED_COLS,
+                                pixel_width: 0,
+                                pixel_height: 0,
+                            })
+                            .expect("resize PTY");
+                    } else if sent_resize && cols == RESIZED_COLS && !sent_quit {
+                        sent_quit = true;
+                        session.send_input(b"q").expect("send 'q'");
+                    }
+                } else if !sent_quit {
+                    // For shutdown/osc52/flush faults, drive '+' then 'q' so the
+                    // target hook executes cleanly.
+                    if !sent_plus {
+                        sent_plus = true;
+                        let _ = session.send_input(b"+");
+                    }
+                    sent_quit = true;
+                    let _ = session.send_input(b"q");
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("RESIZE ") {
+                let mut parts = rest.split_whitespace();
+                let c: u16 = parts.next().unwrap().parse().unwrap();
+                let r: u16 = parts.next().unwrap().parse().unwrap();
+                resizes.push((c, r));
+            } else if let Some(rest) = trimmed.strip_prefix("FRAME ") {
+                let mut parts = rest.splitn(3, ' ');
+                let cols: u16 = parts.next().unwrap().parse().unwrap();
+                let rows: u16 = parts.next().unwrap().parse().unwrap();
+                let payload = parts.next().unwrap_or("");
+                let lines = payload.split('\t').map(decode_wire).collect();
+                frames.push(RecordedFrame { cols, rows, lines });
+            } else if let Some(rest) = trimmed.strip_prefix("LOG ") {
+                logs.push(decode_wire(rest));
+            } else if let Some(rest) = trimmed.strip_prefix("OSC52 ") {
+                osc52.push(decode_wire(rest));
+            } else if let Some(rest) = trimmed.strip_prefix("MODEL_ERROR ") {
+                model_errors.push(decode_wire(rest));
+            } else if let Some(rest) = trimmed.strip_prefix("COUNTS ") {
+                let mut parts = rest.split_whitespace();
+                model_shutdown_calls = parts.next().unwrap().parse().unwrap();
+                presenter_shutdown_calls = parts.next().unwrap().parse().unwrap();
+            } else if trimmed == "RESULT OK" {
+                run_result = Ok(());
+            } else if let Some(rest) = trimmed.strip_prefix("RESULT ERR ") {
+                run_result = Err(decode_wire(rest));
+            } else if trimmed == "END" {
+                break;
+            }
+        }
+
+        let status = session
+            .wait_and_drain(Duration::from_secs(5))
+            .expect("wait PTY child exit");
+        let pty_bytes = session.read_output();
+        assert!(
+            status.success(),
+            "PTY child ({host}, fail_at={fail_at:?}) exited non-zero: {status:?}\n{}",
+            String::from_utf8_lossy(&pty_bytes)
+        );
+
+        PtyRunReport {
+            resizes,
+            frames,
+            logs,
+            osc52,
+            model_errors,
+            model_shutdown_calls,
+            presenter_shutdown_calls,
+            run_result,
+            pty_bytes,
+        }
+    }
+
+    fn verify_live_pty_host(host: &str) {
+        // 1. Happy path: frame content vs oracle, logs, OSC 52, resize, teardown,
+        //    and ZERO fixture escape into host PTY bytes.
+        let report = run_pty_host_scenario(host, FailAt::None, false);
+        assert_eq!(
+            report.run_result,
+            Ok(()),
+            "{host}: expected clean Program::run()"
+        );
+        assert_eq!(report.model_shutdown_calls, 1, "{host}: on_shutdown count");
+        assert_eq!(
+            report.presenter_shutdown_calls, 1,
+            "{host}: presenter.begin_shutdown count"
+        );
+        assert!(
+            report.model_errors.is_empty(),
+            "{host}: unexpected model errors: {:?}",
+            report.model_errors
+        );
+        assert!(
+            report.resizes.first() == Some(&(INITIAL_COLS, INITIAL_ROWS))
+                && report.resizes.last() == Some(&(RESIZED_COLS, RESIZED_ROWS)),
+            "{host}: unexpected resize sequence: {:?}",
+            report.resizes
+        );
+        assert!(
+            report.frames.len() >= 3,
+            "{host}: expected at least 3 frames (init, '+', resize), got {}",
+            report.frames.len()
+        );
+        assert_eq!(
+            first_frame_divergence(
+                &expected_frame_rows(
+                    0,
+                    INITIAL_COLS,
+                    INLINE_UI_HEIGHT,
+                    (INITIAL_COLS, INITIAL_ROWS)
+                ),
+                &report.frames[0].lines
+            ),
+            None,
+            "{host}: initial frame diverged from oracle"
+        );
+        let final_frame = report.frames.last().expect("final frame");
+        assert_eq!(
+            first_frame_divergence(
+                &expected_frame_rows(
+                    1,
+                    RESIZED_COLS,
+                    INLINE_UI_HEIGHT,
+                    (RESIZED_COLS, RESIZED_ROWS)
+                ),
+                &final_frame.lines
+            ),
+            None,
+            "{host}: post-resize frame diverged from oracle"
+        );
+        assert_eq!(
+            report.logs,
+            vec![
+                SENTINEL_LOG_INIT_CLEAN,
+                SENTINEL_LOG_STEP_1,
+                SENTINEL_LOG_SGR_CLEAN,
+                SENTINEL_SHUTDOWN,
+            ],
+            "{host}: recorded logs diverged"
+        );
+        assert_eq!(
+            report.osc52,
+            vec![SENTINEL_CLIP_1],
+            "{host}: OSC 52 mismatch"
+        );
+        assert_eq!(
+            detect_host_output_escape(&report.pty_bytes),
+            None,
+            "{host}: fixture payload escaped to host PTY output! bytes={:?}",
+            String::from_utf8_lossy(&report.pty_bytes)
+        );
+
+        // 2. Presenter failure propagation inside live PTY (present + shutdown).
+        for (fault, needle) in [
+            (FailAt::Present, "ucr11-injected-present-fault"),
+            (FailAt::BeginShutdown, "ucr11-injected-shutdown-fault"),
+        ] {
+            let fault_report = run_pty_host_scenario(host, fault, false);
+            let err_msg = fault_report
+                .run_result
+                .expect_err(&format!("{host}: fault {fault:?} must return Err"));
+            assert!(
+                err_msg.contains(needle),
+                "{host}: fault {fault:?} expected '{needle}' in '{err_msg}'"
+            );
+            assert_eq!(fault_report.model_shutdown_calls, 1);
+            assert_eq!(fault_report.presenter_shutdown_calls, 1);
+            assert!(
+                fault_report.model_errors.iter().any(|m| m.contains(needle)),
+                "{host}: fault {fault:?} on_error missed '{needle}': {:?}",
+                fault_report.model_errors
+            );
+            assert_eq!(
+                detect_host_output_escape(&fault_report.pty_bytes),
+                None,
+                "{host}: fault {fault:?} leaked fixture bytes into PTY"
+            );
+        }
+
+        // 3. Failing control inside live PTY: deliberate leak to stdout MUST be
+        //    caught by the host-output escape detector.
+        let leak_report = run_pty_host_scenario(host, FailAt::None, true);
+        let escape = detect_host_output_escape(&leak_report.pty_bytes).expect(&format!(
+            "{host}: failing leak control MUST be detected by escape detector"
+        ));
+        assert_eq!(escape.sentinel, "UCR11-FRAME");
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_tty_pty_host_presenter_coverage_escape_detector_and_failing_control() {
+        verify_live_pty_host("native");
+        // Also verify `Program::open_with_presenter` dispatches through the same
+        // live native backend path on Unix default builds.
+        let report = run_pty_host_scenario("default_open", FailAt::None, false);
+        assert_eq!(report.run_result, Ok(()));
+        assert_eq!(detect_host_output_escape(&report.pty_bytes), None);
+        assert_eq!(report.presenter_shutdown_calls, 1);
+    }
+
+    #[cfg(feature = "crossterm")]
+    #[test]
+    fn crossterm_pty_host_presenter_coverage_escape_detector_and_failing_control() {
+        verify_live_pty_host("crossterm");
+    }
+}

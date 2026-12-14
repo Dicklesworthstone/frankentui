@@ -86,6 +86,8 @@ pub use ftui_a11y::{AccessibilityPreferences, Accessible};
 
 // --- Runtime re-exports (feature-gated for wasm32 compatibility) ----------
 
+#[cfg(all(feature = "runtime", feature = "crossterm"))]
+pub use ftui_runtime::CrosstermEventSource;
 #[cfg(all(
     feature = "runtime",
     any(all(feature = "native-backend", unix), feature = "crossterm")
@@ -93,17 +95,20 @@ pub use ftui_a11y::{AccessibilityPreferences, Accessible};
 pub use ftui_runtime::DefaultProgram;
 #[cfg(feature = "runtime")]
 pub use ftui_runtime::{
-    A11yTree, AccessibilityFrame, App, CancellationSource, CancellationToken, Cmd, DEFAULT_BACKEND,
-    EffectQueueConfig, FileEvent, FileWatcher, InlineAutoRemeasureConfig, InputMacro, Locale,
-    LocaleContext, LocaleOverride, MacroPlayer, MacroRecorder, Model, MouseCapturePolicy,
-    NO_BACKEND_MESSAGE, PredictiveConfig, ProcessSubscription, Program, ProgramConfig,
-    ProgramSimulator, ResizeBehavior, RetryPolicy, RuntimeDiffConfig, ScreenMode,
+    A11yTree, AccessibilityFrame, App, Backend, BackendClock, BackendEventSource, BackendFeatures,
+    BackendPresenter, CancellationSource, CancellationToken, Cmd, DEFAULT_BACKEND,
+    EffectQueueConfig, FileEvent, FileWatcher, HeadlessEventSource, InlineAutoRemeasureConfig,
+    InputMacro, Locale, LocaleContext, LocaleOverride, MacroPlayer, MacroRecorder, Model,
+    MouseCapturePolicy, NO_BACKEND_MESSAGE, PredictiveConfig, ProcessSubscription, Program,
+    ProgramConfig, ProgramSimulator, ResizeBehavior, RetryPolicy, RuntimeDiffConfig, ScreenMode,
     ScreenReaderAnnouncement, ScreenReaderPolicy, Subscription, SubscriptionSender, TaskSpec,
-    TerminalWriter, TickDecision, TickStrategy, TickStrategyKind, UiAnchor, current_locale,
-    detect_system_locale, file_watcher, set_locale, tick_every,
+    TerminalPresenter, TerminalWriter, TickDecision, TickStrategy, TickStrategyKind, UiAnchor,
+    current_locale, detect_system_locale, file_watcher, set_locale, tick_every,
 };
 #[cfg(all(feature = "runtime", feature = "render-thread"))]
 pub use ftui_runtime::{OutMsg, RenderThread, RenderThreadPresenter};
+#[cfg(all(feature = "runtime", feature = "native-backend", unix))]
+pub use ftui_runtime::{TtyBackend, TtySessionOptions};
 
 // --- Widget traits ----------------------------------------------------------
 

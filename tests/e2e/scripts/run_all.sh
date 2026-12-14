@@ -199,6 +199,9 @@ else
     run_suite "mux"        "$SCRIPT_DIR/test_mux.sh"
     run_suite "schedule_trace" "$SCRIPT_DIR/test_schedule_trace.sh"
     run_suite "teardown_identity" "$SCRIPT_DIR/test_teardown_identity.sh"
+    if [[ -x "$SCRIPT_DIR/test_presenter_host_coverage.sh" ]]; then
+        run_suite "presenter_host_coverage" "$SCRIPT_DIR/test_presenter_host_coverage.sh"
+    fi
 
     # Demo screen E2E tests (bd-11ck.4)
     if [[ -x "$SCRIPT_DIR/test_action_timeline.sh" ]]; then

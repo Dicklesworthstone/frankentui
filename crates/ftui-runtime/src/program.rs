@@ -5453,6 +5453,37 @@ impl<M: Model> Program<M, HeadlessEventSource, TerminalPresenter<Vec<u8>>> {
 }
 
 impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventSource, P> {
+    /// Construct a headless program backed by a caller-supplied [`BackendPresenter`].
+    ///
+    /// Mirrors [`Program::new_headless`] while letting callers record frames,
+    /// logs, OSC 52 emissions, and teardown calls or inject presenter failures
+    /// through the exported `Program` boundary.
+    pub fn new_headless_with_presenter(
+        model: M,
+        presenter: P,
+        config: ProgramConfig,
+    ) -> io::Result<Self>
+    where
+        M::Message: Send + 'static,
+    {
+        let (width, height) = config.forced_size.unwrap_or((80, 24));
+        let features = BackendFeatures::default();
+        let events = HeadlessEventSource::new(width, height, features);
+        let mut program = Self::with_event_source(model, events, features, presenter, config)?;
+        program.global_signal_slot = false;
+        Ok(program)
+    }
+
+    /// Run one-shot headless shutdown, invoking [`Model::on_shutdown`], draining
+    /// background tasks/stdio capture, and flushing/shutting down the presenter.
+    ///
+    /// Mirrors [`Program::run`]'s lifecycle completion: any error produced by
+    /// shutdown commands or `presenter.begin_shutdown()` is reported to
+    /// [`Model::on_error`] and returned to the caller.
+    pub fn shutdown_headless(&mut self) -> io::Result<()> {
+        self.complete_lifecycle(Ok(None))
+    }
+
     /// Step a single headless frame through the full budget, conformal, render,
     /// present, and evidence pipeline.
     pub fn step_headless_frame(&mut self) -> io::Result<()> {
@@ -5798,15 +5829,10 @@ fn install_stdio_capture_if_enabled(
 }
 
 #[cfg(feature = "crossterm-compat")]
-fn open_crossterm_session_and_writer(
+fn open_crossterm_event_source(
     config: &ProgramConfig,
-) -> io::Result<(
-    CrosstermEventSource,
-    BackendFeatures,
-    TerminalWriter<Stdout>,
-    Option<EvidenceSink>,
-)> {
-    let mut capabilities = TerminalCapabilities::with_overrides();
+) -> io::Result<(CrosstermEventSource, BackendFeatures, TerminalCapabilities)> {
+    let capabilities = TerminalCapabilities::with_overrides();
     let mouse_capture = config.resolved_mouse_capture();
     let requested_features = BackendFeatures {
         mouse_capture,
@@ -5833,6 +5859,19 @@ fn open_crossterm_session_and_writer(
         Err(err) => return Err(err),
     };
     let events = CrosstermEventSource::new(session, initial_features);
+    Ok((events, initial_features, capabilities))
+}
+
+#[cfg(feature = "crossterm-compat")]
+fn open_crossterm_session_and_writer(
+    config: &ProgramConfig,
+) -> io::Result<(
+    CrosstermEventSource,
+    BackendFeatures,
+    TerminalWriter<Stdout>,
+    Option<EvidenceSink>,
+)> {
+    let (events, initial_features, mut capabilities) = open_crossterm_event_source(config)?;
 
     // Raw mode is active now, so the terminal can answer probes; the
     // writer built below must see the refined capabilities.
@@ -5882,7 +5921,55 @@ fn open_crossterm_session_and_writer(
 }
 
 #[cfg(feature = "crossterm-compat")]
+impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, CrosstermEventSource, P> {
+    /// Create a Crossterm-backed program presenting through a caller-supplied
+    /// [`BackendPresenter`].
+    ///
+    /// Opens the live Crossterm [`TerminalSession`] for event input and
+    /// lifecycle teardown without constructing a stdout [`TerminalWriter`] or
+    /// issuing live terminal capability probes, keeping all UI/log presentation
+    /// strictly routed through `presenter`.
+    pub fn with_config_presenter(model: M, config: ProgramConfig, presenter: P) -> io::Result<Self>
+    where
+        M::Message: Send + 'static,
+    {
+        let (events, initial_features, _capabilities) = open_crossterm_event_source(&config)?;
+        Self::with_event_source(model, events, initial_features, presenter, config)
+    }
+}
+
+#[cfg(all(
+    feature = "crossterm-compat",
+    not(all(feature = "native-backend", unix))
+))]
+impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, CrosstermEventSource, P> {
+    /// Open the default backend for this build (the Crossterm backend) with a
+    /// caller-supplied [`BackendPresenter`].
+    ///
+    /// Mirrors [`Program::open`] while routing all presentation through
+    /// `presenter` instead of constructing a stdout [`TerminalWriter`].
+    pub fn open_with_presenter(model: M, config: ProgramConfig, presenter: P) -> io::Result<Self>
+    where
+        M::Message: Send + 'static,
+    {
+        Self::with_config_presenter(model, config, presenter)
+    }
+}
+
+#[cfg(feature = "crossterm-compat")]
 impl<M: Model> Program<M, CrosstermEventSource, TerminalPresenter<Stdout>> {
+    /// Open the default backend for this build (the Crossterm backend).
+    ///
+    /// See [`DEFAULT_BACKEND`] and [`DefaultProgram`]; on Unix builds with
+    /// `native-backend` enabled this resolves to the native TTY backend instead.
+    #[cfg(not(all(feature = "native-backend", unix)))]
+    pub fn open(model: M, config: ProgramConfig) -> io::Result<Self>
+    where
+        M::Message: Send + 'static,
+    {
+        Self::with_config(model, config)
+    }
+
     /// Create a new program with default configuration.
     pub fn new(model: M) -> io::Result<Self>
     where
@@ -6000,6 +6087,9 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         let mut presenter = presenter;
         if let Some(limit) = config.hyperlink_limit {
             presenter.set_hyperlink_limit(limit);
+        }
+        if presenter.screen_mode() != config.screen_mode {
+            presenter.set_screen_mode(config.screen_mode);
         }
         presenter.resize(width, height);
 
@@ -6200,15 +6290,10 @@ const fn sanitize_backend_features_for_capabilities(
 }
 
 #[cfg(all(feature = "native-backend", unix))]
-fn open_native_session_and_writer(
+fn open_native_event_source(
     config: &ProgramConfig,
-) -> io::Result<(
-    ftui_tty::TtyBackend,
-    BackendFeatures,
-    TerminalWriter<Stdout>,
-    Option<EvidenceSink>,
-)> {
-    let mut capabilities = ftui_core::terminal_capabilities::TerminalCapabilities::with_overrides();
+) -> io::Result<(ftui_tty::TtyBackend, BackendFeatures, TerminalCapabilities)> {
+    let capabilities = ftui_core::terminal_capabilities::TerminalCapabilities::with_overrides();
     let mouse_capture = config.resolved_mouse_capture();
     let requested_features = BackendFeatures {
         mouse_capture,
@@ -6224,6 +6309,19 @@ fn open_native_session_and_writer(
         intercept_signals: config.intercept_signals,
     };
     let backend = ftui_tty::TtyBackend::open(0, 0, options)?;
+    Ok((backend, features, capabilities))
+}
+
+#[cfg(all(feature = "native-backend", unix))]
+fn open_native_session_and_writer(
+    config: &ProgramConfig,
+) -> io::Result<(
+    ftui_tty::TtyBackend,
+    BackendFeatures,
+    TerminalWriter<Stdout>,
+    Option<EvidenceSink>,
+)> {
+    let (backend, features, mut capabilities) = open_native_event_source(config)?;
 
     // The native session is live (raw mode), so the terminal can be asked
     // directly what it supports; see `probe_live_terminal`.
@@ -6270,6 +6368,40 @@ fn open_native_session_and_writer(
     }
 
     Ok((backend, features, writer, evidence_sink))
+}
+
+#[cfg(all(feature = "native-backend", unix))]
+impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, ftui_tty::TtyBackend, P> {
+    /// Open the default backend for this build (the native TTY backend) with a
+    /// caller-supplied [`BackendPresenter`].
+    ///
+    /// Mirrors [`Program::open`] while routing all presentation through
+    /// `presenter` instead of constructing a stdout [`TerminalWriter`].
+    pub fn open_with_presenter(model: M, config: ProgramConfig, presenter: P) -> io::Result<Self>
+    where
+        M::Message: Send + 'static,
+    {
+        Self::with_native_backend_presenter(model, config, presenter)
+    }
+
+    /// Create a native TTY program presenting through a caller-supplied
+    /// [`BackendPresenter`].
+    ///
+    /// Opens the live [`ftui_tty::TtyBackend`] session for event input and
+    /// lifecycle teardown without constructing a stdout [`TerminalWriter`] or
+    /// issuing live terminal capability probes, keeping all UI/log presentation
+    /// strictly routed through `presenter`.
+    pub fn with_native_backend_presenter(
+        model: M,
+        config: ProgramConfig,
+        presenter: P,
+    ) -> io::Result<Self>
+    where
+        M::Message: Send + 'static,
+    {
+        let (backend, features, _capabilities) = open_native_event_source(&config)?;
+        Self::with_event_source(model, backend, features, presenter, config)
+    }
 }
 
 #[cfg(all(feature = "native-backend", unix))]
@@ -8057,7 +8189,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                 .presenter
                 .last_diff_strategy()
                 .unwrap_or(DiffStrategy::Full);
-            let frame_height_hint = self.presenter.render_height_hint().max(1);
+            let frame_height_hint = self.effective_frame_height();
             let key = BucketKey::from_context(
                 self.presenter.screen_mode(),
                 diff_strategy,
@@ -8205,7 +8337,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         let render_start = Instant::now();
         if let (Some((min_height, max_height)), true) = (auto_bounds, should_measure) {
             let measure_height = if needs_measure {
-                self.presenter.render_height_hint().max(1)
+                self.effective_frame_height()
             } else {
                 max_height.max(1)
             };
@@ -8229,7 +8361,7 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
             crate::voi_telemetry::set_inline_auto_voi_snapshot(Some(snapshot));
         }
 
-        let frame_height = self.presenter.render_height_hint().max(1);
+        let frame_height = self.effective_frame_height();
         let _frame_span = info_span!(
             crate::telemetry_schema::span::RENDER_FRAME,
             width = self.width,
@@ -8813,6 +8945,31 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
         let _ = sink.write_jsonl(&evidence.to_jsonl());
     }
 
+    fn effective_frame_height(&self) -> u16 {
+        let hint = self.presenter.render_height_hint();
+        if hint > 0 {
+            return hint;
+        }
+        let max_rows = self.height.max(1);
+        match self.presenter.screen_mode() {
+            ScreenMode::AltScreen => max_rows,
+            ScreenMode::Inline { ui_height } => ui_height.min(max_rows).max(1),
+            ScreenMode::InlineAuto {
+                min_height,
+                max_height,
+            } => {
+                let lo = min_height.min(max_height);
+                let hi = min_height.max(max_height);
+                self.presenter
+                    .auto_ui_height()
+                    .unwrap_or(hi)
+                    .clamp(lo, hi)
+                    .min(max_rows)
+                    .max(1)
+            }
+        }
+    }
+
     fn render_measure_buffer(&mut self, frame_height: u16) -> (Buffer, Option<(u16, u16)>) {
         // Reset the per-frame arena for measurement pass.
         self.frame_arena.reset();
@@ -9034,6 +9191,23 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
     /// Get a mutable reference to the model.
     pub fn model_mut(&mut self) -> &mut M {
         &mut self.model
+    }
+
+    /// Get a reference to the active [`BackendPresenter`].
+    #[must_use]
+    pub const fn presenter(&self) -> &P {
+        &self.presenter
+    }
+
+    /// Get a mutable reference to the active [`BackendPresenter`].
+    pub fn presenter_mut(&mut self) -> &mut P {
+        &mut self.presenter
+    }
+
+    /// Consume the program and return its [`BackendPresenter`].
+    #[must_use]
+    pub fn into_presenter(self) -> P {
+        self.presenter
     }
 
     /// Check if the program is running.

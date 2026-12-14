@@ -79,6 +79,8 @@ const FNV64_PRIME: u64 = 0x100000001b3;
 pub enum WebBackendError {
     /// Generic unsupported operation.
     Unsupported(&'static str),
+    /// Presenter failed while rendering, logging, flushing, or shutting down.
+    Presenter(String),
     /// Input was rejected before admission. The caller retains ownership of
     /// the event and can retry after draining the queue.
     InputQueueFull {
@@ -102,6 +104,7 @@ impl core::fmt::Display for WebBackendError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
+            Self::Presenter(msg) => write!(f, "web presenter error: {msg}"),
             Self::InputQueueFull { limit, .. } => {
                 write!(f, "input queue full ({limit:?}); drain before retrying")
             }
@@ -754,20 +757,29 @@ fn patch_batch_hash(patches: &[WebPatchRun]) -> String {
 /// - advance time via [`Self::clock_mut`]
 /// - read rendered buffers via [`Self::presenter_mut`]
 #[derive(Debug, Clone)]
-pub struct WebBackend {
+pub struct WebBackend<P = WebPresenter> {
     clock: DeterministicClock,
     events: WebEventSource,
-    presenter: WebPresenter,
+    presenter: P,
 }
 
-impl WebBackend {
-    /// Create a backend with an initial size.
+impl WebBackend<WebPresenter> {
+    /// Create a backend with an initial size and the default [`WebPresenter`].
     #[must_use]
     pub fn new(width: u16, height: u16) -> Self {
+        Self::with_presenter(width, height, WebPresenter::with_size(width, height))
+    }
+}
+
+impl<P: BackendPresenter<Error = WebBackendError>> WebBackend<P> {
+    /// Create a backend with an initial size and a caller-supplied [`BackendPresenter`].
+    #[must_use]
+    pub fn with_presenter(width: u16, height: u16, mut presenter: P) -> Self {
+        presenter.resize(width, height);
         Self {
             clock: DeterministicClock::new(),
             events: WebEventSource::new(width, height),
-            presenter: WebPresenter::with_size(width, height),
+            presenter,
         }
     }
 
@@ -783,17 +795,23 @@ impl WebBackend {
 
     /// Access the presenter.
     #[must_use]
-    pub const fn presenter(&self) -> &WebPresenter {
+    pub const fn presenter(&self) -> &P {
         &self.presenter
     }
 
     /// Mutably access the presenter.
-    pub fn presenter_mut(&mut self) -> &mut WebPresenter {
+    pub fn presenter_mut(&mut self) -> &mut P {
         &mut self.presenter
+    }
+
+    /// Consume the backend and return its presenter.
+    #[must_use]
+    pub fn into_presenter(self) -> P {
+        self.presenter
     }
 }
 
-impl Backend for WebBackend {
+impl<P: BackendPresenter<Error = WebBackendError>> Backend for WebBackend<P> {
     type Error = WebBackendError;
 
     type Clock = DeterministicClock;

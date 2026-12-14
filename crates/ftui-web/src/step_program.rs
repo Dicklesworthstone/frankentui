@@ -67,7 +67,7 @@ use ftui_runtime::program::{AccessibilityFrame, Cmd, Model};
 use ftui_runtime::state_persistence::StateRegistry;
 use ftui_runtime::tick_strategy::{TickDecision, TickStrategy};
 
-use crate::{WebBackend, WebBackendError, WebOutputs};
+use crate::{WebBackend, WebBackendError, WebOutputs, WebPresenter};
 
 /// Run grapheme-pool GC every N rendered frames in host-driven WASM mode.
 const POOL_GC_INTERVAL_FRAMES: u64 = 256;
@@ -128,9 +128,9 @@ struct GeometryTransition {
 /// 2. [`StepProgram::init`] — call once to initialize the model and render the first frame.
 /// 3. [`StepProgram::step`] — call repeatedly from the host event loop (e.g., `requestAnimationFrame`).
 /// 4. Read outputs after each step via [`StepProgram::take_outputs`].
-pub struct StepProgram<M: Model> {
+pub struct StepProgram<M: Model, P: BackendPresenter<Error = WebBackendError> = WebPresenter> {
     model: M,
-    backend: WebBackend,
+    backend: WebBackend<P>,
     running: bool,
     initialized: bool,
     shutdown_called: bool,
@@ -168,53 +168,47 @@ pub struct StepProgram<M: Model> {
     gesture_recognizer: Option<ftui_core::gesture::GestureRecognizer>,
 }
 
-impl<M: Model> StepProgram<M> {
+impl<M: Model> StepProgram<M, WebPresenter> {
     /// Create a new step program with the given model and initial terminal size.
     #[must_use]
     pub fn new(model: M, width: u16, height: u16) -> Self {
         let (width, height) = clamp_terminal_size(width, height);
-        let locale_context = LocaleContext::global();
-        let locale_version = locale_context.version();
-        Self {
-            model,
-            backend: WebBackend::new(width, height),
-            running: true,
-            initialized: false,
-            shutdown_called: false,
-            handling_error: false,
-            dirty: true,
-            frame_idx: 0,
-            tick_rate: None,
-            last_tick: Duration::ZERO,
-            tick_count: 0,
-            tick_strategy: None,
-            last_active_screen_for_strategy: None,
-            state_registry: None,
-            width,
-            height,
-            dbl_buf: None,
-            pending_geometry_transition: None,
-            clipboard_requests: Vec::new(),
-            accessibility: None,
-            a11y_preferences: AccessibilityPreferences::none(),
-            a11y_tree: A11yTree::empty(),
-            a11y_order: Vec::new(),
-            a11y_announcements: Vec::new(),
-            a11y_dropped: 0,
-            locale_context,
-            uses_default_global_locale: true,
-            locale_version,
-            gesture_recognizer: None,
-        }
+        Self::with_backend(model, WebBackend::new(width, height))
+    }
+
+    /// Take the captured outputs (rendered buffer, logs), leaving empty defaults.
+    pub fn take_outputs(&mut self) -> WebOutputs {
+        self.backend.presenter_mut().take_outputs()
+    }
+
+    /// Read the captured outputs without consuming them.
+    pub fn outputs(&self) -> &WebOutputs {
+        self.backend.presenter().outputs()
+    }
+
+    /// Access the grapheme pool (needed for deterministic checksumming).
+    pub fn pool(&self) -> &GraphemePool {
+        self.backend.presenter().pool()
+    }
+}
+
+impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
+    /// Create a new step program with a caller-supplied [`BackendPresenter`].
+    #[must_use]
+    pub fn with_presenter(model: M, width: u16, height: u16, presenter: P) -> Self {
+        let (width, height) = clamp_terminal_size(width, height);
+        Self::with_backend(model, WebBackend::with_presenter(width, height, presenter))
     }
 
     /// Create a step program with an existing [`WebBackend`].
     #[must_use]
-    pub fn with_backend(model: M, mut backend: WebBackend) -> Self {
+    pub fn with_backend(model: M, mut backend: WebBackend<P>) -> Self {
         let (raw_width, raw_height) = backend.events_mut().size().unwrap_or((80, 24));
         let (width, height) = clamp_terminal_size(raw_width, raw_height);
         backend.events_mut().set_size(width, height);
-        backend.presenter_mut().resize(width, height);
+        if (width, height) != (raw_width, raw_height) {
+            backend.presenter_mut().resize(width, height);
+        }
         let initial_clock = backend.clock.now_mono();
         let locale_context = LocaleContext::global();
         let locale_version = locale_context.version();
@@ -479,10 +473,16 @@ impl<M: Model> StepProgram<M> {
         assert!(!self.initialized, "StepProgram::init() called twice");
         self.initialized = true;
         let cmd = self.model.init();
-        self.execute_cmd(cmd);
+        if let Err(err) = self.execute_cmd(cmd) {
+            self.invoke_error_hook(&err.to_string(), false);
+            return Err(err);
+        }
         if self.running {
             self.check_screen_transition();
-            self.render_frame()?;
+            if let Err(err) = self.render_frame() {
+                self.invoke_error_hook(&err.to_string(), false);
+                return Err(err);
+            }
         } else {
             self.backend.events.set_size(self.width, self.height);
         }
@@ -517,8 +517,10 @@ impl<M: Model> StepProgram<M> {
                 .gesture_recognizer
                 .as_mut()
                 .and_then(|recognizer| recognizer.check_long_press_at(now))
+                && let Err(err) = self.deliver_gesture(gesture)
             {
-                self.deliver_gesture(gesture);
+                self.invoke_error_hook(&err.to_string(), false);
+                return Err(err);
             }
         }
 
@@ -529,7 +531,10 @@ impl<M: Model> StepProgram<M> {
             && let Some(event) = self.backend.events.read_event()?
         {
             events_processed += 1;
-            self.handle_event(event);
+            if let Err(err) = self.handle_event(event) {
+                self.invoke_error_hook(&err.to_string(), false);
+                return Err(err);
+            }
         }
 
         // 1c. Re-poll long-press deadline (idempotent; handles zero-threshold presses
@@ -540,8 +545,10 @@ impl<M: Model> StepProgram<M> {
                 .gesture_recognizer
                 .as_mut()
                 .and_then(|recognizer| recognizer.check_long_press_at(now))
+                && let Err(err) = self.deliver_gesture(gesture)
             {
-                self.deliver_gesture(gesture);
+                self.invoke_error_hook(&err.to_string(), false);
+                return Err(err);
             }
         }
 
@@ -607,7 +614,10 @@ impl<M: Model> StepProgram<M> {
                     let msg = M::Message::from(Event::Tick);
                     let cmd = self.model.update(msg);
                     self.dirty = true;
-                    self.execute_cmd(cmd);
+                    if let Err(err) = self.execute_cmd(cmd) {
+                        self.invoke_error_hook(&err.to_string(), false);
+                        return Err(err);
+                    }
                     if self.running {
                         self.check_screen_transition();
                     }
@@ -618,7 +628,10 @@ impl<M: Model> StepProgram<M> {
         // 3. Render if dirty (or if the active locale changed).
         self.check_locale_change();
         let rendered = if self.running && self.dirty {
-            self.render_frame()?;
+            if let Err(err) = self.render_frame() {
+                self.invoke_error_hook(&err.to_string(), false);
+                return Err(err);
+            }
             true
         } else {
             false
@@ -708,11 +721,6 @@ impl<M: Model> StepProgram<M> {
         self.backend.clock.now_mono()
     }
 
-    /// Take the captured outputs (rendered buffer, logs), leaving empty defaults.
-    pub fn take_outputs(&mut self) -> WebOutputs {
-        self.backend.presenter_mut().take_outputs()
-    }
-
     /// Drain clipboard effects for the host's clipboard API.
     /// Successful reads should be returned through `push_event(Event::Clipboard(...))`.
     pub fn take_clipboard_requests(&mut self) -> Vec<ftui_runtime::program::ClipboardRequest> {
@@ -720,12 +728,16 @@ impl<M: Model> StepProgram<M> {
     }
 
     /// Gracefully shut down the program, invoking [`Model::on_shutdown`],
-    /// executing its cleanup command, and shutting down any active tick
-    /// strategy at most once.
+    /// executing its cleanup command, shutting down any active tick strategy,
+    /// and flushing/shutting down the [`BackendPresenter`] at most once.
     ///
     /// Called automatically when `Cmd::Quit` executes and safe to call again
     /// when the host tears down the runner (e.g. `ShowcaseRunner::destroy`).
-    pub fn shutdown(&mut self) {
+    /// Error-isolated: a failure in one teardown step does not skip later
+    /// cleanup, and the first error is reported via [`Model::on_error`] and
+    /// returned to the caller.
+    pub fn shutdown(&mut self) -> Result<(), WebBackendError> {
+        let mut shutdown_error = None;
         if !self.shutdown_called {
             self.shutdown_called = true;
             let shutdown_cmd = self.model.on_shutdown();
@@ -733,17 +745,25 @@ impl<M: Model> StepProgram<M> {
             // the program stopped so `Cmd::Batch` / `Cmd::SaveState` / `Cmd::Log`
             // execute to completion (matching native `Program::shutdown_once`).
             self.running = true;
-            self.execute_cmd(shutdown_cmd);
+            if let Err(err) = self.execute_cmd(shutdown_cmd) {
+                shutdown_error.get_or_insert(err);
+            }
             if let Some(ref mut strategy) = self.tick_strategy {
                 strategy.shutdown();
             }
+            if let Err(err) = self.backend.presenter_mut().flush() {
+                shutdown_error.get_or_insert(err);
+            }
+            if let Err(err) = self.backend.presenter_mut().begin_shutdown() {
+                shutdown_error.get_or_insert(err);
+            }
         }
         self.running = false;
-    }
-
-    /// Read the captured outputs without consuming them.
-    pub fn outputs(&self) -> &WebOutputs {
-        self.backend.presenter.outputs()
+        if let Some(err) = shutdown_error {
+            self.invoke_error_hook(&err.to_string(), true);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Access the model.
@@ -757,13 +777,30 @@ impl<M: Model> StepProgram<M> {
     }
 
     /// Access the backend.
-    pub fn backend(&self) -> &WebBackend {
+    pub fn backend(&self) -> &WebBackend<P> {
         &self.backend
     }
 
     /// Mutably access the backend.
-    pub fn backend_mut(&mut self) -> &mut WebBackend {
+    pub fn backend_mut(&mut self) -> &mut WebBackend<P> {
         &mut self.backend
+    }
+
+    /// Access the active [`BackendPresenter`].
+    #[must_use]
+    pub const fn presenter(&self) -> &P {
+        self.backend.presenter()
+    }
+
+    /// Mutably access the active [`BackendPresenter`].
+    pub fn presenter_mut(&mut self) -> &mut P {
+        self.backend.presenter_mut()
+    }
+
+    /// Consume the program and return its [`BackendPresenter`].
+    #[must_use]
+    pub fn into_presenter(self) -> P {
+        self.backend.into_presenter()
     }
 
     /// Whether the program is still running.
@@ -789,11 +826,6 @@ impl<M: Model> StepProgram<M> {
     /// Current tick rate, if any.
     pub fn tick_rate(&self) -> Option<Duration> {
         self.tick_rate
-    }
-
-    /// Access the grapheme pool (needed for deterministic checksumming).
-    pub fn pool(&self) -> &GraphemePool {
-        self.backend.presenter().pool()
     }
 
     // --- Private helpers ---
@@ -827,7 +859,7 @@ impl<M: Model> StepProgram<M> {
         self.last_active_screen_for_strategy = Some(current_active);
     }
 
-    fn handle_event(&mut self, mut event: Event) {
+    fn handle_event(&mut self, mut event: Event) -> Result<(), WebBackendError> {
         if let Event::Resize { width, height } = &mut event {
             let (clamped_width, clamped_height) = clamp_terminal_size(*width, *height);
             *width = clamped_width;
@@ -858,28 +890,33 @@ impl<M: Model> StepProgram<M> {
         let msg = M::Message::from(event);
         let cmd = self.model.update(msg);
         self.dirty = true;
-        self.execute_cmd(cmd);
+        self.execute_cmd(cmd)?;
         if self.running {
             self.check_screen_transition();
             for gesture in gestures {
-                self.deliver_gesture(gesture);
+                self.deliver_gesture(gesture)?;
                 if !self.running {
                     break;
                 }
             }
         }
+        Ok(())
     }
 
-    fn deliver_gesture(&mut self, gesture: ftui_core::semantic_event::SemanticEvent) {
+    fn deliver_gesture(
+        &mut self,
+        gesture: ftui_core::semantic_event::SemanticEvent,
+    ) -> Result<(), WebBackendError> {
         if !self.running || self.shutdown_called {
-            return;
+            return Ok(());
         }
         let cmd = self.model.on_gesture(gesture);
         self.dirty = true;
-        self.execute_cmd(cmd);
+        self.execute_cmd(cmd)?;
         if self.running {
             self.check_screen_transition();
         }
+        Ok(())
     }
 
     fn render_frame(&mut self) -> Result<(), WebBackendError> {
@@ -910,12 +947,17 @@ impl<M: Model> StepProgram<M> {
         // Retain link IDs still referenced by the previous diff baseline (no-op
         // for unmanaged registries; bounds slot reuse for managed registries).
         if full_repaint {
-            self.backend.presenter_mut().links_mut().begin_frame(&[]);
+            self.backend
+                .presenter_mut()
+                .pool_and_links_mut()
+                .1
+                .begin_frame(&[]);
         } else {
             let prev = self.dbl_buf.as_ref().unwrap().previous();
             self.backend
                 .presenter_mut()
-                .links_mut()
+                .pool_and_links_mut()
+                .1
                 .begin_frame(&[prev]);
         }
         self.locale_version = self.locale_context.version();
@@ -939,21 +981,20 @@ impl<M: Model> StepProgram<M> {
         // Move rendered buffer back into the double buffer's current slot.
         *self.dbl_buf.as_mut().unwrap().current_mut() = rendered_buffer;
 
-        // Compute diff and present.
+        // Compute diff and present through BackendPresenter so failures propagate.
         let dbl = self.dbl_buf.as_ref().unwrap();
         let diff = if full_repaint {
             None
         } else {
             Some(BufferDiff::compute(dbl.previous(), dbl.current()))
         };
-        let buf = dbl.current().clone();
 
         self.backend
             .presenter_mut()
-            .present_ui_owned(buf, diff.as_ref(), full_repaint);
+            .present_ui(dbl.current(), diff.as_ref(), full_repaint)?;
 
         if let Some(transition) = geometry_transition {
-            self.emit_geometry_transition_markers(transition);
+            self.emit_geometry_transition_markers(transition)?;
         }
 
         self.dirty = false;
@@ -997,7 +1038,7 @@ impl<M: Model> StepProgram<M> {
                     announcements: &self.a11y_announcements,
                     dropped: self.a11y_dropped,
                 });
-                self.execute_cmd(cmd);
+                self.execute_cmd(cmd)?;
                 if self.running {
                     self.check_screen_transition();
                 }
@@ -1006,7 +1047,10 @@ impl<M: Model> StepProgram<M> {
         Ok(())
     }
 
-    fn emit_geometry_transition_markers(&mut self, transition: GeometryTransition) {
+    fn emit_geometry_transition_markers(
+        &mut self,
+        transition: GeometryTransition,
+    ) -> Result<(), WebBackendError> {
         let reset_marker = format!(
             r#"{{"event":"diff_baseline_reset","reason":"geometry_transition","from_cols":{},"from_rows":{},"to_cols":{},"to_rows":{},"frame_idx":{}}}"#,
             transition.from_cols,
@@ -1024,15 +1068,16 @@ impl<M: Model> StepProgram<M> {
             self.frame_idx
         );
         let presenter = self.backend.presenter_mut();
-        let _ = presenter.write_log(&reset_marker);
-        let _ = presenter.write_log(&repaint_marker);
+        presenter.write_log(&reset_marker)?;
+        presenter.write_log(&repaint_marker)?;
+        Ok(())
     }
 
     /// Commands run depth-first from an explicit stack of batch iterators, in
     /// the order recursion gave. Running each `update` result recursively
     /// overflowed the stack for a model that takes one step per `Cmd::Msg`,
     /// which on wasm traps and kills the instance.
-    fn execute_cmd(&mut self, cmd: Cmd<M::Message>) {
+    fn execute_cmd(&mut self, cmd: Cmd<M::Message>) -> Result<(), WebBackendError> {
         let mut batches: Vec<std::vec::IntoIter<Cmd<M::Message>>> = Vec::new();
         let mut next = Some(cmd);
         loop {
@@ -1042,10 +1087,10 @@ impl<M: Model> StepProgram<M> {
                     // Resume the innermost batch. A batch stops after any
                     // command that ends the program.
                     let Some(rest) = batches.last_mut() else {
-                        return;
+                        return Ok(());
                     };
                     if !self.running {
-                        return;
+                        return Ok(());
                     }
                     match rest.next() {
                         Some(cmd) => cmd,
@@ -1056,17 +1101,17 @@ impl<M: Model> StepProgram<M> {
                     }
                 }
             };
-            next = self.execute_one_cmd(cmd, &mut batches);
+            next = self.execute_one_cmd(cmd, &mut batches)?;
         }
     }
 
-    fn invoke_error_hook(&mut self, msg: &str) {
-        if self.handling_error || self.shutdown_called {
+    fn invoke_error_hook(&mut self, msg: &str, allow_during_shutdown: bool) {
+        if self.handling_error || (!allow_during_shutdown && self.shutdown_called) {
             return;
         }
         self.handling_error = true;
         let cmd = self.model.on_error(msg);
-        self.execute_cmd(cmd);
+        let _ = self.execute_cmd(cmd);
         self.handling_error = false;
     }
 
@@ -1076,20 +1121,20 @@ impl<M: Model> StepProgram<M> {
         &mut self,
         cmd: Cmd<M::Message>,
         batches: &mut Vec<std::vec::IntoIter<Cmd<M::Message>>>,
-    ) -> Option<Cmd<M::Message>> {
+    ) -> Result<Option<Cmd<M::Message>>, WebBackendError> {
         match cmd {
             Cmd::None => {}
             Cmd::Quit => {
-                self.shutdown();
+                self.shutdown()?;
             }
             Cmd::Msg(m) => {
-                return Some(self.model.update(m));
+                return Ok(Some(self.model.update(m)));
             }
             Cmd::Batch(cmds) | Cmd::Sequence(cmds) => {
                 let mut rest = cmds.into_iter();
                 let first = rest.next();
                 batches.push(rest);
-                return first;
+                return Ok(first);
             }
             Cmd::Tick(duration) => {
                 if duration.is_zero() {
@@ -1100,13 +1145,14 @@ impl<M: Model> StepProgram<M> {
                 }
             }
             Cmd::Log { text, mode } => {
-                let text = ftui_render::sanitize::sanitize_with(&text, mode);
-                let _ = self.backend.presenter_mut().write_log(&text);
+                self.backend
+                    .presenter_mut()
+                    .write_log_line_with_mode(&text, mode)?;
             }
             Cmd::Task(_spec, f) => {
                 // WASM has no threads — execute tasks synchronously.
                 let msg = f();
-                return Some(self.model.update(msg));
+                return Ok(Some(self.model.update(msg)));
             }
             Cmd::SetMouseCapture(enabled) => {
                 let mut features = self.backend.events_mut().features();
@@ -1132,8 +1178,9 @@ impl<M: Model> StepProgram<M> {
                     && let Err(error) = registry.flush()
                 {
                     let msg = format!("state save failed: {error}");
-                    let _ = self.backend.presenter_mut().write_log(&msg);
-                    self.invoke_error_hook(&msg);
+                    let log_res = self.backend.presenter_mut().write_log(&msg);
+                    self.invoke_error_hook(&msg, false);
+                    log_res?;
                 }
             }
             Cmd::RestoreState => {
@@ -1144,8 +1191,9 @@ impl<M: Model> StepProgram<M> {
                         }
                         Err(error) => {
                             let msg = format!("state restore failed: {error}");
-                            let _ = self.backend.presenter_mut().write_log(&msg);
-                            self.invoke_error_hook(&msg);
+                            let log_res = self.backend.presenter_mut().write_log(&msg);
+                            self.invoke_error_hook(&msg, false);
+                            log_res?;
                         }
                     }
                 }
@@ -1161,7 +1209,7 @@ impl<M: Model> StepProgram<M> {
                 self.set_a11y_preferences(preferences);
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -1180,10 +1228,12 @@ mod tests {
         use ftui_runtime::program::ClipboardRequest;
         let mut program = StepProgram::new(new_counter(0), 10, 5);
         program.init().unwrap();
-        program.execute_cmd(Cmd::sequence(vec![
-            Cmd::set_clipboard("界"),
-            Cmd::get_clipboard(),
-        ]));
+        program
+            .execute_cmd(Cmd::sequence(vec![
+                Cmd::set_clipboard("界"),
+                Cmd::get_clipboard(),
+            ]))
+            .unwrap();
         assert_eq!(
             program.take_clipboard_requests(),
             [ClipboardRequest::Set("界".into()), ClipboardRequest::Get]
@@ -1233,7 +1283,9 @@ mod tests {
 
         let mut program = StepProgram::new(Walker { steps: 0 }, 10, 5);
         program.init().unwrap();
-        program.execute_cmd(Cmd::msg(WalkMsg::Step(200_000)));
+        program
+            .execute_cmd(Cmd::msg(WalkMsg::Step(200_000)))
+            .unwrap();
         assert_eq!(program.model.steps, 200_000);
     }
 
@@ -1850,7 +1902,8 @@ mod tests {
         // Manually set tick rate (since our test model doesn't emit ScheduleTick from events).
         prog.model_mut().value = 0;
         // Directly use the Cmd to schedule ticks through a dedicated message.
-        prog.execute_cmd(Cmd::tick(Duration::from_millis(100)));
+        prog.execute_cmd(Cmd::tick(Duration::from_millis(100)))
+            .unwrap();
         prog.dirty = false; // Reset dirty so we can detect tick-triggered renders.
 
         // Advance less than tick rate — no tick.
@@ -1870,7 +1923,8 @@ mod tests {
     fn tick_uses_deterministic_clock() {
         let mut prog = StepProgram::new(new_counter(0), 80, 24);
         prog.init().unwrap();
-        prog.execute_cmd(Cmd::tick(Duration::from_millis(100)));
+        prog.execute_cmd(Cmd::tick(Duration::from_millis(100)))
+            .unwrap();
 
         // Set absolute time to trigger tick.
         prog.set_time(Duration::from_millis(200));
@@ -1891,7 +1945,7 @@ mod tests {
         prog.init().unwrap();
 
         // LogValue emits Cmd::log("value=5").
-        prog.execute_cmd(Cmd::msg(CounterMsg::LogValue));
+        prog.execute_cmd(Cmd::msg(CounterMsg::LogValue)).unwrap();
 
         let outputs = prog.outputs();
         assert_eq!(outputs.logs, vec!["value=5"]);
@@ -1908,7 +1962,8 @@ mod tests {
             Cmd::log_raw(payload),
             Cmd::quit(),
             Cmd::log("unreachable"),
-        ]));
+        ]))
+        .unwrap();
         assert!(!prog.is_running());
         assert_eq!(prog.outputs().logs, ["abcd\n", "a\x1b[31mbcd\n", payload]);
     }
@@ -1918,7 +1973,8 @@ mod tests {
         let mut prog = StepProgram::new(new_counter(0), 80, 24);
         prog.init().unwrap();
 
-        prog.execute_cmd(Cmd::msg(CounterMsg::BatchIncrement(5)));
+        prog.execute_cmd(Cmd::msg(CounterMsg::BatchIncrement(5)))
+            .unwrap();
         assert_eq!(prog.model().value, 5);
     }
 
@@ -1927,7 +1983,7 @@ mod tests {
         let mut prog = StepProgram::new(new_counter(0), 80, 24);
         prog.init().unwrap();
 
-        prog.execute_cmd(Cmd::msg(CounterMsg::SpawnTask));
+        prog.execute_cmd(Cmd::msg(CounterMsg::SpawnTask)).unwrap();
         assert_eq!(prog.model().value, 1); // Task returns Increment.
     }
 
@@ -1936,10 +1992,10 @@ mod tests {
         let mut prog = StepProgram::new(new_counter(0), 80, 24);
         prog.init().unwrap();
 
-        prog.execute_cmd(Cmd::set_mouse_capture(true));
+        prog.execute_cmd(Cmd::set_mouse_capture(true)).unwrap();
         assert!(prog.backend().events.features().mouse_capture);
 
-        prog.execute_cmd(Cmd::set_mouse_capture(false));
+        prog.execute_cmd(Cmd::set_mouse_capture(false)).unwrap();
         assert!(!prog.backend().events.features().mouse_capture);
     }
 
@@ -2078,7 +2134,8 @@ mod tests {
     fn periodic_pool_gc_bounds_grapheme_growth() {
         let mut prog = StepProgram::new(new_grapheme_churn(), 8, 1);
         prog.init().unwrap();
-        prog.execute_cmd(Cmd::tick(Duration::from_millis(1)));
+        prog.execute_cmd(Cmd::tick(Duration::from_millis(1)))
+            .unwrap();
 
         let mut peak_pool_len = prog.pool().len();
         for _ in 0..2000 {
@@ -2180,7 +2237,7 @@ mod tests {
         // Remove entry from in-memory cache and restore from backing storage via Cmd::RestoreState.
         assert!(registry.remove("viewer").is_some());
         assert!(registry.get("viewer").is_none());
-        prog.execute_cmd(Cmd::restore_state());
+        prog.execute_cmd(Cmd::restore_state()).unwrap();
         let restored = registry
             .get("viewer")
             .expect("entry restored by Cmd::RestoreState");
@@ -2194,7 +2251,8 @@ mod tests {
         assert!(prog.model().bg_ticks.is_empty());
 
         // Switch strategy to Uniform(2): tick_count=2 (even) ticks background screen "beta".
-        prog.execute_cmd(Cmd::set_tick_strategy(Uniform::new(2)));
+        prog.execute_cmd(Cmd::set_tick_strategy(Uniform::new(2)))
+            .unwrap();
         assert_eq!(prog.tick_strategy_name(), Some("Uniform"));
         prog.advance_time(Duration::from_millis(10));
         prog.step().unwrap();
@@ -2226,14 +2284,15 @@ mod tests {
         let mut prog = StepProgram::new(ShutdownModel { shutdown_calls: 0 }, 20, 5);
         prog.init().unwrap();
         for i in 0..80 {
-            prog.execute_cmd(Cmd::set_clipboard(format!("clip-{i}")));
+            prog.execute_cmd(Cmd::set_clipboard(format!("clip-{i}")))
+                .unwrap();
         }
         let reqs = prog.take_clipboard_requests();
         assert_eq!(reqs.len(), MAX_CLIPBOARD_REQUESTS);
 
         // Cmd::Quit triggers on_shutdown once and executes its cleanup command;
         // explicit shutdown() afterwards is idempotent.
-        prog.execute_cmd(Cmd::quit());
+        prog.execute_cmd(Cmd::quit()).unwrap();
         assert!(!prog.is_running());
         assert_eq!(prog.model().shutdown_calls, 1);
         assert!(
@@ -2244,7 +2303,7 @@ mod tests {
             "expected on_shutdown cleanup command to execute, logs={:?}",
             prog.outputs().logs
         );
-        prog.shutdown();
+        prog.shutdown().unwrap();
         assert_eq!(prog.model().shutdown_calls, 1);
     }
 
@@ -2405,12 +2464,12 @@ mod tests {
                 shutdowns: Arc::clone(&shutdowns),
             });
         prog.init().unwrap();
-        prog.execute_cmd(Cmd::quit());
+        prog.execute_cmd(Cmd::quit()).unwrap();
         assert_eq!(shutdowns.load(Ordering::Relaxed), 1);
 
         // Second explicit shutdown (e.g. host destroy) must not re-invoke strategy.shutdown().
-        prog.shutdown();
-        prog.shutdown();
+        prog.shutdown().unwrap();
+        prog.shutdown().unwrap();
         assert_eq!(shutdowns.load(Ordering::Relaxed), 1);
     }
 

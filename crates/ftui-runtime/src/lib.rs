@@ -134,11 +134,13 @@ pub use evidence_telemetry::{
 };
 pub use ftui_a11y::AccessibilityPreferences;
 pub use ftui_a11y::tree::{A11yTree, ScreenReaderAnnouncement, ScreenReaderPolicy};
-pub use ftui_backend::{BackendEventSource, BackendFeatures};
+pub use ftui_backend::{
+    Backend, BackendClock, BackendEventSource, BackendFeatures, BackendPresenter,
+};
 pub use ftui_core::gesture::{GestureConfig, GestureRecognizer};
 pub use ftui_core::semantic_event::{SemanticEvent, SwipeDirection};
 #[cfg(all(feature = "native-backend", unix))]
-pub use ftui_tty::TtyBackend;
+pub use ftui_tty::{TtyBackend, TtySessionOptions};
 pub use input_macro::{
     EventRecorder, FilteredEventRecorder, InputMacro, MacroPlayback, MacroPlayer, MacroRecorder,
     RecordingFilter, RecordingState, TimedEvent,

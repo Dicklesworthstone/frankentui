@@ -264,6 +264,10 @@ pub trait BackendPresenter {
     }
 
     /// Height hint to use when rendering a frame.
+    ///
+    /// Returning `0` means the presenter has no custom height override and the
+    /// runtime should derive the frame height from `screen_mode()` and the
+    /// current terminal height.
     fn render_height_hint(&self) -> u16 {
         0
     }
@@ -296,12 +300,16 @@ pub trait BackendPresenter {
     }
 
     /// Write a log line with a specific sanitization mode.
+    ///
+    /// Defaults to sanitizing `text` via [`ftui_render::sanitize::sanitize_with`]
+    /// and forwarding the sanitized string to [`write_log`](Self::write_log).
     fn write_log_line_with_mode(
         &mut self,
         text: &str,
-        _mode: SanitizeMode,
+        mode: SanitizeMode,
     ) -> Result<(), Self::Error> {
-        self.write_log(text)
+        let sanitized = ftui_render::sanitize::sanitize_with(text, mode);
+        self.write_log(&sanitized)
     }
 
     /// Write an OSC 52 set clipboard sequence.
@@ -694,6 +702,19 @@ mod tests {
         assert!(p.last_diff_elapsed().is_none());
         assert!(p.begin_shutdown().is_ok());
         assert!(p.flush().is_ok());
+    }
+
+    #[test]
+    fn presenter_write_log_line_with_mode_sanitizes_by_default() {
+        let mut p = make_test_presenter();
+        let payload = "a\x1b[31mb\x1b[2Jc\x1b]0;title\x07d";
+        p.write_log_line_with_mode(payload, SanitizeMode::Strip)
+            .unwrap();
+        p.write_log_line_with_mode(payload, SanitizeMode::SgrOnly)
+            .unwrap();
+        p.write_log_line_with_mode(payload, SanitizeMode::Raw)
+            .unwrap();
+        assert_eq!(p.logs, vec!["abcd", "a\x1b[31mbcd", payload]);
     }
 
     // -----------------------------------------------------------------------
