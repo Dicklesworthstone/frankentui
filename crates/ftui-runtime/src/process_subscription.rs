@@ -2183,9 +2183,10 @@ mod tests {
         let _guard = control.claim().unwrap();
         control.started(child.id());
         control.close();
+        let scale = ftui_core::cx::test_time_scale();
         let start = Instant::now();
         reap_child_in_background(child, Some(control.clone()), 991).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(1) * scale);
         // The real child's read cannot finish while this test retains stdin.
         thread::sleep(Duration::from_millis(30));
         assert!(control.status().closed);
@@ -2194,7 +2195,7 @@ mod tests {
         drop(stdin);
         let mut tail = String::new();
         output.read_to_string(&mut tail).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(2) * scale;
         while !control.status().can_restart && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
@@ -2678,6 +2679,7 @@ mod tests {
         }
         let (observed_sender, observed_receiver) = mpsc::channel();
         let script = "import os,signal\ncount=0\ndef interrupt(signum,frame):\n global count\n count+=1\n if count==1:\n  os.write(2,b'INT-ACK\\n')\n else:\n  os._exit(73)\nsignal.signal(signal.SIGINT,interrupt)\nprint('READY '+str(os.getpid()),flush=True)\nfor index in range(257):\n print('out:'+str(index),flush=True)\nwhile True:\n signal.pause()";
+        let scale = ftui_core::cx::test_time_scale();
         let sub = ProcessSubscription::new("python3", move |event| {
             // These observations precede model-channel admission. They prove
             // supervision while full, not delivery of the unaccepted suffix.
@@ -2692,13 +2694,12 @@ mod tests {
         .args(["-u", "-c", script])
         .stdin(input.clone())
         .control(control.clone())
-        .timeout(Duration::from_secs(5));
+        .timeout(Duration::from_secs(5) * scale);
         let (sender, receiver) = mpsc::sync_channel(256);
         let (stop, trigger) = StopSignal::new();
         let handle = thread::spawn(move || {
             sub.run(SubscriptionSender::new(sender, stop.clone()), stop);
         });
-        let scale = ftui_core::cx::test_time_scale();
         let ProcessEvent::Stdout(ready) = receiver
             .recv_timeout(Duration::from_secs(5) * scale)
             .unwrap()
@@ -2769,7 +2770,7 @@ mod tests {
             reaped_before_drain,
             "child still existed before model drain"
         );
-        assert!(elapsed_before_drain < Duration::from_secs(2));
+        assert!(elapsed_before_drain < Duration::from_secs(2) * scale);
         assert_eq!(
             status_before_drain,
             ProcessControlStatus {
@@ -2923,7 +2924,7 @@ mod tests {
         ProcessSubscription::new("sh", |event| event)
             .args(["-c", script])
             .stdin(input.clone())
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5) * ftui_core::cx::test_time_scale())
     }
 
     #[test]
@@ -2933,7 +2934,8 @@ mod tests {
         let mut manager = SubscriptionManager::new();
         let script = "printf 'pid=%s\\n' \"$$\"; while IFS= read -r line; do printf '%s\\n' \"$line\"; done; printf 'EOF\\n'";
         let receive = |manager: &SubscriptionManager<ProcessEvent>, count: usize| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline =
+                Instant::now() + Duration::from_secs(5) * ftui_core::cx::test_time_scale();
             let mut events = Vec::new();
             while events.len() < count && Instant::now() < deadline {
                 events.extend(manager.drain_messages());
@@ -3150,9 +3152,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn assert_output_worker_lifetime(nonblocking: bool) {
-        let script = "import os,signal\nsignal.alarm(8)\nassert os.read(0,1)==b'R'\nassert all(os.get_blocking(fd) for fd in (0,1,2))\nos.write(1,b'out-prefix')\nos.write(2,b'err-prefix')\nsignal.pause()";
+        let scale = ftui_core::cx::test_time_scale();
+        let alarm_secs = 8_u32.saturating_mul(scale);
+        let script = format!(
+            "import os,signal\nsignal.alarm({alarm_secs})\nassert os.read(0,1)==b'R'\nassert all(os.get_blocking(fd) for fd in (0,1,2))\nos.write(1,b'out-prefix')\nos.write(2,b'err-prefix')\nsignal.pause()"
+        );
         let mut child = Command::new("python3")
-            .args(["-u", "-c", script])
+            .args(["-u", "-c", &script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3192,8 +3198,12 @@ mod tests {
         let tasks = [task_receiver.recv().unwrap(), task_receiver.recv().unwrap()];
         child.stdin.as_mut().unwrap().write_all(b"R").unwrap();
         let mut previews = [
-            receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
-            receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+            receiver
+                .recv_timeout(Duration::from_secs(3) * scale)
+                .unwrap(),
+            receiver
+                .recv_timeout(Duration::from_secs(3) * scale)
+                .unwrap(),
         ];
         previews.sort();
         assert_eq!(
@@ -3204,7 +3214,7 @@ mod tests {
             await_pipe_wait(&std::path::Path::new("/proc").join(task));
         }
         trigger.stop();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(2) * scale;
         while !(stdout_worker.is_finished() && stderr_worker.is_finished())
             && Instant::now() < deadline
         {
@@ -3239,9 +3249,13 @@ mod tests {
     fn real_input_worker_cancels_full_pipe_and_closes_it_before_child_exits() {
         use std::os::unix::process::ChildExt;
 
-        let script = "import fcntl,os,signal,sys,time\nsignal.alarm(8)\nfcntl.fcntl(0,fcntl.F_SETPIPE_SZ,4096)\nready=False\ndef release(*args):\n global ready\n ready=True\nsignal.signal(signal.SIGUSR1,release)\nprint('READY',flush=True)\nwhile not ready:\n time.sleep(0.005)\ndata=sys.stdin.buffer.read()\nprint(str(len(data))+':'+str(data==b'x'*len(data))+':'+str(os.get_blocking(0)),flush=True)";
+        let scale = ftui_core::cx::test_time_scale();
+        let alarm_secs = 8_u32.saturating_mul(scale);
+        let script = format!(
+            "import fcntl,os,signal,sys,time\nsignal.alarm({alarm_secs})\nfcntl.fcntl(0,fcntl.F_SETPIPE_SZ,4096)\nready=False\ndef release(*args):\n global ready\n ready=True\nsignal.signal(signal.SIGUSR1,release)\nprint('READY',flush=True)\nwhile not ready:\n time.sleep(0.005)\ndata=sys.stdin.buffer.read()\nprint(str(len(data))+':'+str(data==b'x'*len(data))+':'+str(os.get_blocking(0)),flush=True)"
+        );
         let mut child = Command::new("python3")
-            .args(["-u", "-c", script])
+            .args(["-u", "-c", &script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -3266,7 +3280,7 @@ mod tests {
         });
         await_pipe_wait(&std::path::Path::new("/proc").join(task_receiver.recv().unwrap()));
         trigger.stop();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(2) * scale;
         while !worker.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }

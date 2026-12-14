@@ -1016,8 +1016,8 @@ impl Buffer {
     /// space `' '` while preserving only its existing `bg` (for backdrop-tinted
     /// overlays such as dialogs).
     ///
-    /// Any multi-column character straddling `clipped.x` or `clipped.right()`
-    /// is cleaned up cleanly so no orphaned head or continuation cells remain.
+    /// Any multi-column character straddling the clipped region's left or right
+    /// edge is cleaned up cleanly so no orphaned head or continuation cells remain.
     pub fn clear_content_rect_clipped(&mut self, rect: Rect, preserve_style: bool) {
         let clipped = self.current_scissor().intersection(&rect);
         if clipped.is_empty() {

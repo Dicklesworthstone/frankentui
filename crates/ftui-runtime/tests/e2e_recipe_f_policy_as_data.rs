@@ -215,11 +215,10 @@ impl RecipeFController {
         });
     }
 
-    fn write_jsonl(&self, path: &std::path::Path) {
-        let mut file = std::fs::File::create(path).expect("create JSONL");
+    fn write_jsonl(&self, out: &mut impl Write) {
         for event in &self.events {
             let line = serde_json::to_string(event).expect("serialize event");
-            writeln!(file, "{}", line).expect("write event");
+            writeln!(out, "{line}").expect("write event");
         }
     }
 }
@@ -228,9 +227,15 @@ impl RecipeFController {
 
 fn make_loaded_policy() -> PolicyConfig {
     let mut config = PolicyConfig::default();
-    // Slightly different tuning: more aggressive conformal, faster recovery
+    // Distinct BudgetController-mapped parameters so loaded genuinely diverges
+    // from baked-in defaults under overload/recovery, plus conformal/cascade knobs.
     config.conformal.alpha = 0.03;
     config.cascade.recovery_threshold = 8;
+    config.cascade.degradation_floor = ftui_render::budget::DegradationLevel::NoStyling;
+    config.frame_guard.fallback_budget_us = 14_000.0;
+    config.pid.kp = 1.2;
+    config.eprocess_budget.alpha = 0.2;
+    config.eprocess_budget.warmup_frames = 3;
     config
 }
 
@@ -279,9 +284,10 @@ fn e2e_full_progressive_delivery() {
         assert_eq!(ev.delivery_stage, "default");
     }
 
-    let jsonl_path = std::env::temp_dir().join("recipe_f_e2e.jsonl");
-    ctrl.write_jsonl(&jsonl_path);
-    std::fs::remove_file(&jsonl_path).ok();
+    let mut jsonl = Vec::new();
+    ctrl.write_jsonl(&mut jsonl);
+    let content = String::from_utf8(jsonl).expect("valid UTF-8 JSONL");
+    assert_eq!(content.lines().count(), 80);
 }
 
 #[test]
@@ -291,9 +297,13 @@ fn shadow_mode_logs_divergences_without_affecting_rendering() {
 
     ctrl.set_stage(DeliveryStage::Shadow);
 
-    // All frames use baked_in as source in shadow mode
-    for _ in 0..30 {
-        ctrl.tick(10.0);
+    // Exercise overload + recovery so loaded diverges from baked-in while
+    // shadow mode still serves 100% baked_in.
+    for _ in 0..20 {
+        ctrl.tick(20.0);
+    }
+    for _ in 0..10 {
+        ctrl.tick(8.0);
     }
 
     for ev in &ctrl.events {
@@ -303,6 +313,11 @@ fn shadow_mode_logs_divergences_without_affecting_rendering() {
         );
         assert_eq!(ev.delivery_stage, "shadow");
     }
+    let divergences = ctrl.events.iter().filter(|e| e.divergence).count();
+    assert!(
+        divergences > 0,
+        "shadow mode should observe and log divergences between loaded and baked-in policies"
+    );
 }
 
 #[test]
@@ -538,9 +553,17 @@ fn policy_artifact_is_data_only() {
     assert_eq!(artifact.version, "v1.0.0");
     assert!(artifact.verify_signature());
 
-    // Config values are plain data
+    // Config values are plain data (including BudgetController-mapped overrides)
     assert!((artifact.config.conformal.alpha - 0.03).abs() < f64::EPSILON);
     assert_eq!(artifact.config.cascade.recovery_threshold, 8);
+    assert_eq!(
+        artifact.config.cascade.degradation_floor,
+        ftui_render::budget::DegradationLevel::NoStyling
+    );
+    assert!((artifact.config.frame_guard.fallback_budget_us - 14_000.0).abs() < f64::EPSILON);
+    assert!((artifact.config.pid.kp - 1.2).abs() < f64::EPSILON);
+    assert!((artifact.config.eprocess_budget.alpha - 0.2).abs() < f64::EPSILON);
+    assert_eq!(artifact.config.eprocess_budget.warmup_frames, 3);
 }
 
 #[test]
@@ -574,19 +597,23 @@ fn jsonl_schema_compliance() {
     let mut ctrl = RecipeFController::new(artifact);
 
     ctrl.set_stage(DeliveryStage::Shadow);
-    ctrl.tick(10.0);
+    // Drive enough overload ticks to observe at least one diverging decision
+    for _ in 0..6 {
+        ctrl.tick(22.0);
+    }
     ctrl.set_stage(DeliveryStage::Default);
     ctrl.tick(12.0);
     ctrl.artifact.corrupt_signature();
     ctrl.tick(14.0);
 
-    let jsonl_path = std::env::temp_dir().join("recipe_f_schema_test.jsonl");
-    ctrl.write_jsonl(&jsonl_path);
+    let mut jsonl = Vec::new();
+    ctrl.write_jsonl(&mut jsonl);
 
-    let content = std::fs::read_to_string(&jsonl_path).expect("read JSONL");
+    let content = String::from_utf8(jsonl).expect("valid UTF-8 JSONL");
     let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 8);
 
+    let mut saw_divergence = false;
     for (i, line) in lines.iter().enumerate() {
         let v: serde_json::Value =
             serde_json::from_str(line).unwrap_or_else(|e| panic!("parse JSON line {i}: {e}"));
@@ -595,13 +622,30 @@ fn jsonl_schema_compliance() {
         assert!(v["frame_id"].is_u64(), "line {i}: frame_id");
         assert!(v["policy_source"].is_string(), "line {i}: policy_source");
         assert!(v["delivery_stage"].is_string(), "line {i}: delivery_stage");
-        assert!(v["decision_point"].is_string(), "line {i}: decision_point");
+        assert_eq!(
+            v["decision_point"], "budget_decision",
+            "line {i}: decision_point"
+        );
         assert!(v["loaded_action"].is_string(), "line {i}: loaded_action");
         assert!(
             v["baked_in_action"].is_string(),
             "line {i}: baked_in_action"
         );
         assert!(v["divergence"].is_boolean(), "line {i}: divergence");
+        if v["divergence"] == true {
+            saw_divergence = true;
+            assert!(
+                v["divergence_reason"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("loaded=") && s.contains("baked_in=")),
+                "line {i}: diverging frame must include structured divergence_reason"
+            );
+        } else {
+            assert!(
+                v["divergence_reason"].is_null(),
+                "line {i}: non-diverging frame must omit divergence_reason"
+            );
+        }
         assert!(v["policy_version"].is_string(), "line {i}: policy_version");
         assert!(
             v["signature_valid"].is_boolean(),
@@ -613,13 +657,15 @@ fn jsonl_schema_compliance() {
         );
         assert!(v["frame_time_ms"].is_f64(), "line {i}: frame_time_ms");
     }
+    assert!(
+        saw_divergence,
+        "schema fixture must cover a diverging frame"
+    );
 
-    // Third line should have signature_valid=false
-    let v: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+    // Final line should have signature_valid=false and fallback_triggered=true
+    let v: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
     assert_eq!(v["signature_valid"], false);
     assert_eq!(v["fallback_triggered"], true);
-
-    std::fs::remove_file(&jsonl_path).ok();
 }
 
 #[test]

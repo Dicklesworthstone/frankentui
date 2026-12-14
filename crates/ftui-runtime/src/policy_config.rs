@@ -211,11 +211,11 @@ impl PolicyConfig {
             self.frame_guard.fallback_budget_us,
         );
         let pid_kp_finite = validate_finite_f64(&mut errors, "pid.kp", self.pid.kp);
-        let _ = validate_finite_f64(&mut errors, "pid.ki", self.pid.ki);
-        let _ = validate_finite_f64(&mut errors, "pid.kd", self.pid.kd);
+        let pid_ki_finite = validate_finite_f64(&mut errors, "pid.ki", self.pid.ki);
+        let pid_kd_finite = validate_finite_f64(&mut errors, "pid.kd", self.pid.kd);
         let pid_integral_max_finite =
             validate_finite_f64(&mut errors, "pid.integral_max", self.pid.integral_max);
-        let _ = validate_finite_f64(
+        let eprocess_budget_lambda_finite = validate_finite_f64(
             &mut errors,
             "eprocess_budget.lambda",
             self.eprocess_budget.lambda,
@@ -225,17 +225,17 @@ impl PolicyConfig {
             "eprocess_budget.alpha",
             self.eprocess_budget.alpha,
         );
-        let _ = validate_finite_f64(
+        let eprocess_budget_beta_finite = validate_finite_f64(
             &mut errors,
             "eprocess_budget.beta",
             self.eprocess_budget.beta,
         );
-        let _ = validate_finite_f64(
+        let eprocess_budget_sigma_decay_finite = validate_finite_f64(
             &mut errors,
             "eprocess_budget.sigma_ema_decay",
             self.eprocess_budget.sigma_ema_decay,
         );
-        let _ = validate_finite_f64(
+        let eprocess_budget_sigma_floor_finite = validate_finite_f64(
             &mut errors,
             "eprocess_budget.sigma_floor_ms",
             self.eprocess_budget.sigma_floor_ms,
@@ -326,9 +326,15 @@ impl PolicyConfig {
             ));
         }
 
-        // PID gains: kp must be non-negative
+        // PID gains: kp, ki, kd must be non-negative; integral_max must be positive
         if pid_kp_finite && self.pid.kp < 0.0 {
             errors.push(format!("pid.kp must be >= 0, got {}", self.pid.kp));
+        }
+        if pid_ki_finite && self.pid.ki < 0.0 {
+            errors.push(format!("pid.ki must be >= 0, got {}", self.pid.ki));
+        }
+        if pid_kd_finite && self.pid.kd < 0.0 {
+            errors.push(format!("pid.kd must be >= 0, got {}", self.pid.kd));
         }
         if pid_integral_max_finite && self.pid.integral_max <= 0.0 {
             errors.push(format!(
@@ -337,13 +343,53 @@ impl PolicyConfig {
             ));
         }
 
-        // E-process alpha in (0, 1)
-        if eprocess_budget_alpha_finite
-            && (self.eprocess_budget.alpha <= 0.0 || self.eprocess_budget.alpha >= 1.0)
-        {
+        // E-process budget invariants consumed by BudgetController
+        if eprocess_budget_lambda_finite && self.eprocess_budget.lambda <= 0.0 {
+            errors.push(format!(
+                "eprocess_budget.lambda must be > 0, got {}",
+                self.eprocess_budget.lambda
+            ));
+        }
+        let eprocess_budget_alpha_valid = eprocess_budget_alpha_finite
+            && self.eprocess_budget.alpha > 0.0
+            && self.eprocess_budget.alpha < 1.0;
+        if eprocess_budget_alpha_finite && !eprocess_budget_alpha_valid {
             errors.push(format!(
                 "eprocess_budget.alpha must be in (0, 1), got {}",
                 self.eprocess_budget.alpha
+            ));
+        }
+        if eprocess_budget_beta_finite {
+            // BudgetController clamps e_value to [1e-10, 1e10], so beta <= 1e-10
+            // would permanently lock out recovery after warmup.
+            if self.eprocess_budget.beta <= 1e-10 {
+                errors.push(format!(
+                    "eprocess_budget.beta must be > 1e-10, got {}",
+                    self.eprocess_budget.beta
+                ));
+            } else if eprocess_budget_alpha_valid
+                && self.eprocess_budget.beta >= 1.0 / self.eprocess_budget.alpha
+            {
+                errors.push(format!(
+                    "eprocess_budget.beta ({}) must be < 1 / eprocess_budget.alpha ({})",
+                    self.eprocess_budget.beta,
+                    1.0 / self.eprocess_budget.alpha
+                ));
+            }
+        }
+        if eprocess_budget_sigma_decay_finite
+            && (self.eprocess_budget.sigma_ema_decay <= 0.0
+                || self.eprocess_budget.sigma_ema_decay >= 1.0)
+        {
+            errors.push(format!(
+                "eprocess_budget.sigma_ema_decay must be in (0, 1), got {}",
+                self.eprocess_budget.sigma_ema_decay
+            ));
+        }
+        if eprocess_budget_sigma_floor_finite && self.eprocess_budget.sigma_floor_ms <= 0.0 {
+            errors.push(format!(
+                "eprocess_budget.sigma_floor_ms must be > 0, got {}",
+                self.eprocess_budget.sigma_floor_ms
             ));
         }
 
@@ -429,19 +475,20 @@ impl PolicyConfig {
     ///
     /// Maps `pid`, `eprocess_budget`, `frame_guard.fallback_budget_us` (target
     /// frame duration), and `cascade.degradation_floor` onto the unified
-    /// [`ftui_render::budget::BudgetController`] configuration.
+    /// [`ftui_render::budget::BudgetController`] configuration. Controller
+    /// parameters without dedicated policy fields (`degrade_threshold`,
+    /// `upgrade_threshold`, `cooldown_frames`, and the GRAPA bounds
+    /// `adaptive_lambda`, `grapa_eta`, `lambda_min`, `lambda_max`) retain
+    /// their [`BudgetControllerConfig::default`] values.
     #[must_use]
     pub fn to_budget_controller_config(&self) -> BudgetControllerConfig {
         let defaults = BudgetControllerConfig::default();
         let target = if self.frame_guard.fallback_budget_us.is_finite()
             && self.frame_guard.fallback_budget_us > 0.0
         {
-            let micros = self
-                .frame_guard
-                .fallback_budget_us
-                .round()
-                .clamp(1.0, u64::MAX as f64) as u64;
-            Duration::from_micros(micros)
+            Duration::try_from_secs_f64(self.frame_guard.fallback_budget_us * 1e-6)
+                .map(|dur| dur.clamp(Duration::from_nanos(1), Duration::from_micros(u64::MAX)))
+                .unwrap_or_else(|_| Duration::from_micros(u64::MAX))
         } else {
             defaults.target
         };
@@ -1158,6 +1205,102 @@ mod tests {
         policy.eprocess_budget.alpha = 1.5;
         let errors = policy.validate();
         assert!(errors.iter().any(|e| e.contains("eprocess_budget.alpha")));
+    }
+
+    #[test]
+    fn validate_catches_bad_budget_controller_invariants() {
+        let mut policy = PolicyConfig::default();
+        policy.pid.ki = -0.01;
+        policy.pid.kd = -0.1;
+        policy.eprocess_budget.lambda = 0.0;
+        policy.eprocess_budget.beta = 1e-12;
+        policy.eprocess_budget.sigma_ema_decay = 1.0;
+        policy.eprocess_budget.sigma_floor_ms = 0.0;
+
+        let errors = policy.validate();
+        assert!(errors.iter().any(|e| e.contains("pid.ki")));
+        assert!(errors.iter().any(|e| e.contains("pid.kd")));
+        assert!(errors.iter().any(|e| e.contains("eprocess_budget.lambda")));
+        assert!(errors.iter().any(|e| e.contains("eprocess_budget.beta")));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("eprocess_budget.sigma_ema_decay"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("eprocess_budget.sigma_floor_ms"))
+        );
+
+        let mut inverted = PolicyConfig::default();
+        inverted.eprocess_budget.alpha = 0.1;
+        inverted.eprocess_budget.beta = 10.0; // == 1 / alpha
+        let inverted_errors = inverted.validate();
+        assert!(
+            inverted_errors
+                .iter()
+                .any(|e| e.contains("eprocess_budget.beta"))
+        );
+    }
+
+    #[test]
+    fn to_budget_controller_config_propagates_non_default_fields() {
+        let mut policy = PolicyConfig::default();
+        policy.pid.kp = 0.9;
+        policy.pid.ki = 0.08;
+        policy.pid.kd = 0.35;
+        policy.pid.integral_max = 7.5;
+        policy.eprocess_budget.lambda = 0.75;
+        policy.eprocess_budget.alpha = 0.02;
+        policy.eprocess_budget.beta = 0.4;
+        policy.eprocess_budget.sigma_ema_decay = 0.85;
+        policy.eprocess_budget.sigma_floor_ms = 2.5;
+        policy.eprocess_budget.warmup_frames = 4;
+        policy.frame_guard.fallback_budget_us = 12_500.0;
+        policy.cascade.degradation_floor = DegradationLevel::NoStyling;
+
+        let cfg = policy.to_budget_controller_config();
+        assert_eq!(cfg.pid.kp, 0.9);
+        assert_eq!(cfg.pid.ki, 0.08);
+        assert_eq!(cfg.pid.kd, 0.35);
+        assert_eq!(cfg.pid.integral_max, 7.5);
+        assert_eq!(cfg.eprocess.lambda, 0.75);
+        assert_eq!(cfg.eprocess.alpha, 0.02);
+        assert_eq!(cfg.eprocess.beta, 0.4);
+        assert_eq!(cfg.eprocess.sigma_ema_decay, 0.85);
+        assert_eq!(cfg.eprocess.sigma_floor_ms, 2.5);
+        assert_eq!(cfg.eprocess.warmup_frames, 4);
+        assert_eq!(cfg.target, Duration::from_micros(12_500));
+        assert_eq!(cfg.degradation_floor, DegradationLevel::NoStyling);
+    }
+
+    #[test]
+    fn to_budget_controller_config_target_duration_edge_cases() {
+        let default_target = BudgetControllerConfig::default().target;
+
+        // Invalid fallback budgets fall back safely to default target.
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut p = PolicyConfig::default();
+            p.frame_guard.fallback_budget_us = bad;
+            assert_eq!(p.to_budget_controller_config().target, default_target);
+        }
+
+        // Sub-microsecond budget preserves nanosecond resolution instead of inflating to 1us.
+        let mut sub_us = PolicyConfig::default();
+        sub_us.frame_guard.fallback_budget_us = 0.25;
+        assert_eq!(
+            sub_us.to_budget_controller_config().target,
+            Duration::from_nanos(250)
+        );
+
+        // Huge finite budget saturates cleanly without panicking.
+        let mut huge = PolicyConfig::default();
+        huge.frame_guard.fallback_budget_us = 1e30;
+        assert_eq!(
+            huge.to_budget_controller_config().target,
+            Duration::from_micros(u64::MAX)
+        );
     }
 
     #[test]

@@ -1095,7 +1095,6 @@ mod tests {
 
         let mut msgs = vec![first];
         msgs.extend(rx.try_iter());
-        assert!(!msgs.is_empty(), "Should have received at least one tick");
         assert!(msgs.iter().all(|m| *m == TestMsg::Tick));
     }
 
@@ -1115,12 +1114,15 @@ mod tests {
         let handle = thread::spawn(move || {
             boxed.run(SubscriptionSender::new(tx, signal.clone()), signal);
         });
-        thread::sleep(Duration::from_millis(50));
+        let timeout = Duration::from_secs(2) * ftui_core::cx::test_time_scale();
+        let first = rx
+            .recv_timeout(timeout)
+            .expect("boxed tick subscription must fire");
         trigger.stop();
         handle.join().unwrap();
 
-        let msgs: Vec<_> = rx.try_iter().collect();
-        assert!(!msgs.is_empty(), "boxed tick subscription must fire");
+        let mut msgs = vec![first];
+        msgs.extend(rx.try_iter());
         assert!(msgs.iter().all(|m| *m == TestMsg::Tick));
     }
 
@@ -1703,7 +1705,7 @@ mod tests {
         let _ = mgr.drain_messages();
 
         // Now wait until we have received new messages from both remaining subscriptions (1 and 3).
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(2) * ftui_core::cx::test_time_scale();
         let mut msgs = Vec::new();
         while Instant::now() < deadline {
             msgs.extend(mgr.drain_messages());
@@ -1891,8 +1893,7 @@ mod tests {
             values: vec![1, 2, 3, 4, 5],
         })]);
 
-        thread::sleep(Duration::from_millis(30));
-        let msgs = mgr.drain_messages();
+        let msgs = wait_for_messages(&mut mgr, 5, Duration::from_secs(2));
 
         let values: Vec<i32> = msgs
             .iter()
@@ -2748,10 +2749,12 @@ mod tests {
 
             fn run(&self, sender: SubscriptionSender<TestMsg>, stop: StopSignal) {
                 while !stop.is_stopped() {
+                    // Increment before sending so the receiver can never observe
+                    // more drained messages than the recorded sent count.
+                    self.counter.fetch_add(1, Ordering::SeqCst);
                     if sender.send(TestMsg::Tick).is_err() {
                         break;
                     }
-                    self.counter.fetch_add(1, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -2771,11 +2774,11 @@ mod tests {
             }),
         ]);
 
-        thread::sleep(Duration::from_millis(50));
+        // Wait deterministically for at least one message rather than sleeping a fixed 50ms.
+        let drained = wait_for_messages(&mut mgr, 1, Duration::from_secs(2));
 
         // Manager state is consistent while subscriptions are running.
         assert_eq!(mgr.active_count(), 2);
-        let drained = mgr.drain_messages();
         let sent_count = msg_count.load(Ordering::SeqCst);
         assert!(sent_count > 0, "subscriptions should have sent messages");
         assert!(

@@ -44,7 +44,7 @@ nonconformity_window = 128
 recovery_threshold = 20
 max_degradation = "skip_frame"
 min_trigger_level = "simple_borders"
-degradation_floor = "simple_borders"
+degradation_floor = "no_styling"
 
 [pid]
 kp = 0.8
@@ -124,6 +124,28 @@ flush_on_write = false
 
         // Cascade
         assert_eq!(config.cascade.recovery_threshold, 20);
+        assert_eq!(
+            config.cascade.degradation_floor,
+            ftui_render::budget::DegradationLevel::NoStyling
+        );
+
+        // Mapped production BudgetControllerConfig reflects TOML overrides
+        let budget_cfg = config.to_budget_controller_config();
+        assert!((budget_cfg.pid.kp - 0.8).abs() < f64::EPSILON);
+        assert!((budget_cfg.pid.ki - 0.02).abs() < f64::EPSILON);
+        assert!((budget_cfg.pid.kd - 0.3).abs() < f64::EPSILON);
+        assert!((budget_cfg.pid.integral_max - 10.0).abs() < f64::EPSILON);
+        assert!((budget_cfg.eprocess.lambda - 0.3).abs() < f64::EPSILON);
+        assert!((budget_cfg.eprocess.alpha - 0.01).abs() < f64::EPSILON);
+        assert!((budget_cfg.eprocess.beta - 0.4).abs() < f64::EPSILON);
+        assert!((budget_cfg.eprocess.sigma_ema_decay - 0.95).abs() < f64::EPSILON);
+        assert!((budget_cfg.eprocess.sigma_floor_ms - 0.5).abs() < f64::EPSILON);
+        assert_eq!(budget_cfg.eprocess.warmup_frames, 5);
+        assert_eq!(budget_cfg.target, std::time::Duration::from_micros(8000));
+        assert_eq!(
+            budget_cfg.degradation_floor,
+            ftui_render::budget::DegradationLevel::NoStyling
+        );
 
         // BOCPD
         assert!((config.bocpd.mu_steady_ms - 100.0).abs() < f64::EPSILON);
@@ -335,6 +357,33 @@ fn validation_rejects_eprocess_budget_alpha_out_of_range() {
     config.eprocess_budget.alpha = 1.5;
     let errors = config.validate();
     assert!(errors.iter().any(|e| e.contains("eprocess_budget.alpha")));
+}
+
+#[test]
+fn validation_rejects_invalid_budget_controller_fields() {
+    let mut config = PolicyConfig::default();
+    config.pid.ki = -0.1;
+    config.pid.kd = -0.1;
+    config.eprocess_budget.lambda = -0.5;
+    config.eprocess_budget.beta = 0.0;
+    config.eprocess_budget.sigma_ema_decay = 0.0;
+    config.eprocess_budget.sigma_floor_ms = -1.0;
+
+    let errors = config.validate();
+    assert!(errors.iter().any(|e| e.contains("pid.ki")));
+    assert!(errors.iter().any(|e| e.contains("pid.kd")));
+    assert!(errors.iter().any(|e| e.contains("eprocess_budget.lambda")));
+    assert!(errors.iter().any(|e| e.contains("eprocess_budget.beta")));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("eprocess_budget.sigma_ema_decay"))
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("eprocess_budget.sigma_floor_ms"))
+    );
 }
 
 #[test]

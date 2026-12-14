@@ -135,7 +135,6 @@ impl CoverageTracker {
 struct RecipeBController {
     guard: ConformalFrameGuard,
     budget: BudgetController,
-    budget_eprocess_alpha: f64,
     bocpd: BocpdDetector,
     p99_tracker: P99Tracker,
     coverage: CoverageTracker,
@@ -143,7 +142,6 @@ struct RecipeBController {
     events: Vec<RecipeBFrameEvent>,
     safe_mode_active: bool,
     bocpd_clock: Instant,
-    bocpd_interval_ms: f64,
 }
 
 impl RecipeBController {
@@ -165,7 +163,6 @@ impl RecipeBController {
             degradation_floor: DegradationLevel::SimpleBorders,
             ..Default::default()
         };
-        let budget_eprocess_alpha = budget_config.eprocess.alpha;
 
         let bocpd_config = BocpdConfig {
             mu_steady_ms: 200.0,
@@ -183,7 +180,6 @@ impl RecipeBController {
         Self {
             guard: ConformalFrameGuard::new(guard_config).expect("valid frame guard config"),
             budget: BudgetController::new(budget_config),
-            budget_eprocess_alpha,
             bocpd: BocpdDetector::new(bocpd_config),
             p99_tracker: P99Tracker::new(200),
             coverage: CoverageTracker::new(),
@@ -191,7 +187,6 @@ impl RecipeBController {
             events: Vec::new(),
             safe_mode_active: false,
             bocpd_clock: now,
-            bocpd_interval_ms: 16.0,
         }
     }
 
@@ -208,6 +203,7 @@ impl RecipeBController {
         // 2. Drive production BudgetController (PID + GRAPA e-process + degradation ladder)
         let budget_decision = self.budget.update(frame_duration);
         let current_level = self.budget.level();
+        let telemetry = self.budget.telemetry();
 
         // 3. Track p99
         self.p99_tracker.push(frame_time_ms);
@@ -227,7 +223,6 @@ impl RecipeBController {
 
         // 5. BOCPD: simulate inter-arrival events at frame rate
         // Advance clock by frame_time_ms
-        self.bocpd_interval_ms = frame_time_ms;
         self.bocpd_clock += frame_duration;
         let _regime = self.bocpd.observe_event(self.bocpd_clock);
         let bocpd_changepoint_prob = self.bocpd.p_burst();
@@ -239,31 +234,34 @@ impl RecipeBController {
             .map(|(i, &p)| i as f64 * p)
             .sum::<f64>();
 
-        // 6. E-process: read directly from production BudgetController
-        let e_process_value = self.budget.e_value();
-        let e_process_crossed = e_process_value > 1.0 / self.budget_eprocess_alpha;
+        // 6. E-process: read directly from production BudgetController (respecting warmup)
+        let e_process_value = telemetry.e_value;
+        let e_process_crossed =
+            !telemetry.in_warmup && e_process_value > 1.0 / self.budget.config().eprocess.alpha;
 
         // 7. SOS barrier: budget_remaining = 1 - frame_time/budget, change_rate from p99 ratio
         let budget_remaining = (1.0 - frame_time_ms / BUDGET_MS).clamp(0.0, 1.0);
         let change_rate = (p99_ms / P99_CEILING_MS).clamp(0.0, 1.0);
         let barrier = sos_barrier::evaluate(budget_remaining, change_rate);
 
-        // 8. Safe mode: active when controller is degraded OR barrier is unsafe
-        self.safe_mode_active = current_level > DegradationLevel::Full || !barrier.is_safe;
+        // 8. Safe mode: active when controller is degraded, conformal guard signals overrun,
+        //    or SOS barrier is unsafe.
+        self.safe_mode_active =
+            current_level > DegradationLevel::Full || pred.exceeds_budget || !barrier.is_safe;
 
-        // 9. Expected loss action & decision string
-        let (expected_loss_action, cascade_decision) = match budget_decision {
-            BudgetDecision::Degrade => ("degrade", "degrade"),
-            BudgetDecision::Upgrade => ("recover", "recover"),
-            BudgetDecision::Hold => (
+        // 9. Expected loss action & decision string (aligned with production BudgetDecision)
+        let expected_loss_action = match budget_decision {
+            BudgetDecision::Degrade => "degrade",
+            BudgetDecision::Upgrade => "upgrade",
+            BudgetDecision::Hold => {
                 if self.safe_mode_active {
                     "hold_safe_mode"
                 } else {
                     "hold_normal"
-                },
-                "hold",
-            ),
+                }
+            }
         };
+        let cascade_decision = budget_decision.as_str();
 
         // 10. p99 bounded check
         let p99_bounded = p99_ms < P99_CEILING_MS;
@@ -291,11 +289,10 @@ impl RecipeBController {
         });
     }
 
-    fn write_jsonl(&self, path: &std::path::Path) {
-        let mut file = std::fs::File::create(path).expect("create JSONL");
+    fn write_jsonl(&self, out: &mut impl Write) {
         for event in &self.events {
             let line = serde_json::to_string(event).expect("serialize event");
-            writeln!(file, "{}", line).expect("write event");
+            writeln!(out, "{line}").expect("write event");
         }
     }
 }
@@ -356,10 +353,11 @@ fn e2e_recipe_b_full_scenario() {
 
     assert_eq!(ctrl.events.len(), 350, "should have 350 total frames");
 
-    // Write evidence JSONL
-    let jsonl_path = std::env::temp_dir().join("recipe_b_e2e.jsonl");
-    ctrl.write_jsonl(&jsonl_path);
-    std::fs::remove_file(&jsonl_path).ok();
+    // Write evidence JSONL into an in-memory buffer (no shared temp-file race)
+    let mut jsonl = Vec::new();
+    ctrl.write_jsonl(&mut jsonl);
+    let content = String::from_utf8(jsonl).expect("valid UTF-8 JSONL");
+    assert_eq!(content.lines().count(), 350);
 }
 
 #[test]
@@ -426,10 +424,11 @@ fn e_process_crosses_threshold_during_drift() {
         .fold(0.0_f64, f64::max);
     let crossed = drift_events.iter().any(|e| e.e_process_crossed);
 
+    let threshold = 1.0 / ctrl.budget.config().eprocess.alpha;
     assert!(
-        max_wealth > 1.0 / ctrl.budget_eprocess_alpha && crossed,
+        max_wealth > threshold && crossed,
         "production BudgetController e-process should cross 1/alpha during sustained drift \
-         (max={max_wealth:.4}, crossed={crossed})"
+         (max={max_wealth:.4}, threshold={threshold:.4}, crossed={crossed})"
     );
 }
 
@@ -439,17 +438,26 @@ fn safe_mode_activates_during_overload() {
 
     phase_steady(&mut ctrl);
     phase_drift(&mut ctrl);
+    // Sustain overload so BudgetController actually degrades past Full
+    for _ in 0..35 {
+        ctrl.tick(24.0, "drift");
+    }
     phase_fallback(&mut ctrl);
 
-    // After drift has pushed frame times over budget, safe mode should activate.
-    // Not all fallback frames need safe mode (the cascade may have already
-    // degraded enough to bring times within budget), but safe mode should
-    // have been active at some point during drift + fallback.
+    let degraded_frames = ctrl
+        .events
+        .iter()
+        .filter(|e| e.degradation_level != "Full")
+        .count();
     let all_events_with_safe = ctrl.events.iter().filter(|e| e.safe_mode_active).count();
 
     assert!(
+        degraded_frames > 0,
+        "BudgetController should degrade during sustained overload"
+    );
+    assert!(
         all_events_with_safe > 0,
-        "safe mode should activate at some point during drift/fallback"
+        "safe mode should activate during sustained overload/fallback"
     );
 }
 
@@ -477,34 +485,35 @@ fn recovery_re_enables_adaptive_behavior() {
 
     phase_steady(&mut ctrl);
     phase_drift(&mut ctrl);
+    // Drive genuine overload so BudgetController degrades before recovery
+    for _ in 0..35 {
+        ctrl.tick(24.0, "drift");
+    }
     phase_fallback(&mut ctrl);
     phase_recovery(&mut ctrl);
 
-    let recovery_events: Vec<_> = ctrl
+    let was_degraded = ctrl.events.iter().any(|e| e.degradation_level != "Full");
+    assert!(
+        was_degraded,
+        "overload phase must trigger degradation before testing recovery"
+    );
+
+    let has_recovery_decision = ctrl
         .events
         .iter()
-        .filter(|e| e.phase == "recovery")
-        .collect();
+        .filter(|e| e.phase == "fallback" || e.phase == "recovery")
+        .any(|e| e.cascade_decision == "upgrade");
+    assert!(
+        has_recovery_decision,
+        "BudgetController should emit upgrade after overload clears"
+    );
 
-    // During recovery, frame times drop to 10ms. After enough good frames,
-    // the cascade should issue a recover decision.
-    let has_recovery_decision = recovery_events
-        .iter()
-        .any(|e| e.cascade_decision == "recover");
-
-    // If cascading degradation occurred, recovery should happen. If the cascade
-    // never degraded (because the drift was too gradual), that's also fine.
-    let was_degraded = ctrl.events.iter().any(|e| e.degradation_level != "Full");
-
-    if was_degraded {
-        assert!(
-            has_recovery_decision,
-            "should recover adaptive behavior after drift reversal"
-        );
-    }
-
-    // End state should be back to Full or close
-    let last_event = recovery_events.last().unwrap();
+    // End state should be back to Full with bounded p99
+    let last_event = ctrl.events.last().unwrap();
+    assert_eq!(
+        last_event.degradation_level, "Full",
+        "controller should return to Full quality after recovery"
+    );
     assert!(
         last_event.p99_frame_time_ms < P99_CEILING_MS,
         "p99 should be within bounds after recovery: {:.2}ms",
@@ -604,10 +613,10 @@ fn jsonl_schema_compliance() {
     ctrl.tick(14.0, "fallback");
     ctrl.tick(10.0, "recovery");
 
-    let jsonl_path = std::env::temp_dir().join("recipe_b_schema_test.jsonl");
-    ctrl.write_jsonl(&jsonl_path);
+    let mut jsonl = Vec::new();
+    ctrl.write_jsonl(&mut jsonl);
 
-    let content = std::fs::read_to_string(&jsonl_path).expect("read JSONL");
+    let content = String::from_utf8(jsonl).expect("valid UTF-8 JSONL");
     let lines: Vec<&str> = content.lines().collect();
     assert_eq!(lines.len(), 4);
 
@@ -631,9 +640,9 @@ fn jsonl_schema_compliance() {
             "line {i}: no finite predictions have been scored"
         );
         assert!(v["e_process_value"].is_f64(), "line {i}: e_process_value");
-        assert!(
-            v["e_process_crossed"].is_boolean(),
-            "line {i}: e_process_crossed"
+        assert_eq!(
+            v["e_process_crossed"], false,
+            "line {i}: warmup frames must not report e_process_crossed"
         );
         assert!(v["bocpd_run_length"].is_f64(), "line {i}: bocpd_run_length");
         assert!(
@@ -671,8 +680,6 @@ fn jsonl_schema_compliance() {
             "line {i}: cascade_decision"
         );
     }
-
-    std::fs::remove_file(&jsonl_path).ok();
 }
 
 #[test]
@@ -723,8 +730,8 @@ fn degradation_cascade_triggers_during_sustained_drift() {
     assert!(
         recovery_events
             .iter()
-            .any(|e| e.cascade_decision == "recover"),
-        "budget controller should emit recover after overload clears"
+            .any(|e| e.cascade_decision == "upgrade"),
+        "budget controller should emit upgrade after overload clears"
     );
     assert_eq!(
         recovery_events.last().unwrap().degradation_level,
