@@ -9,22 +9,11 @@
 
 name: Emulator Compatibility Matrix
 
+# Historical workflow retained under Rule 1 (no file deletion).
+# GitHub Actions is permanently disabled in this repository (AGENTS.md DSR-only
+# policy, 2026-09-06); automatic push/pull_request triggers are disabled.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'crates/ftui-harness/**'
-      - 'crates/ftui-render/**'
-      - 'crates/ftui-widgets/**'
-      - 'crates/ftui-core/src/terminal_capabilities.rs'
-  pull_request:
-    branches: [main]
-    paths:
-      - 'crates/ftui-harness/**'
-      - 'crates/ftui-render/**'
-      - 'crates/ftui-widgets/**'
-      - 'crates/ftui-core/src/terminal_capabilities.rs'
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 env:
   CARGO_TERM_COLOR: always

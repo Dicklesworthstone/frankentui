@@ -8,17 +8,11 @@
 
 name: doctor_frankentui Extended Verification
 
+# Historical workflow retained under Rule 1 (no file deletion).
+# GitHub Actions is permanently disabled in this repository (AGENTS.md DSR-only
+# policy, 2026-09-06); automatic schedule/push triggers are disabled.
 on:
-  schedule:
-    # Daily at 06:23 UTC (chosen to avoid top-of-hour runner contention).
-    - cron: '23 6 * * *'
   workflow_dispatch: {}
-  push:
-    branches: [main]
-    paths:
-      - 'crates/doctor_frankentui/**'
-      - 'scripts/doctor_frankentui_*'
-      - '.github/workflows/doctor_frankentui_extended.yml'
 
 concurrency:
   group: doctor-frankentui-extended
