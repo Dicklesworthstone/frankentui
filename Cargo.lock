@@ -1458,6 +1458,7 @@ version = "0.11.1"
 dependencies = [
  "ahash",
  "ftui-core",
+ "nix 0.32.0",
  "proptest",
 ]
 
@@ -2860,6 +2861,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.2.2",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

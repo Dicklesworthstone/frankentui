@@ -475,6 +475,23 @@ impl Opts {
                 "--tour" => {
                     opts.tour = true;
                 }
+                "--a11y-bridge-socket" => {
+                    let Some(val) = args.get(i + 1) else {
+                        return Err(ParseError::InvalidValue {
+                            flag: "--a11y-bridge-socket",
+                            value: String::new(),
+                        });
+                    };
+                    let trimmed = val.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('-') {
+                        return Err(ParseError::InvalidValue {
+                            flag: "--a11y-bridge-socket",
+                            value: val.clone(),
+                        });
+                    }
+                    opts.a11y_bridge_socket = Some(trimmed.to_string());
+                    i += 1;
+                }
                 other => {
                     if let Some(val) = other.strip_prefix("--mouse=") {
                         let lower = val.to_ascii_lowercase();
@@ -1333,10 +1350,17 @@ mod tests {
     #[test]
     fn a11y_bridge_socket_flag_parses_and_rejects_empty() {
         let opts = parse_with_env(["--a11y-bridge-socket=/tmp/ftui-a11y.sock"], &[])
-            .expect("valid socket path");
+            .expect("valid equals socket path");
         assert_eq!(
             opts.a11y_bridge_socket.as_deref(),
             Some("/tmp/ftui-a11y.sock")
+        );
+
+        let spaced = parse_with_env(["--a11y-bridge-socket", "/tmp/ftui-a11y-spaced.sock"], &[])
+            .expect("valid space-separated socket path");
+        assert_eq!(
+            spaced.a11y_bridge_socket.as_deref(),
+            Some("/tmp/ftui-a11y-spaced.sock")
         );
 
         let err = parse_with_env(["--a11y-bridge-socket=   "], &[]).unwrap_err();
@@ -1345,6 +1369,15 @@ mod tests {
             ParseError::InvalidValue {
                 flag: "--a11y-bridge-socket",
                 value: "   ".to_string(),
+            }
+        );
+
+        let missing = parse_with_env(["--a11y-bridge-socket"], &[]).unwrap_err();
+        assert_eq!(
+            missing,
+            ParseError::InvalidValue {
+                flag: "--a11y-bridge-socket",
+                value: String::new(),
             }
         );
     }

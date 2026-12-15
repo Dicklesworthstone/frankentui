@@ -925,4 +925,195 @@ fn real_unix_socket_bridge_roundtrip_reconnect_resync_and_malformed_rejection() 
         .join()
         .expect("program thread panicked")
         .expect("program exited cleanly");
+
+    // Socket file must be cleaned up on shutdown so restarting on the exact
+    // same path succeeds without EADDRINUSE.
+    assert!(
+        !socket_path.exists(),
+        "unix bridge socket must be unlinked on clean shutdown: {}",
+        socket_path.display()
+    );
+    let mut host_restart = ftui_a11y::bridge::A11yBridgeHost::start(A11yBridgeConfig::unix_socket(
+        "unix-restart",
+        &socket_path,
+    ))
+    .expect("restarting bridge on exact same socket path must succeed without EADDRINUSE");
+    host_restart.shutdown();
+    assert!(!socket_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_bridge_rejects_symlink_handles_second_client_and_sleeps_idle_in_poll() {
+    use ftui_a11y::bridge::A11yBridgeHost;
+    use ftui_runtime::UnixA11yBridgeClient;
+    use std::io::Write as _;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixStream;
+
+    let base_dir = std::path::PathBuf::from("/tmp");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    // 1. Symlink refusal: must error without mutating target permissions.
+    let target_file = base_dir.join(format!(
+        "ftui_a11y_target_{:x}_{:x}",
+        std::process::id(),
+        nonce
+    ));
+    std::fs::write(&target_file, b"sentinel").expect("write target");
+    std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod target");
+    let link_path = base_dir.join(format!(
+        "ftui_a11y_link_{:x}_{:x}.sock",
+        std::process::id(),
+        nonce
+    ));
+    symlink(&target_file, &link_path).expect("create symlink");
+    let err = A11yBridgeHost::start(A11yBridgeConfig::unix_socket("symlink-test", &link_path))
+        .expect_err("symlink socket path must be rejected");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let target_mode = std::fs::metadata(&target_file)
+        .expect("target metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        target_mode, 0o644,
+        "rejected symlink bind must not alter symlink target permissions"
+    );
+
+    // 2. Start real Unix socket host and verify zero 200Hz busy-poll while idle.
+    let socket_path = base_dir.join(format!(
+        "ftui_a11y_sec_{:x}_{:x}.sock",
+        std::process::id(),
+        nonce
+    ));
+    let mut host = A11yBridgeHost::start(A11yBridgeConfig::unix_socket("sec-test", &socket_path))
+        .expect("start unix host");
+    std::thread::sleep(Duration::from_millis(20));
+    let wakeups_before_idle = host.stats().worker_wakeups;
+    std::thread::sleep(Duration::from_millis(120));
+    let wakeups_after_idle = host.stats().worker_wakeups;
+    assert!(
+        wakeups_after_idle.saturating_sub(wakeups_before_idle) <= 2,
+        "idle unix worker must sleep in poll(2), not 200Hz spin (before={wakeups_before_idle}, after={wakeups_after_idle})"
+    );
+
+    // 3. Connect client 1 (idle) then connect client 2 -> client 2 must receive
+    //    deterministic `client_busy` action_error quickly instead of hanging forever.
+    let mut client1 = UnixA11yBridgeClient::connect(&socket_path).expect("connect client 1");
+    let hello1 = parse_json(&client1.read_line().expect("read hello1").expect("hello1"));
+    assert_eq!(hello1["kind"], "hello");
+
+    let mut client2 = UnixA11yBridgeClient::connect(&socket_path).expect("connect client 2");
+    let busy_line = client2
+        .read_line()
+        .expect("read busy response")
+        .expect("second client must receive client_busy error instead of hanging");
+    let busy_json = parse_json(&busy_line);
+    assert_eq!(busy_json["kind"], "action_error");
+    assert_eq!(busy_json["code"], "client_busy");
+    drop(client2);
+
+    // 4. 4096-newline flood must stay bounded per tick without hanging shutdown.
+    let mut raw_flood = UnixStream::connect(&socket_path).expect("connect flood test");
+    drop(client1);
+    std::thread::sleep(Duration::from_millis(15));
+    // Reconnect raw stream as active client and write 4096 '\n' bytes in one burst.
+    drop(raw_flood);
+    let mut flood_stream = UnixStream::connect(&socket_path).expect("connect flood client");
+    flood_stream
+        .set_write_timeout(Some(Duration::from_millis(200)))
+        .expect("write timeout");
+    let _ = flood_stream.write_all(&[b'\n'; 4096]);
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Host shutdown must complete promptly without deadlock and unlink socket.
+    let shutdown_start = std::time::Instant::now();
+    host.shutdown();
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(2),
+        "shutdown after newline flood must finish promptly"
+    );
+    assert!(!socket_path.exists());
+}
+
+#[test]
+fn batch_topology_change_rerenders_before_validating_following_action_and_echoes_snapshot_id() {
+    let (channel, client) = A11yBridgeChannel::pair(A11yBridgeLimits::default());
+    let config = ProgramConfig::fullscreen()
+        .with_a11y_bridge(A11yBridgeConfig::in_process("stale-batch", channel));
+    let mut program = Program::new_headless(WorkbenchModel::new(), config).expect("headless");
+    program
+        .init_headless(Duration::from_millis(50))
+        .expect("init");
+    let _ = client.drain_lines();
+
+    // 1. Correlated request_snapshot must echo request_id.
+    client.send_raw_line(&format!(
+        r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"request_snapshot","request_id":777}}"#
+    ));
+    program
+        .step_headless_a11y_actions(Duration::from_millis(50))
+        .expect("snapshot step");
+    let snap_lines: Vec<Value> = client.drain_lines().iter().map(|l| parse_json(l)).collect();
+    assert!(
+        snap_lines
+            .iter()
+            .any(|v| v["kind"] == "tree_snapshot" && v["request_id"] == "777"),
+        "request_snapshot must echo request_id 777: {snap_lines:?}"
+    );
+
+    // 2. Queue [activate(OPEN_MODAL_BTN_ID), activate(MODAL_CONFIRM_ID)] in one
+    //    batch BEFORE the modal exists in `self.a11y_tree`. Because `Program`
+    //    re-renders after topology-changing `Activate`, MODAL_CONFIRM_ID exists
+    //    when action #2 is validated (instead of failing against a stale tree!).
+    client.send_raw_line(&format!(
+        r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":101,"target_id":{OPEN_MODAL_BTN_ID},"action":"activate"}}"#
+    ));
+    client.send_raw_line(&format!(
+        r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":102,"target_id":{MODAL_CONFIRM_ID},"action":"activate"}}"#
+    ));
+    program
+        .step_headless_a11y_actions(Duration::from_millis(50))
+        .expect("multi-action topology step");
+    let packets: Vec<Value> = client.drain_lines().iter().map(|l| parse_json(l)).collect();
+    assert!(
+        packets.iter().any(|v| v["kind"] == "action_ack"
+            && v["request_id"] == "101"
+            && v["status"] == "applied"),
+        "expected modal open ack: {packets:?}"
+    );
+    assert!(
+        packets.iter().any(|v| v["kind"] == "action_ack"
+            && v["request_id"] == "102"
+            && v["status"] == "applied"),
+        "expected modal confirm ack after mid-batch re-render: {packets:?}"
+    );
+    assert!(
+        !program.model().modal_open,
+        "modal confirm action should have closed the newly opened modal"
+    );
+    program.shutdown_headless().expect("shutdown");
+}
+
+#[test]
+fn headless_event_source_poll_does_not_busy_spin() {
+    use ftui_backend::BackendEventSource;
+    use ftui_runtime::{BackendFeatures, HeadlessEventSource};
+
+    let mut source = HeadlessEventSource::new(80, 24, BackendFeatures::default());
+    let start = std::time::Instant::now();
+    let ready = source
+        .poll_event(Duration::from_millis(20))
+        .expect("headless poll");
+    let elapsed = start.elapsed();
+    assert!(!ready);
+    assert!(
+        elapsed >= Duration::from_millis(10),
+        "HeadlessEventSource::poll_event must park instead of busy-spinning (elapsed={elapsed:?})"
+    );
 }

@@ -373,6 +373,46 @@ impl A11yTree {
         }
     }
 
+    /// Compute the nesting depth of `id` in the tree (bounded against cycles).
+    #[must_use]
+    pub fn node_depth(&self, id: u64) -> usize {
+        let mut depth = 0usize;
+        let mut current = self.nodes.get(&id).and_then(|n| n.parent);
+        let mut seen = AHashSet::new();
+        seen.insert(id);
+        while let Some(parent_id) = current {
+            if depth >= MAX_TRAVERSAL_DEPTH || !seen.insert(parent_id) {
+                break;
+            }
+            depth += 1;
+            current = self.nodes.get(&parent_id).and_then(|n| n.parent);
+        }
+        depth
+    }
+
+    /// Format a single screen-reader mirror line for `id` using the same
+    /// indentation, summary, and text-length cap as [`Self::screen_reader_mirror`].
+    ///
+    /// Returns `None` if `id` does not exist or has [`A11yRole::Presentation`].
+    #[must_use]
+    pub fn mirror_line_for_node(
+        &self,
+        id: u64,
+        depth: usize,
+        policy: ScreenReaderPolicy,
+    ) -> Option<String> {
+        let node = self.nodes.get(&id)?;
+        if node.role == A11yRole::Presentation {
+            return None;
+        }
+        let indent = "  ".repeat(depth.min(16));
+        let summary = node_summary(node, self.focused == Some(id), true, &[]);
+        let mut line = String::with_capacity(indent.len() + summary.len());
+        line.push_str(&indent);
+        line.push_str(&summary);
+        Some(limit_text(line, policy.max_text_chars))
+    }
+
     /// Extract bounded screen-reader announcements from the previous snapshot.
     pub fn screen_reader_announcements_since(
         &self,

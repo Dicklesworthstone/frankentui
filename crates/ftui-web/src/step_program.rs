@@ -50,6 +50,11 @@
 use core::time::Duration;
 use std::sync::Arc;
 
+pub use ftui_a11y::bridge::{
+    A11Y_BRIDGE_SCHEMA_VERSION, A11yAction, A11yActionOutcome, A11yActionRequest,
+    A11yBridgeChannel, A11yBridgeClientHandle, A11yBridgeConfig, A11yBridgeEndpoint,
+    A11yBridgeErrorCode, A11yBridgeHost, A11yBridgeLimits, A11yBridgeStats, A11yInboundMessage,
+};
 pub use ftui_a11y::preferences::AccessibilityPreferences;
 use ftui_a11y::tree::{
     A11yTree, A11yTreeBuilder, ScreenReaderAnnouncement, ScreenReaderAnnouncements,
@@ -152,6 +157,10 @@ pub struct StepProgram<M: Model, P: BackendPresenter<Error = WebBackendError> = 
     clipboard_requests: Vec<ftui_runtime::program::ClipboardRequest>,
     /// Opt-in, local accessibility channel. No builder is allocated when off.
     accessibility: Option<ScreenReaderPolicy>,
+    /// Optional local assistive-technology host-adapter bridge (`InProcess` on WASM).
+    a11y_bridge: Option<A11yBridgeHost>,
+    /// Tracks whether at least one accessibility snapshot has been published to the bridge.
+    a11y_bridge_published_initial: bool,
     /// Host accessibility preferences (reduced motion, high contrast, forced colors).
     a11y_preferences: AccessibilityPreferences,
     a11y_tree: A11yTree,
@@ -242,6 +251,8 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             pending_geometry_transition: None,
             clipboard_requests: Vec::new(),
             accessibility: None,
+            a11y_bridge: None,
+            a11y_bridge_published_initial: false,
             a11y_preferences: AccessibilityPreferences::none(),
             a11y_tree: A11yTree::empty(),
             a11y_order: Vec::new(),
@@ -364,6 +375,31 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
     pub fn with_accessibility(mut self, policy: ScreenReaderPolicy) -> Self {
         self.set_accessibility_policy(Some(policy));
         self
+    }
+
+    /// Attach a local assistive-technology host-adapter bridge
+    /// (`ftui-a11y-bridge-v1`, typically [`A11yBridgeEndpoint::InProcess`] in
+    /// browser/WASM hosts). Automatically enables accessibility collection with
+    /// [`ScreenReaderPolicy::default`] if currently unset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WebBackendError::Presenter`] if starting the bridge host fails.
+    pub fn with_a11y_bridge(mut self, config: A11yBridgeConfig) -> Result<Self, WebBackendError> {
+        let host = A11yBridgeHost::start(config)
+            .map_err(|err| WebBackendError::Presenter(err.to_string()))?;
+        if self.accessibility.is_none() {
+            self.accessibility = Some(ScreenReaderPolicy::default());
+        }
+        self.a11y_bridge = Some(host);
+        self.a11y_bridge_published_initial = false;
+        Ok(self)
+    }
+
+    /// Snapshot current assistive-technology bridge statistics, if attached.
+    #[must_use]
+    pub fn a11y_bridge_stats(&self) -> Option<A11yBridgeStats> {
+        self.a11y_bridge.as_ref().map(A11yBridgeHost::stats)
     }
 
     /// Configure host accessibility preferences (reduced motion, high contrast,
@@ -631,14 +667,18 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             }
         }
 
+        // 2b. Process inbound assistive-technology bridge messages (if attached).
+        let mut rendered = false;
+        if self.running && self.a11y_bridge.is_some() {
+            rendered |= self.process_a11y_bridge_inbound()?;
+        }
+
         // 3. Render if dirty (or if the active locale changed).
         self.check_locale_change();
-        let rendered = if self.running && self.dirty {
+        if self.running && self.dirty {
             self.render_frame()?;
-            true
-        } else {
-            false
-        };
+            rendered = true;
+        }
 
         if !self.running {
             // Queued resizes after quit were accepted but never processed.
@@ -753,6 +793,9 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             }
             if let Some(ref mut strategy) = self.tick_strategy {
                 strategy.shutdown();
+            }
+            if let Some(ref mut bridge) = self.a11y_bridge {
+                bridge.shutdown();
             }
             if let Err(err) = self.backend.presenter_mut().flush() {
                 shutdown_error.get_or_insert(err);
@@ -1049,6 +1092,23 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             self.a11y_order = a11y_order;
             self.a11y_announcements = batch.announcements;
             self.a11y_dropped = batch.dropped_count;
+            if let Some(bridge) = self.a11y_bridge.as_mut() {
+                let is_initial = !self.a11y_bridge_published_initial;
+                if is_initial || changed {
+                    let bridge_diff = if is_initial { None } else { Some(&diff) };
+                    bridge.publish_frame(
+                        rendered_frame_idx,
+                        &self.a11y_tree,
+                        &self.a11y_order,
+                        bridge_diff,
+                        policy,
+                        &self.a11y_announcements,
+                        self.a11y_dropped,
+                        self.a11y_preferences,
+                    );
+                    self.a11y_bridge_published_initial = true;
+                }
+            }
             if changed {
                 // The hook may mutate model state even when it returns None.
                 // Match native Program's one-follow-up-frame contract. An
@@ -1074,6 +1134,97 @@ impl<M: Model, P: BackendPresenter<Error = WebBackendError>> StepProgram<M, P> {
             return Err(err);
         }
         Ok(())
+    }
+
+    fn process_a11y_bridge_inbound(&mut self) -> Result<bool, WebBackendError> {
+        const MAX_BRIDGE_ACTIONS_PER_STEP: usize = 32;
+        let mut rendered_any = false;
+        for _ in 0..MAX_BRIDGE_ACTIONS_PER_STEP {
+            if !self.running {
+                break;
+            }
+            let Some(message) = self
+                .a11y_bridge
+                .as_mut()
+                .and_then(|bridge| bridge.drain_inbound(1).into_iter().next())
+            else {
+                break;
+            };
+            match message {
+                A11yInboundMessage::RequestSnapshot { request_id } => {
+                    if let Some(bridge) = self.a11y_bridge.as_mut() {
+                        bridge.send_current_snapshot_with_request_id(request_id);
+                    }
+                }
+                A11yInboundMessage::Action(request) => {
+                    let request_id = request.request_id;
+                    let target_id = request.target_id;
+                    let may_change_tree_topology =
+                        matches!(request.action, A11yAction::Activate | A11yAction::Dismiss);
+                    let target_state = self
+                        .a11y_tree
+                        .node(target_id)
+                        .map(|node| node.state.disabled);
+
+                    match target_state {
+                        None => {
+                            if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                bridge.send_action_error(
+                                    Some(request_id),
+                                    A11yBridgeErrorCode::UnknownTarget,
+                                    "target node does not exist in active accessibility tree",
+                                );
+                            }
+                        }
+                        Some(true) if !matches!(request.action, A11yAction::ScrollIntoView) => {
+                            if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                bridge.send_action_error(
+                                    Some(request_id),
+                                    A11yBridgeErrorCode::TargetDisabled,
+                                    "target node is disabled",
+                                );
+                            }
+                        }
+                        Some(_) => {
+                            let (outcome, cmd) = self.model.on_accessibility_action(request);
+                            let has_cmd = !matches!(cmd, Cmd::None);
+                            let mut applied_topology_change = false;
+                            match outcome {
+                                A11yActionOutcome::Applied => {
+                                    self.dirty = true;
+                                    applied_topology_change = may_change_tree_topology || has_cmd;
+                                    if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                        bridge.send_action_ack(request_id, target_id, true);
+                                    }
+                                }
+                                A11yActionOutcome::Ignored => {
+                                    if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                        bridge.send_action_ack(request_id, target_id, false);
+                                    }
+                                }
+                                A11yActionOutcome::Rejected { code, message } => {
+                                    if let Some(bridge) = self.a11y_bridge.as_mut() {
+                                        bridge.send_action_error(Some(request_id), code, &message);
+                                    }
+                                }
+                            }
+                            if let Err(err) = self.execute_cmd(cmd) {
+                                self.invoke_error_hook(&err.to_string(), false);
+                                return Err(err);
+                            }
+                            if self.running {
+                                self.check_screen_transition();
+                            }
+                            if applied_topology_change && self.running && self.dirty {
+                                self.render_frame()?;
+                                rendered_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(rendered_any)
     }
 
     fn emit_geometry_transition_markers(

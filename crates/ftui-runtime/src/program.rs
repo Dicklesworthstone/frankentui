@@ -5467,7 +5467,12 @@ impl BackendEventSource for HeadlessEventSource {
         Ok(())
     }
 
-    fn poll_event(&mut self, _timeout: Duration) -> Result<bool, io::Error> {
+    fn poll_event(&mut self, timeout: Duration) -> Result<bool, io::Error> {
+        if !timeout.is_zero() {
+            // Park briefly instead of spinning at 100% CPU when `Program::run()`
+            // drives a headless session with no terminal fd.
+            std::thread::sleep(timeout.min(Duration::from_millis(16)));
+        }
         Ok(false)
     }
 
@@ -5597,14 +5602,25 @@ impl<M: Model, P: BackendPresenter<Error = io::Error>> Program<M, HeadlessEventS
     /// background tasks (including `TimedOut`), draining stdio capture, or
     /// presenting the frame fails.
     pub fn step_headless_a11y_actions(&mut self, task_timeout: Duration) -> io::Result<()> {
+        const MAX_HEADLESS_A11Y_ROUNDS: usize = 32;
         if !self.running {
             return Ok(());
         }
-        self.process_a11y_bridge_inbound()?;
-        self.drain_headless_tasks(task_timeout)?;
-        self.drain_stdio_capture()?;
-        if self.running && self.dirty {
-            self.render_frame()?;
+        for round in 0..MAX_HEADLESS_A11Y_ROUNDS {
+            self.process_a11y_bridge_inbound()?;
+            self.drain_headless_tasks(task_timeout)?;
+            self.drain_stdio_capture()?;
+            if self.running && self.dirty {
+                self.render_frame()?;
+            }
+            let more_pending = self.running
+                && self
+                    .a11y_bridge
+                    .as_ref()
+                    .is_some_and(ftui_a11y::bridge::A11yBridgeHost::has_pending_inbound);
+            if !more_pending || round + 1 == MAX_HEADLESS_A11Y_ROUNDS {
+                break;
+            }
         }
         Ok(())
     }
@@ -9035,26 +9051,39 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
 
     /// Drain and dispatch up to a bounded batch of validated inbound messages
     /// from the local assistive-technology host-adapter bridge.
+    ///
+    /// Drains one message at a time so that if a topology-changing action
+    /// (`Activate` / `Dismiss`) or command mutates model state, we break and let
+    /// the next render refresh `self.a11y_tree` before validating subsequent
+    /// queued actions against the active tree.
     fn process_a11y_bridge_inbound(&mut self) -> io::Result<()> {
         const MAX_BRIDGE_ACTIONS_PER_TICK: usize = 32;
-        let messages = match self.a11y_bridge.as_mut() {
-            Some(bridge) => bridge.drain_inbound(MAX_BRIDGE_ACTIONS_PER_TICK),
-            None => return Ok(()),
-        };
-        for message in messages {
+        if self.a11y_bridge.is_none() {
+            return Ok(());
+        }
+        for _ in 0..MAX_BRIDGE_ACTIONS_PER_TICK {
             if !self.running {
                 break;
             }
+            let Some(message) = self
+                .a11y_bridge
+                .as_mut()
+                .and_then(|bridge| bridge.drain_inbound(1).into_iter().next())
+            else {
+                break;
+            };
             match message {
-                A11yInboundMessage::RequestSnapshot { .. } => {
+                A11yInboundMessage::RequestSnapshot { request_id } => {
                     if let Some(bridge) = self.a11y_bridge.as_mut() {
-                        bridge.send_current_snapshot();
+                        bridge.send_current_snapshot_with_request_id(request_id);
                     }
                 }
                 A11yInboundMessage::Action(request) => {
                     let request_id = request.request_id;
                     let target_id = request.target_id;
                     let action_kind = request.action.kind_name();
+                    let may_change_tree_topology =
+                        matches!(request.action, A11yAction::Activate | A11yAction::Dismiss);
                     let target_state = self
                         .a11y_tree
                         .as_ref()
@@ -9105,9 +9134,12 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                                 .entered();
                                 self.model.on_accessibility_action(request)
                             };
+                            let has_cmd = !matches!(cmd, Cmd::None);
+                            let mut applied_topology_change = false;
                             match outcome {
                                 A11yActionOutcome::Applied => {
                                     self.mark_dirty();
+                                    applied_topology_change = may_change_tree_topology || has_cmd;
                                     if let Some(bridge) = self.a11y_bridge.as_mut() {
                                         bridge.send_action_ack(request_id, target_id, true);
                                     }
@@ -9150,6 +9182,12 @@ impl<M: Model, E: BackendEventSource<Error = io::Error>, P: BackendPresenter<Err
                             self.execute_cmd(cmd)?;
                             if self.running {
                                 self.reconcile_subscriptions();
+                            }
+                            if applied_topology_change {
+                                // Yield back to the render loop so the next
+                                // frame refreshes `self.a11y_tree` before any
+                                // subsequent queued action is validated.
+                                break;
                             }
                         }
                     }

@@ -514,3 +514,187 @@ fn unread_frames_replace_the_batch_instead_of_growing_a_speech_queue() {
     assert_eq!(batch.dropped_count, 0);
     assert_empty_drain(&mut runner);
 }
+
+#[test]
+fn step_program_in_process_a11y_bridge_actions_resync_and_shutdown() {
+    use ftui_a11y::bridge::{
+        A11Y_BRIDGE_SCHEMA_VERSION, A11yAction, A11yActionOutcome, A11yActionRequest,
+        A11yBridgeChannel, A11yBridgeConfig, A11yBridgeLimits,
+    };
+    use ftui_a11y::node::{A11yNodeInfo, A11yRole, A11yState, LiveRegion};
+    use ftui_core::geometry::Rect;
+
+    const BTN_ID: u64 = 10;
+    const INPUT_ID: u64 = 11;
+    const DISABLED_ID: u64 = 12;
+    const SECRET: &str = "WASM-BRIDGE-CANARY-9911";
+
+    struct BridgeWebModel {
+        focused: u64,
+        value: String,
+        activated: u32,
+        status: String,
+    }
+
+    impl Model for BridgeWebModel {
+        type Message = Event;
+
+        fn update(&mut self, _msg: Event) -> Cmd<Event> {
+            Cmd::none()
+        }
+
+        fn view(&self, frame: &mut Frame) {
+            let root = Rect::new(0, 0, frame.width(), frame.height());
+            frame.push_a11y(
+                A11yNodeInfo::new(1, A11yRole::Group, root)
+                    .with_name("WebApp")
+                    .with_children(vec![BTN_ID, INPUT_ID, DISABLED_ID]),
+            );
+            frame.push_a11y(
+                A11yNodeInfo::new(BTN_ID, A11yRole::Button, Rect::new(0, 0, 12, 1))
+                    .with_name("Submit")
+                    .with_parent(1)
+                    .with_live_region(LiveRegion::Polite)
+                    .with_description(self.status.clone())
+                    .with_state(A11yState {
+                        focused: self.focused == BTN_ID,
+                        ..A11yState::default()
+                    }),
+            );
+            frame.push_a11y(
+                A11yNodeInfo::new(INPUT_ID, A11yRole::TextInput, Rect::new(0, 1, 20, 1))
+                    .with_name("Secret Field")
+                    .with_parent(1)
+                    .with_state(A11yState {
+                        focused: self.focused == INPUT_ID,
+                        value_text: Some(self.value.clone()),
+                        ..A11yState::default()
+                    }),
+            );
+            frame.push_a11y(
+                A11yNodeInfo::new(DISABLED_ID, A11yRole::Button, Rect::new(0, 2, 12, 1))
+                    .with_name("Disabled")
+                    .with_parent(1)
+                    .with_state(A11yState {
+                        disabled: true,
+                        ..A11yState::default()
+                    }),
+            );
+            frame.set_a11y_root(1);
+            frame.set_a11y_focused(Some(self.focused));
+        }
+
+        fn on_accessibility_action(
+            &mut self,
+            request: A11yActionRequest,
+        ) -> (A11yActionOutcome, Cmd<Event>) {
+            match (request.target_id, request.action) {
+                (BTN_ID, A11yAction::Activate) => {
+                    self.activated += 1;
+                    self.status = format!("Submitted #{}", self.activated);
+                    (A11yActionOutcome::Applied, Cmd::none())
+                }
+                (INPUT_ID, A11yAction::Focus) => {
+                    self.focused = INPUT_ID;
+                    (A11yActionOutcome::Applied, Cmd::none())
+                }
+                (INPUT_ID, A11yAction::SetValue { value }) => {
+                    self.value = value;
+                    (A11yActionOutcome::Applied, Cmd::none())
+                }
+                _ => (A11yActionOutcome::Ignored, Cmd::none()),
+            }
+        }
+    }
+
+    let (chan, client) = A11yBridgeChannel::pair(A11yBridgeLimits::default());
+    let mut runner = StepProgram::new(
+        BridgeWebModel {
+            focused: BTN_ID,
+            value: SECRET.to_owned(),
+            activated: 0,
+            status: "Idle".to_owned(),
+        },
+        40,
+        6,
+    )
+    .with_a11y_bridge(A11yBridgeConfig::in_process("wasm-test", chan))
+    .expect("attach in-process a11y bridge");
+
+    runner.init().expect("init");
+    let init_lines = client.drain_lines();
+    assert!(init_lines.iter().any(|l| l.contains(r#""kind":"hello""#)));
+    assert!(
+        init_lines
+            .iter()
+            .any(|l| l.contains(r#""kind":"tree_snapshot""#) && l.contains(SECRET)),
+        "initial bridge snapshot must deliver secret field over local AT channel: {init_lines:?}"
+    );
+    // Secret must never leak into web presenter logs.
+    assert!(
+        runner
+            .take_outputs()
+            .logs
+            .iter()
+            .all(|l| !l.contains(SECRET))
+    );
+
+    // Send focus + set_value + activate + disabled target + correlated request_snapshot.
+    client.send_raw_line(&format!(
+        r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":1,"target_id":{INPUT_ID},"action":"focus"}}"#
+    ));
+    client.send_raw_line(&format!(
+        r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":2,"target_id":{INPUT_ID},"action":"set_value","value":"updated-wasm"}}"#
+    ));
+    client.send_raw_line(&format!(
+        r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":3,"target_id":{BTN_ID},"action":"activate"}}"#
+    ));
+    client.send_raw_line(&format!(
+        r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":4,"target_id":{DISABLED_ID},"action":"activate"}}"#
+    ));
+    client.send_raw_line(&format!(
+        r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"request_snapshot","request_id":5}}"#
+    ));
+
+    let step = runner.step().expect("step");
+    assert!(step.rendered);
+    let step_lines = client.drain_lines();
+    assert!(
+        step_lines
+            .iter()
+            .any(|l| l.contains(r#""request_id":"1""#) && l.contains(r#""status":"applied""#))
+    );
+    assert!(
+        step_lines
+            .iter()
+            .any(|l| l.contains(r#""request_id":"2""#) && l.contains(r#""status":"applied""#))
+    );
+    assert!(
+        step_lines
+            .iter()
+            .any(|l| l.contains(r#""request_id":"3""#) && l.contains(r#""status":"applied""#))
+    );
+    assert!(
+        step_lines
+            .iter()
+            .any(|l| l.contains(r#""request_id":"4""#) && l.contains(r#""code":"target_disabled""#))
+    );
+    assert!(
+        step_lines
+            .iter()
+            .any(|l| l.contains(r#""kind":"tree_snapshot""#) && l.contains(r#""request_id":"5""#))
+    );
+    assert_eq!(runner.model().value, "updated-wasm");
+    assert_eq!(runner.model().activated, 1);
+
+    // Reconnect resync + clean shutdown packet.
+    client.disconnect();
+    client.connect();
+    let resync = client.drain_lines();
+    assert!(resync[0].contains(r#""kind":"hello""#));
+    assert!(resync[1].contains(r#""kind":"tree_snapshot""#) && resync[1].contains("updated-wasm"));
+
+    runner.shutdown().expect("shutdown");
+    let end_lines = client.drain_lines();
+    assert!(end_lines.iter().any(|l| l.contains(r#""kind":"shutdown""#)));
+}

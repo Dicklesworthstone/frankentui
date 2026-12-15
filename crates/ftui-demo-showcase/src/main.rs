@@ -195,10 +195,19 @@ fn main() -> ExitCode {
     let config = if let Some(socket_path) = opts.a11y_bridge_socket.as_deref() {
         #[cfg(unix)]
         {
-            config.with_a11y_bridge(ftui_runtime::A11yBridgeConfig::unix_socket(
-                "ftui-demo-showcase",
-                socket_path,
-            ))
+            // Dashboard + tab bar + status bar exceed the default 128-node mirror
+            // budget; raise the live showcase bridge policy to 512 nodes so status-bar
+            // controls (`Toggle Help`, `Toggle Command Palette`, `Toggle Accessibility Panel`)
+            // are always visible in `tree_snapshot`.
+            config
+                .with_accessibility(ftui_runtime::ScreenReaderPolicy {
+                    max_mirror_nodes: 512,
+                    ..ftui_runtime::ScreenReaderPolicy::default()
+                })
+                .with_a11y_bridge(ftui_runtime::A11yBridgeConfig::unix_socket(
+                    "ftui-demo-showcase",
+                    socket_path,
+                ))
         }
         #[cfg(not(unix))]
         {

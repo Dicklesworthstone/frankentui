@@ -1311,6 +1311,13 @@ pub fn render_status_bar_with_stylesheet(
             "Toggle Accessibility Panel",
             state.a11y_high_contrast || state.a11y_reduced_motion || state.a11y_large_text,
         );
+    } else if !area.is_empty() {
+        // Always expose "Toggle Accessibility Panel" in the semantic toolbar
+        // tree even when HC/RM/LT badges are currently off so assistive-technology
+        // users do not face a catch-22 discovering the accessibility panel.
+        let fallback_x = a11y_hit_x.min(area.right().saturating_sub(1));
+        let fallback_rect = Rect::new(fallback_x, area.y, 1, 1);
+        push_btn(5, fallback_rect, "Toggle Accessibility Panel", false);
     }
 
     if !area.is_empty() {

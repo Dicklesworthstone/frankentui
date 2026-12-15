@@ -147,7 +147,7 @@ is stable. It is intentionally non-blocking for current Unix + web delivery.
 ## Cross-References
 
 - [ADR-004 (Windows v1 scope)](adr/ADR-004-windows-v1-scope.md) — ACCEPTED (2026-10-19)
-- [Terminal compatibility matrix](terminal-compatibility.md) (`bd-1un`)
+- [Terminal compatibility matrix](compat-matrix.md) (`bd-1un`)
 - Capability detection: `crates/ftui-core/src/terminal_capabilities.rs`
 
 ## Validation Checklist

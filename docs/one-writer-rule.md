@@ -259,4 +259,4 @@ If you see corrupted output:
 
 - [ADR-005: One-Writer Rule Enforcement](adr/ADR-005-one-writer-rule.md) - Architectural decision
 - [ADR-006: Untrusted Output Policy](adr/ADR-006-untrusted-output-policy.md) - Sanitization details
-- [Inline Mode Guide](inline-mode.md) - How inline mode works
+- [ADR-001: Inline Mode Architecture](adr/ADR-001-inline-mode.md) - How inline mode works

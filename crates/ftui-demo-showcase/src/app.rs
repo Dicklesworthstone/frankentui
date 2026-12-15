@@ -5166,6 +5166,33 @@ impl Model for AppModel {
 
         match request.action {
             A11yAction::Dismiss => {
+                // Honor explicit target_id first so dismissing a specific
+                // status-bar overlay closes that exact overlay via `AppMsg::Toggle*`
+                // (recording action-timeline entries consistently).
+                match resolve_a11y_target(request.target_id) {
+                    Some(ChromeA11yTarget::TogglePalette) if self.command_palette.is_visible() => {
+                        self.command_palette.close();
+                        return (A11yActionOutcome::Applied, Cmd::none());
+                    }
+                    Some(ChromeA11yTarget::TogglePerfHud) if self.perf_hud_visible => {
+                        let cmd = self.update(AppMsg::TogglePerfHud);
+                        return (A11yActionOutcome::Applied, cmd);
+                    }
+                    Some(ChromeA11yTarget::ToggleDebug) if self.debug_visible => {
+                        let cmd = self.update(AppMsg::ToggleDebug);
+                        return (A11yActionOutcome::Applied, cmd);
+                    }
+                    Some(ChromeA11yTarget::ToggleHelp) if self.help_visible => {
+                        let cmd = self.update(AppMsg::ToggleHelp);
+                        return (A11yActionOutcome::Applied, cmd);
+                    }
+                    Some(ChromeA11yTarget::ToggleA11yPanel) if self.a11y_panel_visible => {
+                        let cmd = self.update(AppMsg::ToggleA11yPanel);
+                        return (A11yActionOutcome::Applied, cmd);
+                    }
+                    _ => {}
+                }
+                // Fallback: dismiss the topmost open overlay.
                 if self.command_palette.is_visible() {
                     self.command_palette.close();
                     return (A11yActionOutcome::Applied, Cmd::none());
@@ -5175,16 +5202,16 @@ impl Model for AppModel {
                     return (A11yActionOutcome::Applied, Cmd::none());
                 }
                 if self.perf_hud_visible {
-                    self.perf_hud_visible = false;
-                    return (A11yActionOutcome::Applied, Cmd::none());
+                    let cmd = self.update(AppMsg::TogglePerfHud);
+                    return (A11yActionOutcome::Applied, cmd);
                 }
                 if self.debug_visible {
-                    self.debug_visible = false;
-                    return (A11yActionOutcome::Applied, Cmd::none());
+                    let cmd = self.update(AppMsg::ToggleDebug);
+                    return (A11yActionOutcome::Applied, cmd);
                 }
                 if self.help_visible {
-                    self.help_visible = false;
-                    return (A11yActionOutcome::Applied, Cmd::none());
+                    let cmd = self.update(AppMsg::ToggleHelp);
+                    return (A11yActionOutcome::Applied, cmd);
                 }
                 if self.a11y_panel_visible {
                     let cmd = self.update(AppMsg::ToggleA11yPanel);
@@ -5220,33 +5247,55 @@ impl Model for AppModel {
                             (A11yActionOutcome::Ignored, Cmd::none())
                         }
                     }
-                    Some(ChromeA11yTarget::ToggleHelp) if is_activate => {
-                        let cmd = self.update(AppMsg::ToggleHelp);
-                        (A11yActionOutcome::Applied, cmd)
-                    }
-                    Some(ChromeA11yTarget::TogglePalette) if is_activate => {
-                        if self.command_palette.is_visible() {
-                            self.command_palette.close();
+                    Some(ChromeA11yTarget::ToggleHelp) => {
+                        if is_activate {
+                            let cmd = self.update(AppMsg::ToggleHelp);
+                            (A11yActionOutcome::Applied, cmd)
                         } else {
-                            self.command_palette.open();
+                            (A11yActionOutcome::Applied, Cmd::none())
+                        }
+                    }
+                    Some(ChromeA11yTarget::TogglePalette) => {
+                        if is_activate {
+                            if self.command_palette.is_visible() {
+                                self.command_palette.close();
+                            } else {
+                                self.command_palette.open();
+                            }
                         }
                         (A11yActionOutcome::Applied, Cmd::none())
                     }
-                    Some(ChromeA11yTarget::TogglePerfHud) if is_activate => {
-                        let cmd = self.update(AppMsg::TogglePerfHud);
-                        (A11yActionOutcome::Applied, cmd)
+                    Some(ChromeA11yTarget::TogglePerfHud) => {
+                        if is_activate {
+                            let cmd = self.update(AppMsg::TogglePerfHud);
+                            (A11yActionOutcome::Applied, cmd)
+                        } else {
+                            (A11yActionOutcome::Applied, Cmd::none())
+                        }
                     }
-                    Some(ChromeA11yTarget::ToggleDebug) if is_activate => {
-                        let cmd = self.update(AppMsg::ToggleDebug);
-                        (A11yActionOutcome::Applied, cmd)
+                    Some(ChromeA11yTarget::ToggleDebug) => {
+                        if is_activate {
+                            let cmd = self.update(AppMsg::ToggleDebug);
+                            (A11yActionOutcome::Applied, cmd)
+                        } else {
+                            (A11yActionOutcome::Applied, Cmd::none())
+                        }
                     }
-                    Some(ChromeA11yTarget::ToggleMouseCapture) if is_activate => {
-                        let cmd = self.update(AppMsg::ToggleMouseCapture);
-                        (A11yActionOutcome::Applied, cmd)
+                    Some(ChromeA11yTarget::ToggleMouseCapture) => {
+                        if is_activate {
+                            let cmd = self.update(AppMsg::ToggleMouseCapture);
+                            (A11yActionOutcome::Applied, cmd)
+                        } else {
+                            (A11yActionOutcome::Applied, Cmd::none())
+                        }
                     }
-                    Some(ChromeA11yTarget::ToggleA11yPanel) if is_activate => {
-                        let cmd = self.update(AppMsg::ToggleA11yPanel);
-                        (A11yActionOutcome::Applied, cmd)
+                    Some(ChromeA11yTarget::ToggleA11yPanel) => {
+                        if is_activate {
+                            let cmd = self.update(AppMsg::ToggleA11yPanel);
+                            (A11yActionOutcome::Applied, cmd)
+                        } else {
+                            (A11yActionOutcome::Applied, Cmd::none())
+                        }
                     }
                     _ => (A11yActionOutcome::Ignored, Cmd::none()),
                 }
@@ -12833,8 +12882,39 @@ mod tests {
             .and_then(|n| n["id"].as_str())
             .expect("Toggle Command Palette node in showcase tree")
             .to_owned();
+        let a11y_btn_id = nodes
+            .iter()
+            .find(|n| n["name"] == "Toggle Accessibility Panel")
+            .and_then(|n| n["id"].as_str())
+            .expect("Toggle Accessibility Panel node must always be present even with HC/RM/LT off")
+            .to_owned();
 
-        // 1. Activate Help toggle over the bridge -> opens help overlay; dismiss closes it.
+        // 0. Focus on a status-bar button returns `applied` (not `ignored`),
+        //    and activating Toggle Accessibility Panel opens and dismisses the panel.
+        client.send_raw_line(&format!(
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":10,"target_id":"{a11y_btn_id}","action":"focus"}}"#
+        ));
+        program
+            .step_headless_a11y_actions(Duration::from_millis(50))
+            .expect("focus a11y button");
+        let focus_lines = client.drain_lines();
+        assert!(
+            focus_lines
+                .iter()
+                .any(|l| l.contains(r#""request_id":"10""#) && l.contains(r#""status":"applied""#)),
+            "focus on status button must be applied: {focus_lines:?}"
+        );
+
+        client.send_raw_line(&format!(
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":11,"target_id":"{a11y_btn_id}","action":"activate"}}"#
+        ));
+        program
+            .step_headless_a11y_actions(Duration::from_millis(50))
+            .expect("activate a11y panel button");
+        assert!(program.model().a11y_panel_visible);
+
+        // Open Help while A11y panel is open, then explicitly Dismiss Help by target_id
+        // -> must close Help ONLY while keeping A11y panel open!
         client.send_raw_line(&format!(
             r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":1,"target_id":"{help_btn_id}","action":"activate"}}"#
         ));
@@ -12848,8 +12928,20 @@ mod tests {
         ));
         program
             .step_headless_a11y_actions(Duration::from_millis(50))
-            .expect("dismiss help overlay");
+            .expect("dismiss help overlay by target");
         assert!(!program.model().help_visible);
+        assert!(
+            program.model().a11y_panel_visible,
+            "targeted Dismiss(help) must leave A11y panel open"
+        );
+
+        client.send_raw_line(&format!(
+            r#"{{"schema_version":"{A11Y_BRIDGE_SCHEMA_VERSION}","kind":"action","request_id":12,"target_id":"{a11y_btn_id}","action":"dismiss"}}"#
+        ));
+        program
+            .step_headless_a11y_actions(Duration::from_millis(50))
+            .expect("dismiss a11y panel");
+        assert!(!program.model().a11y_panel_visible);
 
         // 2. Activate Command Palette button -> opens palette; dismiss closes it.
         client.send_raw_line(&format!(

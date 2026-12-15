@@ -23,5 +23,8 @@ workspace = true
 ftui-core = { path = "../ftui-core", version = "0.11.1" }
 ahash = "0.8"
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["fs", "poll", "socket", "user"] }
+
 [dev-dependencies]
 proptest = "1.7.0"
