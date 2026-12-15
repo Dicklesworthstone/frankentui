@@ -70,6 +70,8 @@ state-persistence = [
 event-trace = ["runtime", "ftui-runtime/event-trace"]
 # OpenTelemetry OTLP telemetry export across the runtime loop.
 telemetry = ["runtime", "ftui-runtime/telemetry"]
+# TOML/JSON external policy loading (conformal/PID/e-process/BOCPD/VOI) via ftui-runtime.
+policy-config = ["runtime", "ftui-runtime/policy-config"]
 # Asupersync-backed blocking task executor behind runtime Cmd::task APIs.
 asupersync-executor = ["runtime", "ftui-runtime/asupersync-executor"]
 # Structured tracing spans across core, render, widgets, and runtime.

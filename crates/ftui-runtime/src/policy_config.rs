@@ -255,12 +255,12 @@ impl PolicyConfig {
             self.bocpd.burst_threshold,
         );
         let _ = validate_finite_f64(&mut errors, "bocpd.burst_prior", self.bocpd.burst_prior);
-        let _ = validate_finite_f64(
+        let bocpd_min_obs_finite = validate_finite_f64(
             &mut errors,
             "bocpd.min_observation_ms",
             self.bocpd.min_observation_ms,
         );
-        let _ = validate_finite_f64(
+        let bocpd_max_obs_finite = validate_finite_f64(
             &mut errors,
             "bocpd.max_observation_ms",
             self.bocpd.max_observation_ms,
@@ -275,7 +275,7 @@ impl PolicyConfig {
             "eprocess_throttle.mu_0",
             self.eprocess_throttle.mu_0,
         );
-        let _ = validate_finite_f64(
+        let eprocess_throttle_initial_lambda_finite = validate_finite_f64(
             &mut errors,
             "eprocess_throttle.initial_lambda",
             self.eprocess_throttle.initial_lambda,
@@ -286,8 +286,10 @@ impl PolicyConfig {
             self.eprocess_throttle.grapa_eta,
         );
         let voi_alpha_finite = validate_finite_f64(&mut errors, "voi.alpha", self.voi.alpha);
-        let _ = validate_finite_f64(&mut errors, "voi.prior_alpha", self.voi.prior_alpha);
-        let _ = validate_finite_f64(&mut errors, "voi.prior_beta", self.voi.prior_beta);
+        let voi_prior_alpha_finite =
+            validate_finite_f64(&mut errors, "voi.prior_alpha", self.voi.prior_alpha);
+        let voi_prior_beta_finite =
+            validate_finite_f64(&mut errors, "voi.prior_beta", self.voi.prior_beta);
         let _ = validate_finite_f64(&mut errors, "voi.mu_0", self.voi.mu_0);
         let _ = validate_finite_f64(&mut errors, "voi.lambda", self.voi.lambda);
         let _ = validate_finite_f64(&mut errors, "voi.value_scale", self.voi.value_scale);
@@ -318,12 +320,26 @@ impl PolicyConfig {
             errors.push("conformal.window_size must be > 0".into());
         }
 
-        // Frame guard budget must be positive
-        if frame_guard_fallback_budget_finite && self.frame_guard.fallback_budget_us <= 0.0 {
+        // Frame guard budget must be positive and bounded (<= 60s) to avoid
+        // silently saturating Duration::from_micros(u64::MAX) in BudgetControllerConfig.
+        const MAX_FALLBACK_BUDGET_US: f64 = 60_000_000.0;
+        if frame_guard_fallback_budget_finite
+            && (self.frame_guard.fallback_budget_us <= 0.0
+                || self.frame_guard.fallback_budget_us > MAX_FALLBACK_BUDGET_US)
+        {
             errors.push(format!(
-                "frame_guard.fallback_budget_us must be > 0, got {}",
+                "frame_guard.fallback_budget_us must be in (0, {MAX_FALLBACK_BUDGET_US}], got {}",
                 self.frame_guard.fallback_budget_us
             ));
+        }
+        if self.frame_guard.time_series_window == 0 {
+            errors.push("frame_guard.time_series_window must be > 0".into());
+        }
+        if self.frame_guard.nonconformity_window == 0 {
+            errors.push("frame_guard.nonconformity_window must be > 0".into());
+        }
+        if self.cascade.recovery_threshold == 0 {
+            errors.push("cascade.recovery_threshold must be > 0".into());
         }
 
         // PID gains: kp, ki, kd must be non-negative; integral_max must be positive
@@ -343,10 +359,18 @@ impl PolicyConfig {
             ));
         }
 
-        // E-process budget invariants consumed by BudgetController
-        if eprocess_budget_lambda_finite && self.eprocess_budget.lambda <= 0.0 {
+        // E-process budget invariants consumed by BudgetController.
+        // Reject lambda outside the active GRAPA [lambda_min, lambda_max] range so
+        // frame 1 never silently clamps a validated user policy.
+        let eprocess_defaults = EProcessConfig::default();
+        if eprocess_budget_lambda_finite
+            && (self.eprocess_budget.lambda < eprocess_defaults.lambda_min
+                || self.eprocess_budget.lambda > eprocess_defaults.lambda_max)
+        {
             errors.push(format!(
-                "eprocess_budget.lambda must be > 0, got {}",
+                "eprocess_budget.lambda must be in [{}, {}], got {}",
+                eprocess_defaults.lambda_min,
+                eprocess_defaults.lambda_max,
                 self.eprocess_budget.lambda
             ));
         }
@@ -403,8 +427,29 @@ impl PolicyConfig {
         if self.bocpd.max_run_length == 0 {
             errors.push("bocpd.max_run_length must be > 0".into());
         }
+        if bocpd_min_obs_finite && self.bocpd.min_observation_ms <= 0.0 {
+            errors.push(format!(
+                "bocpd.min_observation_ms must be > 0, got {}",
+                self.bocpd.min_observation_ms
+            ));
+        }
+        if bocpd_max_obs_finite && self.bocpd.max_observation_ms <= 0.0 {
+            errors.push(format!(
+                "bocpd.max_observation_ms must be > 0, got {}",
+                self.bocpd.max_observation_ms
+            ));
+        }
+        if bocpd_min_obs_finite
+            && bocpd_max_obs_finite
+            && self.bocpd.min_observation_ms > self.bocpd.max_observation_ms
+        {
+            errors.push(format!(
+                "bocpd.min_observation_ms ({}) must be <= bocpd.max_observation_ms ({})",
+                self.bocpd.min_observation_ms, self.bocpd.max_observation_ms
+            ));
+        }
 
-        // E-process throttle alpha in (0, 1)
+        // E-process throttle alpha in (0, 1) and positive initial_lambda
         if eprocess_throttle_alpha_finite
             && (self.eprocess_throttle.alpha <= 0.0 || self.eprocess_throttle.alpha >= 1.0)
         {
@@ -413,12 +458,30 @@ impl PolicyConfig {
                 self.eprocess_throttle.alpha
             ));
         }
+        if eprocess_throttle_initial_lambda_finite && self.eprocess_throttle.initial_lambda <= 0.0 {
+            errors.push(format!(
+                "eprocess_throttle.initial_lambda must be > 0, got {}",
+                self.eprocess_throttle.initial_lambda
+            ));
+        }
 
-        // VOI alpha in (0, 1)
+        // VOI alpha in (0, 1) and positive Beta priors
         if voi_alpha_finite && (self.voi.alpha <= 0.0 || self.voi.alpha >= 1.0) {
             errors.push(format!(
                 "voi.alpha must be in (0, 1), got {}",
                 self.voi.alpha
+            ));
+        }
+        if voi_prior_alpha_finite && self.voi.prior_alpha <= 0.0 {
+            errors.push(format!(
+                "voi.prior_alpha must be > 0, got {}",
+                self.voi.prior_alpha
+            ));
+        }
+        if voi_prior_beta_finite && self.voi.prior_beta <= 0.0 {
+            errors.push(format!(
+                "voi.prior_beta must be > 0, got {}",
+                self.voi.prior_beta
             ));
         }
 
@@ -1591,6 +1654,64 @@ mod tests {
 
         let policy = PolicyConfig::discover_in_dir(dir.path()).expect("discover JSON policy");
         assert_eq!(policy.cascade.recovery_threshold, 17);
+    }
+
+    #[test]
+    fn validate_rejects_boundary_saturation_clamp_and_zero_windows() {
+        let mut policy = PolicyConfig::default();
+        policy.frame_guard.fallback_budget_us = 1e300;
+        policy.frame_guard.time_series_window = 0;
+        policy.frame_guard.nonconformity_window = 0;
+        policy.cascade.recovery_threshold = 0;
+        policy.eprocess_budget.lambda = 5.0;
+        policy.bocpd.min_observation_ms = 500.0;
+        policy.bocpd.max_observation_ms = 100.0;
+        policy.eprocess_throttle.initial_lambda = 0.0;
+        policy.voi.prior_alpha = 0.0;
+        policy.voi.prior_beta = -1.0;
+
+        let errors = policy.validate();
+        for expected in [
+            "frame_guard.fallback_budget_us",
+            "frame_guard.time_series_window",
+            "frame_guard.nonconformity_window",
+            "cascade.recovery_threshold",
+            "eprocess_budget.lambda",
+            "bocpd.min_observation_ms",
+            "eprocess_throttle.initial_lambda",
+            "voi.prior_alpha",
+            "voi.prior_beta",
+        ] {
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "missing expected validation error for {expected}: {errors:?}"
+            );
+        }
+
+        // Also reject lambda below GRAPA lambda_min (0.05) so frame 1 never silently clamps.
+        let mut low_lambda = PolicyConfig::default();
+        low_lambda.eprocess_budget.lambda = 0.01;
+        let low_errors = low_lambda.validate();
+        assert!(
+            low_errors
+                .iter()
+                .any(|e| e.contains("eprocess_budget.lambda")),
+            "expected lambda below lambda_min to fail validation: {low_errors:?}"
+        );
+    }
+
+    #[test]
+    fn validated_policy_roundtrips_budget_controller_without_clamping() {
+        let mut policy = PolicyConfig::default();
+        policy.frame_guard.fallback_budget_us = 12_500.0;
+        policy.eprocess_budget.lambda = 1.25;
+        assert!(policy.validate().is_empty(), "valid policy must pass");
+
+        let cfg = policy.to_budget_controller_config();
+        assert_eq!(cfg.target, Duration::from_micros(12_500));
+        assert!((cfg.eprocess.lambda - 1.25).abs() < f64::EPSILON);
+        assert!(cfg.eprocess.lambda >= cfg.eprocess.lambda_min);
+        assert!(cfg.eprocess.lambda <= cfg.eprocess.lambda_max);
     }
 
     #[cfg(feature = "policy-config")]

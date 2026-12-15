@@ -29,20 +29,20 @@ pub const BARRIER_N_TERMS: usize = 15;
 /// Index k corresponds to monomial x1^i * x2^j where
 /// (i, j) are enumerated as i=0..=degree, j=0..=(degree-i).
 pub const BARRIER_COEFFS: [f64; 15] = [
-    0.0,  // x1^0 * x2^0
-    0.0,  // x1^0 * x2^1
+    0.0,   // x1^0 * x2^0
+    0.0,   // x1^0 * x2^1
     -0.5,  // x1^0 * x2^2
-    0.0,  // x1^0 * x2^3
+    0.0,   // x1^0 * x2^3
     -0.1,  // x1^0 * x2^4
-    1.0,  // x1^1 * x2^0
-    0.0,  // x1^1 * x2^1
+    1.0,   // x1^1 * x2^0
+    0.0,   // x1^1 * x2^1
     -0.3,  // x1^1 * x2^2
-    0.0,  // x1^1 * x2^3
-    0.1,  // x1^2 * x2^0
-    0.0,  // x1^2 * x2^1
-    -0.15,  // x1^2 * x2^2
+    0.0,   // x1^1 * x2^3
+    0.1,   // x1^2 * x2^0
+    0.0,   // x1^2 * x2^1
+    -0.15, // x1^2 * x2^2
     0.05,  // x1^3 * x2^0
-    0.0,  // x1^3 * x2^1
+    0.0,   // x1^3 * x2^1
     0.02,  // x1^4 * x2^0
 ];
 
@@ -53,4 +53,3 @@ pub const BARRIER_COEFFS: [f64; 15] = [
 /// count only — the points themselves are not recorded here, so the check
 /// cannot be repeated from this constant.
 pub const BARRIER_VERIFICATION_POINTS: usize = 8;
-
