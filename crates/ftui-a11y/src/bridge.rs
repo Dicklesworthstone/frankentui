@@ -2855,13 +2855,19 @@ mod tests {
         client.disconnect();
         client.connect();
 
+        let polite_diff = A11yTreeDiff {
+            added: vec![1],
+            removed: Vec::new(),
+            changed: Vec::new(),
+            focus_changed: None,
+        };
         // Flood 100 polite frames -> none may evict hello or tree_snapshot!
         for frame_idx in 1..=100 {
             host.publish_frame(
                 frame_idx,
                 &tree,
                 &[1],
-                Some(&A11yTreeDiff::default()),
+                Some(&polite_diff),
                 ScreenReaderPolicy::default(),
                 &[],
                 0,

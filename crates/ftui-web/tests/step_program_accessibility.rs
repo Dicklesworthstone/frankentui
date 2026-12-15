@@ -580,7 +580,6 @@ fn step_program_in_process_a11y_bridge_actions_resync_and_shutdown() {
                         ..A11yState::default()
                     }),
             );
-            frame.set_a11y_root(1);
             frame.set_a11y_focused(Some(self.focused));
         }
 
