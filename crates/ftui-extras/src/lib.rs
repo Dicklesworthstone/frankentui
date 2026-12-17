@@ -71,6 +71,11 @@ pub mod clipboard;
 #[cfg(feature = "diagram")]
 pub mod diagram;
 
+/// Canonical shared `frankenmermaid` bounded display-list consumer for embedded
+/// and standalone terminal Mermaid diagrams (UCR-27).
+#[cfg(feature = "diagram")]
+pub mod mermaid_display_list;
+
 #[cfg(feature = "diagram")]
 pub mod mermaid;
 

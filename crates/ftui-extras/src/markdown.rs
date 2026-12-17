@@ -3,7 +3,8 @@
 //! GitHub-Flavored Markdown renderer for FrankenTUI.
 //!
 //! Converts Markdown text into styled [`ftui_text::text::Text`] for rendering in terminal UIs.
-//! Uses [pulldown-cmark] for parsing with full GFM support including:
+//! Uses `franken_markdown` for CommonMark + GFM parsing (and `frankenmermaid`'s bounded
+//! display-list emitter when the `diagram` feature is enabled), including:
 //!
 //! - Tables, strikethrough, task lists
 //! - Math expressions (`$inline$` and `$$block$$`) rendered as Unicode
@@ -41,11 +42,14 @@
 #[cfg(feature = "diagram")]
 use crate::diagram;
 #[cfg(feature = "diagram")]
-use crate::mermaid::{MermaidCompatibilityMatrix, MermaidConfig, MermaidFallbackPolicy};
+use crate::mermaid_display_list::{
+    self, DisplayListBudget, SHARED_MERMAID_RENDERER_ID, SharedMermaidConfig,
+    render_mermaid_display_list, render_mermaid_error_buffer,
+};
 #[cfg(feature = "syntax")]
 use crate::syntax::{HighlightTheme, SyntaxHighlighter};
-#[cfg(feature = "diagram")]
-use crate::{mermaid_layout, mermaid_render};
+use franken_markdown::ast::{Align, Block, Inline, List, Table};
+use franken_markdown::span::SpannedBlock;
 #[cfg(feature = "diagram")]
 use ftui_core::geometry::Rect;
 #[cfg(feature = "diagram")]
@@ -55,12 +59,13 @@ use ftui_render::cell::Cell;
 use ftui_render::cell::PackedRgba;
 use ftui_style::{Style, TableEffectScope, TableSection, TableTheme};
 use ftui_text::text::Span;
-use pulldown_cmark::{
-    Alignment, BlockQuoteKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
-};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Stable engine identifier proving `ftui-extras` Markdown parsing uses `franken_markdown`.
+pub const SHARED_MARKDOWN_PARSER_ID: &str = "franken_markdown";
 
 type Line = ftui_text::text::Line<'static>;
 type Text = ftui_text::text::Text<'static>;
@@ -1060,6 +1065,120 @@ fn default_markdown_table_theme() -> TableTheme {
 // Renderer
 // ---------------------------------------------------------------------------
 
+/// Semantic block kind recorded in [`MarkdownRenderTrace`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderedBlockKind {
+    Heading(u8),
+    Paragraph,
+    CodeBlock { lang: Option<String> },
+    MermaidDiagram,
+    BlockQuote,
+    List,
+    Table,
+    ThematicBreak,
+    HtmlBlock,
+    FootnoteDefinition,
+    MathBlock,
+    DefinitionList,
+    PageBreak,
+}
+
+/// Source-to-output provenance trace for one top-level Markdown block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedBlockTrace {
+    /// Zero-based draw order index in top-to-bottom document flow.
+    pub draw_order: usize,
+    /// Semantic kind of this block.
+    pub kind: RenderedBlockKind,
+    /// Exact UTF-8 byte offset range in the original Markdown source.
+    pub source_range: Range<usize>,
+    /// Rendered output line index range (`start..end`) in [`TracedMarkdownRender::text`].
+    pub line_range: Range<usize>,
+}
+
+/// Provenance trace for a rendered hyperlink span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedLinkTrace {
+    /// Visible link label text.
+    pub text: String,
+    /// Link destination URL.
+    pub dest: String,
+    /// Output line index containing this link span.
+    pub line_index: usize,
+    /// Span index within the output line.
+    pub span_index: usize,
+}
+
+/// One text span placed by the shared `frankenmermaid` display-list rasterizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedDiagramTextSpan {
+    /// Monotonic upstream display-list item order.
+    pub order: u32,
+    /// Full text from the display-list command.
+    pub full_text: String,
+    /// Clipped text actually placed in the diagram viewport.
+    pub rendered_text: String,
+    /// Row inside the diagram viewport.
+    pub row: u16,
+    /// Inclusive start column inside the diagram viewport.
+    pub col_start: u16,
+    /// Exclusive end column inside the diagram viewport.
+    pub col_end: u16,
+    /// Whether any grapheme was clipped by the active clip rect or viewport edge.
+    pub clipped: bool,
+}
+
+/// Provenance trace for an embedded Mermaid diagram block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedDiagramTrace {
+    /// Zero-based draw order index matching its [`RenderedBlockTrace`].
+    pub draw_order: usize,
+    /// Exact UTF-8 byte range of the fenced Mermaid block in the Markdown source.
+    pub source_range: Range<usize>,
+    /// Output line range (`start..end`) in [`TracedMarkdownRender::text`].
+    pub line_range: Range<usize>,
+    /// Cell viewport `(width, height)` used for rasterization.
+    pub viewport: (u16, u16),
+    /// Renderer identifier proving the shared `frankenmermaid` display-list path executed.
+    pub renderer_id: &'static str,
+    /// `true` when the display list was accepted and rasterized; `false` on atomic rejection.
+    pub accepted: bool,
+    /// Deterministic FNV-1a 64-bit hex digest of the emitted display list (when accepted).
+    pub display_list_digest: Option<String>,
+    /// Number of emitted display-list commands (0 when rejected).
+    pub command_count: usize,
+    /// Ordered text spans placed inside the diagram viewport.
+    pub text_spans: Vec<RenderedDiagramTextSpan>,
+    /// Rejection error message when malformed or over-budget (`accepted == false`).
+    pub error: Option<String>,
+}
+
+/// Complete parser/renderer provenance trace returned by [`MarkdownRenderer::render_traced`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownRenderTrace {
+    /// Shared Markdown parser identifier (`"franken_markdown"`).
+    pub parser_id: &'static str,
+    /// Shared diagram renderer identifier when the `diagram` feature is enabled.
+    pub diagram_renderer_id: Option<&'static str>,
+    /// Recoverable parse diagnostics from `franken_markdown`.
+    pub parse_diagnostics: Vec<String>,
+    /// Top-level blocks in draw order with source byte ranges and output line ranges.
+    pub blocks: Vec<RenderedBlockTrace>,
+    /// Rendered links with destinations and output line/span positions.
+    pub links: Vec<RenderedLinkTrace>,
+    /// Embedded Mermaid diagram traces (accepted renders and atomic rejections).
+    pub diagrams: Vec<RenderedDiagramTrace>,
+}
+
+/// Styled Markdown output paired with its deterministic [`MarkdownRenderTrace`].
+#[derive(Debug, Clone)]
+pub struct TracedMarkdownRender {
+    /// Rendered styled text lines.
+    pub text: Text,
+    /// Parser, source-offset, draw-order, link, and diagram provenance trace.
+    pub trace: MarkdownRenderTrace,
+}
+
 /// Markdown renderer that converts Markdown text into styled [`ftui_text::text::Text`].
 ///
 /// Supports GitHub-Flavored Markdown including math expressions, task lists,
@@ -1073,6 +1192,8 @@ pub struct MarkdownRenderer {
     math_cache: Arc<Mutex<LatexMathCache>>,
     #[cfg(feature = "syntax")]
     syntax_highlighter: Option<Arc<SyntaxHighlighter>>,
+    #[cfg(feature = "diagram")]
+    mermaid_budget: DisplayListBudget,
 }
 
 impl MarkdownRenderer {
@@ -1087,6 +1208,8 @@ impl MarkdownRenderer {
             math_cache: Arc::new(Mutex::new(LatexMathCache::default())),
             #[cfg(feature = "syntax")]
             syntax_highlighter: None,
+            #[cfg(feature = "diagram")]
+            mermaid_budget: mermaid_display_list::default_embedded_budget(),
         }
     }
 
@@ -1101,6 +1224,22 @@ impl MarkdownRenderer {
     #[must_use]
     pub fn table_max_width(mut self, width: u16) -> Self {
         self.table_max_width = Some(width);
+        self
+    }
+
+    /// Set the target viewport width for rules, tables, and embedded diagrams.
+    #[must_use]
+    pub fn viewport_width(mut self, width: u16) -> Self {
+        self.rule_width = width;
+        self.table_max_width = Some(width);
+        self
+    }
+
+    /// Override the bounded resource budget passed to the shared `frankenmermaid` display-list emitter.
+    #[cfg(feature = "diagram")]
+    #[must_use]
+    pub fn mermaid_budget(mut self, budget: DisplayListBudget) -> Self {
+        self.mermaid_budget = budget;
         self
     }
 
@@ -1138,6 +1277,13 @@ impl MarkdownRenderer {
         self.render_with_degradation(markdown, ftui_render::budget::DegradationLevel::Full)
     }
 
+    /// Render a Markdown string into styled [`ftui_text::text::Text`] along with
+    /// source-offset, draw-order, link, and shared-diagram provenance.
+    #[must_use]
+    pub fn render_traced(&self, markdown: &str) -> TracedMarkdownRender {
+        self.render_traced_with_degradation(markdown, ftui_render::budget::DegradationLevel::Full)
+    }
+
     /// Render a Markdown string honoring [`ftui_render::budget::DegradationLevel`].
     ///
     /// - `Full`: full styled GFM, Unicode table/rule borders, syntax highlighting, and diagrams.
@@ -1152,28 +1298,62 @@ impl MarkdownRenderer {
         markdown: &str,
         degradation: ftui_render::budget::DegradationLevel,
     ) -> Text {
+        self.render_traced_with_degradation(markdown, degradation)
+            .text
+    }
+
+    /// Render a Markdown string with degradation control and full provenance tracing.
+    #[must_use]
+    pub fn render_traced_with_degradation(
+        &self,
+        markdown: &str,
+        degradation: ftui_render::budget::DegradationLevel,
+    ) -> TracedMarkdownRender {
         use ftui_render::budget::DegradationLevel;
 
+        #[cfg(feature = "diagram")]
+        let diagram_renderer_id = Some(SHARED_MERMAID_RENDERER_ID);
+        #[cfg(not(feature = "diagram"))]
+        let diagram_renderer_id = None;
+
         match degradation {
-            DegradationLevel::SkipFrame => return Text::default(),
+            DegradationLevel::SkipFrame => {
+                return TracedMarkdownRender {
+                    text: Text::default(),
+                    trace: MarkdownRenderTrace {
+                        parser_id: SHARED_MARKDOWN_PARSER_ID,
+                        diagram_renderer_id,
+                        parse_diagnostics: Vec::new(),
+                        blocks: Vec::new(),
+                        links: Vec::new(),
+                        diagrams: Vec::new(),
+                    },
+                };
+            }
             DegradationLevel::Skeleton => {
                 let lines: Vec<Line> = markdown
                     .lines()
                     .map(|line| Line::raw(line.to_owned()))
                     .collect();
-                return Text::from_lines(lines);
+                return TracedMarkdownRender {
+                    text: Text::from_lines(lines),
+                    trace: MarkdownRenderTrace {
+                        parser_id: SHARED_MARKDOWN_PARSER_ID,
+                        diagram_renderer_id,
+                        parse_diagnostics: Vec::new(),
+                        blocks: Vec::new(),
+                        links: Vec::new(),
+                        diagrams: Vec::new(),
+                    },
+                };
             }
             _ => {}
         }
 
-        let options = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_HEADING_ATTRIBUTES
-            | Options::ENABLE_MATH
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
-        let parser = Parser::new_ext(markdown, options);
+        let spanned_doc = franken_markdown::parse_markdown_spanned_with_profile(
+            markdown,
+            Some(franken_markdown::Profile::CommonMarkGfm),
+        );
 
         let plain_theme;
         let active_theme = if degradation.apply_styling() {
@@ -1193,6 +1373,8 @@ impl MarkdownRenderer {
                 None
             },
             self.math_cache.as_ref(),
+            #[cfg(feature = "diagram")]
+            self.mermaid_budget,
         );
         builder.degradation = degradation;
         builder.use_unicode = degradation.use_unicode_borders();
@@ -1202,8 +1384,13 @@ impl MarkdownRenderer {
         if degradation.apply_styling() {
             builder.syntax_highlighter = self.syntax_highlighter.as_deref();
         }
-        builder.process(parser);
-        builder.finish()
+        builder.process_spanned_document(&spanned_doc);
+        let parse_diagnostics: Vec<String> = spanned_doc
+            .diagnostics
+            .iter()
+            .map(|d| d.message.clone())
+            .collect();
+        builder.finish_traced(diagram_renderer_id, parse_diagnostics)
     }
 
     /// Render a potentially incomplete markdown fragment.
@@ -1266,40 +1453,12 @@ impl MarkdownRenderer {
         if area.is_empty() {
             return Vec::new();
         }
+        let doc = franken_markdown::parse_markdown_with_profile(
+            markdown,
+            Some(franken_markdown::Profile::CommonMarkGfm),
+        );
         let mut headings: Vec<String> = Vec::new();
-        let mut in_heading = false;
-        let mut current = String::new();
-        let options = Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_HEADING_ATTRIBUTES
-            | Options::ENABLE_MATH
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_GFM;
-        for event in Parser::new_ext(markdown, options) {
-            match event {
-                Event::Start(Tag::Heading { .. }) => {
-                    in_heading = true;
-                    current.clear();
-                }
-                Event::End(TagEnd::Heading(_)) => {
-                    if !current.trim().is_empty() {
-                        headings.push(current.trim().to_owned());
-                    }
-                    in_heading = false;
-                    current.clear();
-                }
-                Event::Text(t) | Event::Code(t) | Event::InlineMath(t) if in_heading => {
-                    current.push_str(&t);
-                }
-                Event::SoftBreak | Event::HardBreak
-                    if in_heading && !current.ends_with(' ') && !current.is_empty() =>
-                {
-                    current.push(' ');
-                }
-                _ => {}
-            }
-        }
+        collect_a11y_headings(&doc.blocks, &mut headings);
 
         let base_id = A11yNodeInfo::stable_id_for(A11yRole::Group, area);
         let child_ids: Vec<u64> = (0..headings.len())
@@ -1381,10 +1540,62 @@ impl Default for MarkdownRenderer {
 // Internal render state machine
 // ---------------------------------------------------------------------------
 
+fn collect_a11y_headings(blocks: &[Block], headings: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            Block::Heading { inlines, .. } => {
+                let mut text = String::new();
+                collect_inline_plain_text(inlines, &mut text);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    headings.push(trimmed.to_owned());
+                }
+            }
+            Block::BlockQuote(inner) | Block::FootnoteDefinition { blocks: inner, .. } => {
+                collect_a11y_headings(inner, headings);
+            }
+            Block::List(list) => {
+                for item in &list.items {
+                    collect_a11y_headings(&item.blocks, headings);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_inline_plain_text(inlines: &[Inline], out: &mut String) {
+    for inline in inlines {
+        match inline {
+            Inline::Text(t) | Inline::Code(t) | Inline::Math(t) | Inline::DisplayMath(t) => {
+                out.push_str(t);
+            }
+            Inline::Emphasis(inner)
+            | Inline::Strong(inner)
+            | Inline::Strikethrough(inner)
+            | Inline::Link { content: inner, .. } => {
+                collect_inline_plain_text(inner, out);
+            }
+            Inline::Image { alt, .. } => out.push_str(alt),
+            Inline::SoftBreak | Inline::HardBreak => {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            Inline::FootnoteRef { id } => {
+                out.push_str("[^");
+                out.push_str(id);
+                out.push(']');
+            }
+            Inline::Html(_) => {}
+        }
+    }
+}
+
 /// Style stack entry tracking what Markdown context is active.
 #[derive(Debug, Clone)]
 enum StyleContext {
-    Heading(HeadingLevel),
+    Heading(u8),
     Emphasis,
     Strong,
     Strikethrough,
@@ -1412,13 +1623,19 @@ enum AdmonitionKind {
 }
 
 impl AdmonitionKind {
-    fn from_blockquote_kind(kind: Option<BlockQuoteKind>) -> Option<Self> {
-        match kind? {
-            BlockQuoteKind::Note => Some(Self::Note),
-            BlockQuoteKind::Tip => Some(Self::Tip),
-            BlockQuoteKind::Important => Some(Self::Important),
-            BlockQuoteKind::Warning => Some(Self::Warning),
-            BlockQuoteKind::Caution => Some(Self::Caution),
+    fn from_alert_tag(tag: &str) -> Option<Self> {
+        if tag.eq_ignore_ascii_case("note") {
+            Some(Self::Note)
+        } else if tag.eq_ignore_ascii_case("tip") {
+            Some(Self::Tip)
+        } else if tag.eq_ignore_ascii_case("important") {
+            Some(Self::Important)
+        } else if tag.eq_ignore_ascii_case("warning") {
+            Some(Self::Warning)
+        } else if tag.eq_ignore_ascii_case("caution") {
+            Some(Self::Caution)
+        } else {
+            None
         }
     }
 
@@ -1464,7 +1681,7 @@ struct TableRow {
 
 struct TableRowContext<'a> {
     widths: &'a [usize],
-    alignments: &'a [Alignment],
+    alignments: &'a [Align],
     base_style: Style,
     border_style: Style,
     section: TableSection,
@@ -1474,19 +1691,15 @@ struct TableRowContext<'a> {
 
 #[derive(Debug, Clone)]
 struct TableState {
-    alignments: Vec<Alignment>,
+    alignments: Vec<Align>,
     rows: Vec<TableRow>,
-    current_row: Vec<Vec<Span<'static>>>,
-    in_head: bool,
 }
 
 impl TableState {
-    fn new(alignments: Vec<Alignment>) -> Self {
+    fn new(alignments: Vec<Align>) -> Self {
         Self {
             alignments,
             rows: Vec::new(),
-            current_row: Vec::new(),
-            in_head: false,
         }
     }
 }
@@ -1499,13 +1712,12 @@ struct RenderState<'t> {
     math_cache: &'t Mutex<LatexMathCache>,
     #[cfg(feature = "syntax")]
     syntax_highlighter: Option<&'t SyntaxHighlighter>,
+    #[cfg(feature = "diagram")]
+    mermaid_budget: DisplayListBudget,
     lines: Vec<Line>,
     current_spans: Vec<Span<'static>>,
     style_stack: Vec<StyleContext>,
     list_stack: Vec<ListState>,
-    /// Whether we're collecting text inside a code block.
-    in_code_block: bool,
-    code_block_lines: Vec<String>,
     /// Language of the current code block (for special handling like mermaid).
     code_block_lang: Option<String>,
     /// Whether we're inside a blockquote.
@@ -1536,6 +1748,13 @@ struct RenderState<'t> {
     use_unicode: bool,
     apply_styling: bool,
     allow_decorations: bool,
+    /// Active top-level draw order / source range for diagram provenance.
+    active_draw_order: usize,
+    active_source_range: Range<usize>,
+    /// Collected provenance traces.
+    traced_blocks: Vec<RenderedBlockTrace>,
+    traced_links: Vec<RenderedLinkTrace>,
+    traced_diagrams: Vec<RenderedDiagramTrace>,
 }
 
 #[cfg(feature = "diagram")]
@@ -1552,6 +1771,7 @@ impl<'t> RenderState<'t> {
         table_max_width: Option<u16>,
         table_effect_phase: Option<f32>,
         math_cache: &'t Mutex<LatexMathCache>,
+        #[cfg(feature = "diagram")] mermaid_budget: DisplayListBudget,
     ) -> Self {
         Self {
             theme,
@@ -1561,12 +1781,12 @@ impl<'t> RenderState<'t> {
             math_cache,
             #[cfg(feature = "syntax")]
             syntax_highlighter: None,
+            #[cfg(feature = "diagram")]
+            mermaid_budget,
             lines: Vec::new(),
             current_spans: Vec::new(),
             style_stack: Vec::new(),
             list_stack: Vec::new(),
-            in_code_block: false,
-            code_block_lines: Vec::new(),
             code_block_lang: None,
             blockquote_depth: 0,
             current_admonition: None,
@@ -1585,248 +1805,333 @@ impl<'t> RenderState<'t> {
             use_unicode: true,
             apply_styling: true,
             allow_decorations: true,
+            active_draw_order: 0,
+            active_source_range: 0..0,
+            traced_blocks: Vec::new(),
+            traced_links: Vec::new(),
+            traced_diagrams: Vec::new(),
         }
     }
 
-    fn process<'a>(&mut self, parser: impl Iterator<Item = Event<'a>>) {
-        for event in parser {
-            match event {
-                Event::Start(tag) => self.start_tag(tag),
-                Event::End(tag) => self.end_tag(tag),
-                Event::Text(text) => self.text(&text),
-                Event::Code(code) => self.inline_code(&code),
-                Event::SoftBreak => self.soft_break(),
-                Event::HardBreak => self.hard_break(),
-                Event::Rule => self.horizontal_rule(),
-                Event::TaskListMarker(checked) => self.task_list_marker(checked),
-                Event::FootnoteReference(label) => self.footnote_reference(&label),
-                Event::InlineMath(latex) => self.inline_math(&latex),
-                Event::DisplayMath(latex) => self.display_math(&latex),
-                Event::Html(html) | Event::InlineHtml(html) => self.html(&html),
-            }
+    fn process_spanned_document(&mut self, doc: &franken_markdown::span::SpannedDocument) {
+        for (draw_order, spanned_block) in doc.blocks().iter().enumerate() {
+            self.process_top_level_block(draw_order, spanned_block);
         }
-
-        // Append collected footnotes at the end
         self.append_footnotes();
     }
 
-    fn start_tag(&mut self, tag: Tag) {
-        match tag {
-            Tag::Heading { level, .. } => {
-                self.flush_blank();
-                self.style_stack.push(StyleContext::Heading(level));
-            }
-            Tag::Paragraph => {
-                self.flush_blank();
-            }
-            Tag::Emphasis => {
-                self.style_stack.push(StyleContext::Emphasis);
-            }
-            Tag::Strong => {
-                self.style_stack.push(StyleContext::Strong);
-            }
-            Tag::Strikethrough => {
-                self.style_stack.push(StyleContext::Strikethrough);
-            }
-            Tag::CodeBlock(kind) => {
-                self.flush_blank();
-                self.in_code_block = true;
-                self.code_block_lines.clear();
-                // Extract language from code fence
-                self.code_block_lang = match kind {
-                    pulldown_cmark::CodeBlockKind::Fenced(lang) => {
-                        let lang_str = lang.to_string();
-                        if lang_str.is_empty() {
-                            None
-                        } else {
-                            Some(lang_str)
-                        }
-                    }
-                    pulldown_cmark::CodeBlockKind::Indented => None,
-                };
-                self.style_stack.push(StyleContext::CodeBlock);
-            }
-            Tag::BlockQuote(kind) => {
-                self.flush_blank();
-                self.blockquote_depth = self.blockquote_depth.saturating_add(1);
+    fn process_top_level_block(&mut self, draw_order: usize, spanned_block: &SpannedBlock) {
+        let source_range = spanned_block.span.start..spanned_block.span.end;
+        self.active_draw_order = draw_order;
+        self.active_source_range = source_range.clone();
 
-                // Check for GFM admonitions
-                if let Some(adm) = AdmonitionKind::from_blockquote_kind(kind) {
-                    self.current_admonition = Some(adm);
-                    // Emit the admonition header
-                    let style = self.admonition_style(adm);
-                    let icon = if self.use_unicode {
-                        adm.icon()
-                    } else {
-                        adm.ascii_icon()
-                    };
-                    let header = format!("{icon} {}", adm.label());
-                    self.lines.push(Line::styled(header, style));
+        let kind = match &spanned_block.node {
+            Block::Heading { level, .. } => RenderedBlockKind::Heading(*level),
+            Block::Paragraph(_) => RenderedBlockKind::Paragraph,
+            Block::CodeBlock { lang, .. } => {
+                if lang
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case("mermaid"))
+                {
+                    RenderedBlockKind::MermaidDiagram
+                } else {
+                    RenderedBlockKind::CodeBlock { lang: lang.clone() }
                 }
+            }
+            Block::BlockQuote(_) => RenderedBlockKind::BlockQuote,
+            Block::List(_) => RenderedBlockKind::List,
+            Block::Table(_) => RenderedBlockKind::Table,
+            Block::ThematicBreak => RenderedBlockKind::ThematicBreak,
+            Block::HtmlBlock(_) => RenderedBlockKind::HtmlBlock,
+            Block::FootnoteDefinition { .. } => RenderedBlockKind::FootnoteDefinition,
+            Block::MathBlock(_) => RenderedBlockKind::MathBlock,
+            Block::DefinitionList(_) => RenderedBlockKind::DefinitionList,
+            Block::PageBreak => RenderedBlockKind::PageBreak,
+        };
 
-                self.style_stack.push(StyleContext::Blockquote);
-            }
-            Tag::Link { dest_url, .. } => {
-                self.style_stack
-                    .push(StyleContext::Link(dest_url.to_string()));
-            }
-            Tag::List(start) => match start {
-                Some(n) => self.list_stack.push(ListState {
-                    ordered: true,
-                    next_number: n,
-                }),
-                None => self.list_stack.push(ListState {
-                    ordered: false,
-                    next_number: 0,
-                }),
-            },
-            Tag::Item => {
-                self.flush_line();
-                // Defer prefix emission - TaskListMarker may come next and replace
-                // the bullet with a checkbox
-                self.pending_list_prefix = true;
-            }
-            Tag::FootnoteDefinition(label) => {
-                self.flush_line();
-                self.current_footnote = Some(label.to_string());
-                self.style_stack.push(StyleContext::FootnoteDefinition);
-            }
-            Tag::Table(alignments) => {
-                self.flush_blank();
-                self.table_state = Some(TableState::new(alignments));
-            }
-            Tag::TableHead => {
-                if let Some(table) = self.table_state.as_mut() {
-                    table.in_head = true;
-                    // In pulldown-cmark 0.13+, header cells come directly inside
-                    // TableHead without a TableRow wrapper. Clear current_row to
-                    // prepare for collecting header cells.
-                    table.current_row.clear();
-                }
-            }
-            Tag::TableRow => {
-                if let Some(table) = self.table_state.as_mut() {
-                    table.current_row.clear();
-                }
-            }
-            Tag::TableCell => {
-                // Cells are captured on end tag.
-            }
-            _ => {}
+        // Ensure any inter-block blank separator belongs before this block's own line range.
+        if matches!(
+            &spanned_block.node,
+            Block::Heading { .. }
+                | Block::Paragraph(_)
+                | Block::CodeBlock { .. }
+                | Block::BlockQuote(_)
+                | Block::Table(_)
+                | Block::ThematicBreak
+                | Block::MathBlock(_)
+                | Block::DefinitionList(_)
+        ) && self.needs_blank
+            && !self.lines.is_empty()
+        {
+            self.flush_blank();
         }
+        let start_line = self.lines.len();
+        self.process_block(&spanned_block.node, false);
+        let end_line = self.lines.len();
+
+        self.traced_blocks.push(RenderedBlockTrace {
+            draw_order,
+            kind,
+            source_range,
+            line_range: start_line..end_line,
+        });
     }
 
-    fn end_tag(&mut self, tag: TagEnd) {
-        match tag {
-            TagEnd::Heading(_) => {
+    fn process_block(&mut self, block: &Block, suppress_para_blank: bool) {
+        match block {
+            Block::Heading { level, inlines } => {
+                self.flush_blank();
+                self.style_stack
+                    .push(StyleContext::Heading((*level).clamp(1, 6)));
+                self.walk_inlines(inlines);
                 self.style_stack.pop();
                 self.flush_line();
                 self.needs_blank = true;
             }
-            TagEnd::Paragraph => {
-                self.flush_line();
-                self.needs_blank = true;
-            }
-            TagEnd::Emphasis => {
-                self.style_stack.pop();
-            }
-            TagEnd::Strong => {
-                self.style_stack.pop();
-            }
-            TagEnd::Strikethrough => {
-                self.style_stack.pop();
-            }
-            TagEnd::CodeBlock => {
-                self.style_stack.pop();
-                self.flush_code_block();
-                self.in_code_block = false;
-                self.needs_blank = true;
-            }
-            TagEnd::BlockQuote(_) => {
-                self.style_stack.pop();
-                self.blockquote_depth = self.blockquote_depth.saturating_sub(1);
-                if self.blockquote_depth == 0 {
-                    self.current_admonition = None;
+            Block::Paragraph(inlines) => {
+                if !suppress_para_blank {
+                    self.flush_blank();
                 }
+                self.walk_inlines(inlines);
                 self.flush_line();
-                self.needs_blank = true;
-            }
-            TagEnd::Link => {
-                self.style_stack.pop();
-            }
-            TagEnd::List(_) => {
-                self.list_stack.pop();
-                if self.list_stack.is_empty() {
-                    self.flush_line();
+                if !suppress_para_blank {
                     self.needs_blank = true;
                 }
             }
-            TagEnd::Item => {
-                self.flush_line();
-                self.pending_list_prefix = false;
-                self.pending_task_marker = None;
+            Block::CodeBlock { lang, code } => {
+                self.flush_blank();
+                self.code_block_lang = lang.as_ref().filter(|s| !s.is_empty()).cloned();
+                self.style_stack.push(StyleContext::CodeBlock);
+                self.style_stack.pop();
+                self.flush_code_block_content(code);
+                self.needs_blank = true;
             }
-            TagEnd::FootnoteDefinition => {
+            Block::BlockQuote(inner) => {
+                self.flush_blank();
+                self.blockquote_depth = self.blockquote_depth.saturating_add(1);
+
+                let prev_admonition = self.current_admonition;
+                let body_storage: Vec<Block>;
+                let body_blocks: &[Block] =
+                    if let Some((tag, _label, body)) = franken_markdown::ast::alert_body(inner) {
+                        if let Some(adm) = AdmonitionKind::from_alert_tag(tag) {
+                            self.current_admonition = Some(adm);
+                            let style = self.admonition_style(adm);
+                            let icon = if self.use_unicode {
+                                adm.icon()
+                            } else {
+                                adm.ascii_icon()
+                            };
+                            let header = format!("{icon} {}", adm.label());
+                            self.push_line_and_record_links(Line::styled(header, style));
+                        }
+                        body_storage = body;
+                        &body_storage
+                    } else {
+                        inner.as_slice()
+                    };
+
+                self.style_stack.push(StyleContext::Blockquote);
+                for child in body_blocks {
+                    self.process_block(child, false);
+                }
+                self.style_stack.pop();
+                self.blockquote_depth = self.blockquote_depth.saturating_sub(1);
+                self.current_admonition = if self.blockquote_depth == 0 {
+                    None
+                } else {
+                    prev_admonition
+                };
+                self.flush_line();
+                self.needs_blank = true;
+            }
+            Block::List(list) => {
+                self.process_list(list);
+            }
+            Block::Table(table) => {
+                self.process_table(table);
+            }
+            Block::ThematicBreak => {
+                self.horizontal_rule();
+            }
+            Block::HtmlBlock(raw_html) => {
+                for line in raw_html.lines() {
+                    self.html(line);
+                }
+                self.flush_line();
+                self.needs_blank = true;
+            }
+            Block::FootnoteDefinition { id, blocks } => {
+                self.flush_line();
+                self.current_footnote = Some(id.clone());
+                self.style_stack.push(StyleContext::FootnoteDefinition);
+                for child in blocks {
+                    self.process_block(child, true);
+                }
                 self.style_stack.pop();
                 self.flush_footnote_line();
                 if let Some(label) = self.current_footnote.take() {
-                    // Move collected footnote lines to the footnotes list
                     let content_lines = std::mem::take(&mut self.current_footnote_lines);
                     self.footnotes.push((label, content_lines));
                 }
                 self.needs_blank = true;
             }
-            TagEnd::TableHead => {
-                if let Some(table) = self.table_state.as_mut() {
-                    if !table.current_row.is_empty() {
-                        let row = TableRow {
-                            cells: std::mem::take(&mut table.current_row),
-                            is_header: true,
-                        };
-                        table.rows.push(row);
+            Block::MathBlock(latex) => {
+                self.display_math(latex);
+            }
+            Block::DefinitionList(items) => {
+                self.flush_blank();
+                for item in items {
+                    for term in &item.terms {
+                        self.style_stack.push(StyleContext::Strong);
+                        self.walk_inlines(term);
+                        self.style_stack.pop();
+                        self.flush_line();
                     }
-                    table.in_head = false;
+                    for def in &item.definitions {
+                        self.current_spans.push(Span::raw("  "));
+                        self.walk_inlines(def);
+                        self.flush_line();
+                    }
                 }
+                self.needs_blank = true;
             }
-            TagEnd::TableRow => {
-                if let Some(table) = self.table_state.as_mut()
-                    && !table.current_row.is_empty()
-                {
-                    let is_header = table.in_head;
-                    let row = TableRow {
-                        cells: std::mem::take(&mut table.current_row),
-                        is_header,
-                    };
-                    table.rows.push(row);
-                }
+            Block::PageBreak => {
+                self.horizontal_rule();
             }
-            TagEnd::TableCell => {
-                self.finish_inline_html();
-                if let Some(table) = self.table_state.as_mut() {
-                    let spans = std::mem::take(&mut self.current_spans);
-                    let cell = if spans.is_empty() {
-                        vec![Span::raw("")]
-                    } else {
-                        spans
-                    };
-                    table.current_row.push(cell);
-                }
-            }
-            TagEnd::Table => {
-                if let Some(table) = self.table_state.as_mut()
-                    && !table.current_row.is_empty()
-                {
-                    let is_header = table.in_head;
-                    let row = TableRow {
-                        cells: std::mem::take(&mut table.current_row),
-                        is_header,
-                    };
-                    table.rows.push(row);
-                }
-                self.flush_table();
-            }
-            _ => {}
         }
+    }
+
+    fn process_list(&mut self, list: &List) {
+        if self.list_stack.is_empty() {
+            self.flush_blank();
+        }
+        self.list_stack.push(ListState {
+            ordered: list.ordered,
+            next_number: list.start,
+        });
+        for (item_idx, item) in list.items.iter().enumerate() {
+            self.flush_line();
+            if !list.tight && item_idx > 0 {
+                self.needs_blank = true;
+            }
+            self.pending_list_prefix = true;
+            self.pending_task_marker = item.task;
+            for (child_idx, child) in item.blocks.iter().enumerate() {
+                let suppress = list.tight || child_idx == 0;
+                self.process_block(child, suppress);
+            }
+            self.flush_line();
+            self.pending_list_prefix = false;
+            self.pending_task_marker = None;
+        }
+        self.list_stack.pop();
+        if self.list_stack.is_empty() {
+            self.flush_line();
+            self.needs_blank = true;
+        }
+    }
+
+    fn process_table(&mut self, table: &Table) {
+        self.flush_blank();
+        self.table_state = Some(TableState::new(table.align.clone()));
+
+        if !table.head.is_empty() {
+            let mut header_cells = Vec::with_capacity(table.head.len());
+            for cell_inlines in &table.head {
+                self.walk_inlines(cell_inlines);
+                self.finish_inline_html();
+                let spans = std::mem::take(&mut self.current_spans);
+                header_cells.push(if spans.is_empty() {
+                    vec![Span::raw("")]
+                } else {
+                    spans
+                });
+            }
+            if let Some(state) = self.table_state.as_mut() {
+                state.rows.push(TableRow {
+                    cells: header_cells,
+                    is_header: true,
+                });
+            }
+        }
+
+        for body_row in &table.rows {
+            let mut row_cells = Vec::with_capacity(body_row.len());
+            for cell_inlines in body_row {
+                self.walk_inlines(cell_inlines);
+                self.finish_inline_html();
+                let spans = std::mem::take(&mut self.current_spans);
+                row_cells.push(if spans.is_empty() {
+                    vec![Span::raw("")]
+                } else {
+                    spans
+                });
+            }
+            if let Some(state) = self.table_state.as_mut() {
+                state.rows.push(TableRow {
+                    cells: row_cells,
+                    is_header: false,
+                });
+            }
+        }
+
+        self.flush_table();
+    }
+
+    fn walk_inlines(&mut self, inlines: &[Inline]) {
+        for inline in inlines {
+            match inline {
+                Inline::Text(text) => self.text(text),
+                Inline::Emphasis(inner) => {
+                    self.style_stack.push(StyleContext::Emphasis);
+                    self.walk_inlines(inner);
+                    self.style_stack.pop();
+                }
+                Inline::Strong(inner) => {
+                    self.style_stack.push(StyleContext::Strong);
+                    self.walk_inlines(inner);
+                    self.style_stack.pop();
+                }
+                Inline::Strikethrough(inner) => {
+                    self.style_stack.push(StyleContext::Strikethrough);
+                    self.walk_inlines(inner);
+                    self.style_stack.pop();
+                }
+                Inline::Code(code) => self.inline_code(code),
+                Inline::Link { dest, content, .. } => {
+                    self.style_stack.push(StyleContext::Link(dest.clone()));
+                    self.walk_inlines(content);
+                    self.style_stack.pop();
+                }
+                Inline::Image { alt, .. } => {
+                    if !alt.is_empty() {
+                        self.text(alt);
+                    }
+                }
+                Inline::SoftBreak => self.soft_break(),
+                Inline::HardBreak => self.hard_break(),
+                Inline::Html(html) => self.html(html),
+                Inline::FootnoteRef { id } => self.footnote_reference(id),
+                Inline::Math(latex) => self.inline_math(latex),
+                Inline::DisplayMath(latex) => self.display_math(latex),
+            }
+        }
+    }
+
+    fn push_line_and_record_links(&mut self, line: Line) {
+        let line_index = self.lines.len();
+        for (span_index, span) in line.spans().iter().enumerate() {
+            if let Some(dest) = span.link.as_deref() {
+                self.traced_links.push(RenderedLinkTrace {
+                    text: span.content.to_string(),
+                    dest: dest.to_owned(),
+                    line_index,
+                    span_index,
+                });
+            }
+        }
+        self.lines.push(line);
     }
 
     fn prepare_inline_content(&mut self) {
@@ -1868,11 +2173,6 @@ impl<'t> RenderState<'t> {
     }
 
     fn text(&mut self, text: &str) {
-        if self.in_code_block {
-            self.code_block_lines.push(text.to_string());
-            return;
-        }
-
         self.prepare_inline_content();
 
         let content = if self.in_sub {
@@ -1971,11 +2271,6 @@ impl<'t> RenderState<'t> {
         self.needs_blank = true;
     }
 
-    fn task_list_marker(&mut self, checked: bool) {
-        // Defer until we get the text content
-        self.pending_task_marker = Some(checked);
-    }
-
     fn footnote_reference(&mut self, label: &str) {
         self.prepare_inline_content();
         let reference = format!("[^{label}]");
@@ -2032,8 +2327,8 @@ impl<'t> RenderState<'t> {
             return;
         }
 
-        // Keyboard key styling (supports both single-chunk and pulldown-cmark
-        // split `InlineHtml("<kbd>")` / `Text` / `InlineHtml("</kbd>")` streams).
+        // Keyboard key styling (supports both single-chunk and split
+        // `Inline::Html("<kbd>")` / `Text` / `Inline::Html("</kbd>")` streams).
         if let Some(start_pos) = html_lower.find("<kbd>") {
             if let Some(end_rel) = html_lower[start_pos..].find("</kbd>") {
                 self.prepare_inline_content();
@@ -2210,12 +2505,12 @@ impl<'t> RenderState<'t> {
         let mut result: Option<Style> = None;
         for ctx in &self.style_stack {
             let s = match ctx {
-                StyleContext::Heading(HeadingLevel::H1) => self.theme.h1,
-                StyleContext::Heading(HeadingLevel::H2) => self.theme.h2,
-                StyleContext::Heading(HeadingLevel::H3) => self.theme.h3,
-                StyleContext::Heading(HeadingLevel::H4) => self.theme.h4,
-                StyleContext::Heading(HeadingLevel::H5) => self.theme.h5,
-                StyleContext::Heading(HeadingLevel::H6) => self.theme.h6,
+                StyleContext::Heading(1) => self.theme.h1,
+                StyleContext::Heading(2) => self.theme.h2,
+                StyleContext::Heading(3) => self.theme.h3,
+                StyleContext::Heading(4) => self.theme.h4,
+                StyleContext::Heading(5) => self.theme.h5,
+                StyleContext::Heading(_) => self.theme.h6,
                 StyleContext::Emphasis => self.theme.emphasis,
                 StyleContext::Strong => self.theme.strong,
                 StyleContext::Strikethrough => self.theme.strikethrough,
@@ -2338,7 +2633,7 @@ impl<'t> RenderState<'t> {
                 resolver: &resolver,
             };
             let line = self.table_row_line(row, &context);
-            self.lines.push(line);
+            self.push_line_and_record_links(line);
 
             if row.is_header && Some(idx) == last_header && idx + 1 < table.rows.len() {
                 self.lines
@@ -2474,16 +2769,12 @@ impl<'t> RenderState<'t> {
             };
             let (cell_spans, cell_width) = self.table_cell_spans(cell_spans, *width, cell_style);
             let extra = width.saturating_sub(cell_width);
-            let alignment = context
-                .alignments
-                .get(idx)
-                .copied()
-                .unwrap_or(Alignment::None);
+            let alignment = context.alignments.get(idx).copied().unwrap_or(Align::None);
 
             let (left_extra, right_extra) = match alignment {
-                Alignment::Right => (extra, 0),
-                Alignment::Center => (extra / 2, extra - (extra / 2)),
-                _ => (0, extra),
+                Align::Right | Align::Decimal => (extra, 0),
+                Align::Center => (extra / 2, extra - (extra / 2)),
+                Align::Left | Align::None => (0, extra),
             };
 
             let left_pad = pad.saturating_add(left_extra);
@@ -2599,7 +2890,7 @@ impl<'t> RenderState<'t> {
                 );
                 self.current_footnote_lines.push(indented);
             } else {
-                self.lines.push(line);
+                self.push_line_and_record_links(line);
             }
         }
     }
@@ -2615,8 +2906,8 @@ impl<'t> RenderState<'t> {
         }
     }
 
-    fn flush_code_block(&mut self) {
-        let code = std::mem::take(&mut self.code_block_lines).join("");
+    fn flush_code_block_content(&mut self, raw_code: &str) {
+        let code = raw_code.to_owned();
         let lang = self.code_block_lang.take();
         let style = self.theme.code_block;
         let lang_lower = lang.as_ref().map(|value| value.to_ascii_lowercase());
@@ -2638,11 +2929,11 @@ impl<'t> RenderState<'t> {
         if let Some(ref lang_str) = lang {
             let lang_lower = lang_lower.as_deref().unwrap_or("");
 
-            // Mermaid diagrams - render via Mermaid pipeline when enabled.
+            // Mermaid diagrams - render via shared frankenmermaid display-list pipeline.
             if lang_lower == "mermaid" && self.allow_decorations {
                 #[cfg(feature = "diagram")]
                 {
-                    if self.render_mermaid_block(&code) {
+                    if self.render_shared_mermaid_block(&code) {
                         return;
                     }
                 }
@@ -2742,60 +3033,67 @@ impl<'t> RenderState<'t> {
     }
 
     #[cfg(feature = "diagram")]
-    fn render_mermaid_block(&mut self, source: &str) -> bool {
-        let mut config = MermaidConfig::from_env();
-        if !config.enabled {
-            return false;
-        }
-        if !self.use_unicode {
-            config.glyph_mode = crate::mermaid::MermaidGlyphMode::Ascii;
-        }
-
-        let matrix = MermaidCompatibilityMatrix::default();
-        let policy = MermaidFallbackPolicy::default();
-        let parsed = crate::mermaid::parse_with_diagnostics(source);
-        let ir_parse = crate::mermaid::normalize_ast_to_ir(&parsed.ast, &config, &matrix, &policy);
-        let mut errors = parsed.errors;
-        errors.extend(ir_parse.errors);
-
+    fn render_shared_mermaid_block(&mut self, source: &str) -> bool {
         let (width, height) = self.mermaid_dimensions(source);
-        let mut buf = Buffer::new(width, height);
-        buf.degradation = self.degradation;
         let area = Rect::from_size(width, height);
+        let mut cfg = SharedMermaidConfig {
+            use_unicode: self.use_unicode,
+            apply_styling: self.apply_styling,
+            ..SharedMermaidConfig::default()
+        };
+        cfg.display_list.budget = self.mermaid_budget;
 
-        let layout = mermaid_layout::layout_diagram(&ir_parse.ir, &config);
-        let _plan =
-            mermaid_render::render_diagram_adaptive(&layout, &ir_parse.ir, &config, area, &mut buf);
-
-        if !errors.is_empty() && self.allow_decorations {
-            let has_content = !ir_parse.ir.nodes.is_empty()
-                || !ir_parse.ir.edges.is_empty()
-                || !ir_parse.ir.labels.is_empty()
-                || !ir_parse.ir.clusters.is_empty();
-            if has_content {
-                mermaid_render::render_mermaid_error_overlay(
-                    &errors, source, &config, area, &mut buf,
-                );
-            } else {
-                mermaid_render::render_mermaid_error_panel(
-                    &errors, source, &config, area, &mut buf,
-                );
+        let start_line = self.lines.len();
+        match render_mermaid_display_list(source, area, &cfg) {
+            Ok(out) => {
+                self.lines.extend(mermaid_buffer_to_lines(&out.buffer));
+                let end_line = self.lines.len();
+                let text_spans = out
+                    .text_spans
+                    .into_iter()
+                    .map(|span| RenderedDiagramTextSpan {
+                        order: span.order,
+                        full_text: span.full_text,
+                        rendered_text: span.rendered_text,
+                        row: span.row,
+                        col_start: span.col_start,
+                        col_end: span.col_end,
+                        clipped: span.clipped,
+                    })
+                    .collect();
+                self.traced_diagrams.push(RenderedDiagramTrace {
+                    draw_order: self.active_draw_order,
+                    source_range: self.active_source_range.clone(),
+                    line_range: start_line..end_line,
+                    viewport: (out.viewport.width, out.viewport.height),
+                    renderer_id: out.renderer_id,
+                    accepted: true,
+                    display_list_digest: Some(out.display_list_digest),
+                    command_count: out.display_list.stats.command_count,
+                    text_spans,
+                    error: None,
+                });
             }
-            if !self.apply_styling {
-                let default_cell = ftui_render::cell::Cell::default();
-                for y in 0..buf.height() {
-                    for x in 0..buf.width() {
-                        if let Some(cell) = buf.get_mut(x, y) {
-                            cell.fg = default_cell.fg;
-                            cell.bg = default_cell.bg;
-                            cell.attrs = ftui_render::cell::CellAttrs::NONE;
-                        }
-                    }
-                }
+            Err(err) => {
+                // Atomic bounded rejection: never emit partial diagram geometry.
+                let err_buf = render_mermaid_error_buffer(&err, width, &cfg);
+                let err_height = err_buf.height();
+                self.lines.extend(mermaid_buffer_to_lines(&err_buf));
+                let end_line = self.lines.len();
+                self.traced_diagrams.push(RenderedDiagramTrace {
+                    draw_order: self.active_draw_order,
+                    source_range: self.active_source_range.clone(),
+                    line_range: start_line..end_line,
+                    viewport: (width, err_height),
+                    renderer_id: SHARED_MERMAID_RENDERER_ID,
+                    accepted: false,
+                    display_list_digest: None,
+                    command_count: 0,
+                    text_spans: Vec::new(),
+                    error: Some(err.to_string()),
+                });
             }
         }
-
-        self.lines.extend(mermaid_buffer_to_lines(&buf));
         true
     }
 
@@ -2853,12 +3151,28 @@ impl<'t> RenderState<'t> {
         }
     }
 
-    fn finish(mut self) -> Text {
+    fn finish_traced(
+        mut self,
+        diagram_renderer_id: Option<&'static str>,
+        parse_diagnostics: Vec<String>,
+    ) -> TracedMarkdownRender {
         self.flush_line();
-        if self.lines.is_empty() {
-            return Text::new();
+        let text = if self.lines.is_empty() {
+            Text::new()
+        } else {
+            Text::from_lines(self.lines)
+        };
+        TracedMarkdownRender {
+            text,
+            trace: MarkdownRenderTrace {
+                parser_id: SHARED_MARKDOWN_PARSER_ID,
+                diagram_renderer_id,
+                parse_diagnostics,
+                blocks: self.traced_blocks,
+                links: self.traced_links,
+                diagrams: self.traced_diagrams,
+            },
         }
-        Text::from_lines(self.lines)
     }
 }
 
@@ -3030,13 +3344,17 @@ mod tests {
     #[cfg(feature = "diagram")]
     #[test]
     fn render_mermaid_code_block_renders_diagram() {
-        if !crate::mermaid::MermaidConfig::from_env().enabled {
-            return;
-        }
         let md = "```mermaid\ngraph TD\nA-->B\n```";
         let renderer = MarkdownRenderer::default().rule_width(60);
-        let text = renderer.render(md);
-        let content = plain(&text);
+        let traced = renderer.render_traced(md);
+        let content = plain(&traced.text);
+        assert_eq!(traced.trace.parser_id, SHARED_MARKDOWN_PARSER_ID);
+        assert_eq!(
+            traced.trace.diagram_renderer_id,
+            Some(SHARED_MERMAID_RENDERER_ID)
+        );
+        assert_eq!(traced.trace.diagrams.len(), 1);
+        assert!(traced.trace.diagrams[0].accepted);
         assert!(!content.contains("A-->B"));
         assert!(!content.contains("Mermaid Diagram"));
         assert!(
