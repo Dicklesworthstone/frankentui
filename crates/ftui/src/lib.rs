@@ -68,6 +68,12 @@ pub use ftui_render::buffer::Buffer;
 pub use ftui_render::cell::{Cell, CellAttrs, PackedRgba};
 pub use ftui_render::diff::BufferDiff;
 pub use ftui_render::frame::{Frame, HitData, HitGrid, HitId, HitRegion, TextDirection};
+pub use ftui_render::glyph_presenter::{
+    CellMetrics, GlyphCellRasterizer, GlyphCellSpan, GlyphCoverageMask, GlyphDegradationStats,
+    GlyphFontEpoch, GlyphFontId, GlyphFontProvider, GlyphMaskProvider, GlyphPlaceholderReason,
+    GlyphRasterError, GlyphShaper, GlyphSurface, ShapedCellGlyph, ShapedGlyphKey, cluster_is_rtl,
+    default_placeholder_mask,
+};
 pub use ftui_render::grapheme_pool::GraphemePool;
 pub use ftui_render::link_registry::LinkRegistry;
 pub use ftui_render::presenter::Presenter;
@@ -110,11 +116,12 @@ pub use ftui_runtime::{
     BackendPresenter, CancellationSource, CancellationToken, Cmd, DEFAULT_BACKEND,
     EffectQueueConfig, FileEvent, FileWatcher, HeadlessEventSource, InlineAutoRemeasureConfig,
     InputMacro, Locale, LocaleContext, LocaleOverride, MacroPlayer, MacroRecorder, Model,
-    MouseCapturePolicy, NO_BACKEND_MESSAGE, PredictiveConfig, ProcessSubscription, Program,
-    ProgramConfig, ProgramSimulator, ResizeBehavior, RetryPolicy, RuntimeDiffConfig, ScreenMode,
-    ScreenReaderAnnouncement, ScreenReaderPolicy, Subscription, SubscriptionSender, TaskSpec,
-    TerminalPresenter, TerminalWriter, TickDecision, TickStrategy, TickStrategyKind, UiAnchor,
-    current_locale, detect_system_locale, file_watcher, set_locale, tick_every,
+    MouseCapturePolicy, NO_BACKEND_MESSAGE, NativeGlyphPresenter, PredictiveConfig,
+    ProcessSubscription, Program, ProgramConfig, ProgramSimulator, ResizeBehavior, RetryPolicy,
+    RuntimeDiffConfig, ScreenMode, ScreenReaderAnnouncement, ScreenReaderPolicy, Subscription,
+    SubscriptionSender, TaskSpec, TerminalPresenter, TerminalWriter, TickDecision, TickStrategy,
+    TickStrategyKind, UiAnchor, current_locale, detect_system_locale, file_watcher, set_locale,
+    tick_every,
 };
 #[cfg(all(feature = "runtime", feature = "render-thread"))]
 pub use ftui_runtime::{OutMsg, RenderThread, RenderThreadPresenter};

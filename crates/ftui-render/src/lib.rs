@@ -35,6 +35,7 @@ pub mod drawing;
 pub mod fit_metrics;
 pub mod frame;
 pub mod frame_guardrails;
+pub mod glyph_presenter;
 pub mod grapheme_pool;
 pub mod headless;
 pub mod link_registry;

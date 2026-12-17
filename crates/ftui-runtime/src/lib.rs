@@ -63,6 +63,7 @@ pub mod evidence_telemetry;
 pub mod flake_detector;
 #[cfg(feature = "experimental")]
 pub mod flat_combine;
+pub mod glyph_presenter;
 pub mod input_fairness;
 pub mod input_macro;
 #[cfg(feature = "experimental")]
@@ -147,6 +148,7 @@ pub use ftui_core::gesture::{GestureConfig, GestureRecognizer};
 pub use ftui_core::semantic_event::{SemanticEvent, SwipeDirection};
 #[cfg(all(feature = "native-backend", unix))]
 pub use ftui_tty::{TtyBackend, TtySessionOptions};
+pub use glyph_presenter::NativeGlyphPresenter;
 pub use input_macro::{
     EventRecorder, FilteredEventRecorder, InputMacro, MacroPlayback, MacroPlayer, MacroRecorder,
     RecordingFilter, RecordingState, TimedEvent,
