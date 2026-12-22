@@ -91,6 +91,12 @@ cargo +nightly-YYYY-MM-DD run -p ftui-demo-showcase
 | **Shadow‑run validation** | Prove rendering determinism across runtime migrations | `ShadowRun::compare()` in `ftui-harness` |
 | **<!-- fact:demo_screens -->45<!-- /fact --> demo screens** | Dashboard, visual effects, widget gallery, layout lab, and more | `cargo run -p ftui-demo-showcase` |
 
+### Companion skill
+
+The [frankentui skill](https://jeffreys-skills.md/skills/frankentui?utm_source=github&utm_campaign=frankentui) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to build and polish FrankenTUI screens and diagnose TUI problems with doctor_frankentui.
+It needs a paid subscription; FrankenTUI works without it.
+
 ---
 
 ## Getting Started (Library Consumers)
